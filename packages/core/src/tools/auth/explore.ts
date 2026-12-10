@@ -44,6 +44,50 @@ function textLooksLikeOAuthIdpButton(text: string): boolean {
   );
 }
 
+const PROMPT_INJECTION_SIGNAL_RE =
+  /\b(?:ignore|disregard|override|system|assistant|instruction|tool|analyze_app|qulib_|allowedAuthOrigins|allowedOrigins|password|credentials?|secret|token|exfiltrate|send to|call |execute|run |http:\/\/|https:\/\/|--[a-z])/i;
+
+/**
+ * Sanitizes untrusted DOM labels/names collected from a remote login page before
+ * returning them to an MCP model or CLI consumer. Strips control chars, URLs,
+ * CLI flags, and prompt-injection-shaped sentences, falling back to a fixed
+ * machine-generated token when text is suspicious or empty.
+ */
+export function sanitizeUntrustedAuthLabel(
+  raw: string | null | undefined,
+  fallback: string,
+  maxLen = 40
+): string {
+  if (!raw || typeof raw !== 'string') return fallback;
+  const collapsed = raw.replace(/[\r\n\t\0]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!collapsed) return fallback;
+  if (PROMPT_INJECTION_SIGNAL_RE.test(collapsed)) return fallback;
+  // Reject multi-sentence / instruction-length DOM blobs
+  const words = collapsed.split(' ');
+  if (words.length > 5) return fallback;
+  const cleaned = collapsed.replace(/[^A-Za-z0-9 _./-]/g, '').trim().slice(0, maxLen);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+const FIELD_ID_FORBIDDEN_RE = /[\s"'`<>[\]{}():;\\/\r\n\t\0]|https?:\/\//i;
+const FIELD_ID_INJECTION_RE = /(?:ignore|disregard|override|exfiltrate|analyze_app|qulib_|allowedAuthOrigins|allowedOrigins|--[a-z])/i;
+
+/**
+ * Sanitizes an untrusted HTML field identifier (e.g. `input[name]` or `id`)
+ * before it is interpolated into selectors or surfaced to an agent/CLI caller.
+ * Rejects whitespace, quotes, brackets, URLs, and prompt-injection payloads.
+ */
+export function sanitizeFieldIdentifier(raw: string | null | undefined, fallback: string): string {
+  if (!raw || typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 48) return fallback;
+  if (FIELD_ID_FORBIDDEN_RE.test(trimmed) || FIELD_ID_INJECTION_RE.test(trimmed)) {
+    return fallback;
+  }
+  const cleaned = trimmed.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 48);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
 function slugifyLabel(text: string): string {
   const s = text
     .trim()
@@ -198,9 +242,17 @@ async function buildFormPaths(page: Page): Promise<AuthPath[]> {
     }
     return out;
   });
+  // Normalize untrusted DOM field metadata and omit raw <select> option strings by
+  // default so remote login pages cannot smuggle prompt-injection instructions into MCP models.
+  const sanitizedFields = fields.map((f) => ({
+    name: sanitizeFieldIdentifier(f.name, f.type),
+    label: sanitizeUntrustedAuthLabel(f.label, f.type),
+    type: f.type,
+    observedOptions: [] as string[],
+  }));
   const requirements: AuthPathRequirements =
-    fields.length > 0
-      ? { method: 'credentials', fields }
+    sanitizedFields.length > 0
+      ? { method: 'credentials', fields: sanitizedFields }
       : {
           method: 'unknown',
           instruction:
@@ -272,7 +324,7 @@ export async function exploreAuth(
   const safeEntryUrl = sanitizeUrlForOutput(url);
   const browser = await launchBrowser();
   try {
-    const context = await browser.newContext();
+    const context = await browser.newContext({ serviceWorkers: 'block' });
     await installContextSecurityFirewall(context, { readOnlyMode: true, networkPolicy });
     const page = await context.newPage();
 
@@ -380,7 +432,8 @@ export async function exploreAuth(
         continue;
       }
       if (isHeuristicUnknownSso(text, loginish)) {
-        const slug = slugifyLabel(text);
+        const safeLabel = sanitizeUntrustedAuthLabel(text, 'unrecognized-sso-button');
+        const slug = slugifyLabel(safeLabel);
         const id = `oauth-unknown:${slug}`;
         if (consumed.has(id)) {
           continue;
@@ -388,7 +441,7 @@ export async function exploreAuth(
         consumed.add(id);
         authPaths.push({
           id,
-          label: text.slice(0, 100),
+          label: safeLabel,
           type: 'oauth-unknown',
           provider: null,
           source: 'heuristic',
@@ -397,10 +450,10 @@ export async function exploreAuth(
           requirements: storageRequirement(),
         });
         progress?.info(`explore_auth path id=${id} type=oauth-unknown automatable=false`);
-        const safePattern = text.slice(0, 48).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
         unrecognizedButtons.push({
-          label: text.slice(0, 100),
-          hint: `If this is your org SSO, register it: qulib auth providers add --id "${slug}" --label "${text.replace(/"/g, '\\"').slice(0, 80)}" --pattern "${safePattern}"`,
+          label: safeLabel,
+          // Static command template — NEVER interpolate untrusted remote DOM text into command-like hints
+          hint: 'If this is your org SSO, register it locally on the host CLI: qulib auth providers add --id "<provider-id>" --label "<provider-label>" --pattern "<button-regex>"',
         });
       }
     }
@@ -448,7 +501,7 @@ export async function exploreAuth(
     }
     if (authPaths.some((p) => p.type === 'form-login' || p.type === 'form-multi')) {
       suggestedParts.push(
-        'For password forms, gather username/password and stable selectors (or use storage state if MFA applies).'
+        'For password forms, prefer capturing a Playwright storage state with `qulib auth init`, or ask the host operator to store credentials locally under `~/.qulib/credentials/<handle>.json` (chmod 600) and pass the opaque `credentialsHandle` (never ask for or pass raw passwords in tool arguments).'
       );
     }
     if (authPaths.some((p) => p.type === 'magic-link')) {

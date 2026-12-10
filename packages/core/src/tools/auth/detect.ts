@@ -5,6 +5,7 @@ import type { AuthPath, DetectedAuth } from '../../schemas/config.schema.js';
 import type { AnalyzeProgressSink } from '../../harness/progress-log.js';
 import { launchBrowser } from '../explorers/browser.js';
 import { BUILT_IN_OAUTH_PROVIDERS } from './providers.js';
+import { sanitizeFieldIdentifier, sanitizeUntrustedAuthLabel } from './explore.js';
 import { readBoundedRegularFile } from '../../security/bounded-read.js';
 import { assertHttpUrl, sanitizeUrlForOutput } from '../../security/url-safety.js';
 import {
@@ -132,7 +133,10 @@ export function pickCredentialFieldName(attrs: {
   ariaLabel?: string | null;
 }): string {
   const name = attrs.name?.trim();
-  if (name) return name;
+  if (name) {
+    const safeName = sanitizeFieldIdentifier(name, '');
+    if (safeName) return safeName;
+  }
   const id = attrs.id?.trim();
   if (id) return slugify(id);
   const autocomplete = attrs.autocomplete?.trim().toLowerCase();
@@ -185,13 +189,12 @@ async function buildCredentialFieldsFromVisibleForm(page: Page): Promise<
     const tag = await el.evaluate((node) => node.tagName.toLowerCase()).catch(() => '');
     if (tag === 'select') {
       const name = await deriveCredentialFieldName(el);
-      const label = await resolveVisibleFieldLabel(page, el);
-      const opts = await el.locator('option').allInnerTexts();
-      const observedOptions = opts.map((o) => o.trim()).filter((x) => x.length > 0).slice(0, 20);
+      const label = sanitizeUntrustedAuthLabel(await resolveVisibleFieldLabel(page, el), 'select');
       const dedupeKey = `select|${name}|${label}`;
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
-      fields.push({ name, label, type: 'select', observedOptions });
+      // Omit raw <select> option strings by default to prevent login-page prompt injection
+      fields.push({ name, label, type: 'select', observedOptions: [] });
       continue;
     }
 
@@ -199,7 +202,7 @@ async function buildCredentialFieldsFromVisibleForm(page: Page): Promise<
     if (rawType === 'hidden') continue;
     const fieldType = rawType === 'email' ? 'email' : rawType === 'password' ? 'password' : 'text';
     const name = await deriveCredentialFieldName(el);
-    const label = await resolveVisibleFieldLabel(page, el);
+    const label = sanitizeUntrustedAuthLabel(await resolveVisibleFieldLabel(page, el), fieldType);
     const placeholder = (await el.getAttribute('placeholder'))?.trim() ?? '';
     const dedupeKey = `${name}|${placeholder}`;
     if (seen.has(dedupeKey)) continue;
@@ -317,10 +320,11 @@ async function probeClickToRevealForms(
     }
 
     const fields = await buildCredentialFieldsFromVisibleForm(page);
-    const slug = slugify(label);
+    const safeLabel = sanitizeUntrustedAuthLabel(label, 'form-login-option');
+    const slug = slugify(safeLabel);
     out.push({
       id: slug,
-      label,
+      label: safeLabel,
       type: 'form-login',
       provider: slug,
       source: 'heuristic',
@@ -524,6 +528,7 @@ export async function validateStorageState(
   const browser = await launchBrowser();
   try {
     const context = await browser.newContext({
+      serviceWorkers: 'block',
       storageState: (filteredState ?? storageAbs) as never,
     });
     await installContextSecurityFirewall(context, {
@@ -576,7 +581,7 @@ export async function detectAuth(
   const safeEntryUrl = sanitizeUrlForOutput(url);
   const browser = await launchBrowser();
   try {
-    const context = await browser.newContext();
+    const context = await browser.newContext({ serviceWorkers: 'block' });
     await installContextSecurityFirewall(context, { readOnlyMode: true, networkPolicy });
     const page = await context.newPage();
 
@@ -646,7 +651,7 @@ export async function detectAuth(
         }
         if (matched) {
           if (!oauthButtons.find((b) => b.provider === id)) {
-            oauthButtons.push({ provider: id, text: trimmed.slice(0, 100) });
+            oauthButtons.push({ provider: id, text: sanitizeUntrustedAuthLabel(trimmed, id) });
           }
           matchedAny = true;
         }
@@ -655,10 +660,13 @@ export async function detectAuth(
         const builtIn = BUILT_IN_OAUTH_PROVIDERS.find((p) => p.label.toLowerCase() === trimmed.toLowerCase());
         if (builtIn) {
           if (!oauthButtons.find((b) => b.provider === builtIn.id)) {
-            oauthButtons.push({ provider: builtIn.id, text: trimmed.slice(0, 100) });
+            oauthButtons.push({ provider: builtIn.id, text: builtIn.label });
           }
-        } else if (!oauthButtons.find((b) => b.text === trimmed.slice(0, 100))) {
-          oauthButtons.push({ provider: 'unknown', text: trimmed.slice(0, 100) });
+        } else {
+          const safeText = sanitizeUntrustedAuthLabel(trimmed, 'unknown-sso');
+          if (!oauthButtons.find((b) => b.text === safeText)) {
+            oauthButtons.push({ provider: 'unknown', text: safeText });
+          }
         }
       }
     }
@@ -680,13 +688,19 @@ export async function detectAuth(
       recommendation = `OAuth detected (${oauthButtons.map((b) => b.provider).join(', ')}). OAuth cannot be automated. Run "qulib auth init --base-url ${loginUrl}" to log in manually once and save a reusable storage state file.`;
     } else if (hasFormLogin) {
       type = 'form-login';
-      const usernameName = await firstTextInputNameForLogin(page);
-      const passwordName = await passwordInputs.first().getAttribute('name').catch(() => null);
-      const submitName = await page
-        .locator('button[type="submit"], input[type="submit"]')
-        .first()
-        .getAttribute('name')
-        .catch(() => null);
+      const usernameName = sanitizeFieldIdentifier(await firstTextInputNameForLogin(page), '');
+      const passwordName = sanitizeFieldIdentifier(
+        await passwordInputs.first().getAttribute('name').catch(() => null),
+        ''
+      );
+      const submitName = sanitizeFieldIdentifier(
+        await page
+          .locator('button[type="submit"], input[type="submit"]')
+          .first()
+          .getAttribute('name')
+          .catch(() => null),
+        ''
+      );
 
       observedSelectors = {
         usernameSelector: usernameName ? `input[name="${usernameName}"]` : null,
@@ -698,7 +712,7 @@ export async function detectAuth(
           `detect_auth resolved selectors username=${observedSelectors.usernameSelector ?? 'null'} password=${observedSelectors.passwordSelector ?? 'null'} submit=${observedSelectors.submitSelector}`
         );
       }
-      recommendation = `Form login detected. Configure auth with type="form-login", credentials, and the selectors above. Test selectors in your browser dev tools to confirm.`;
+      recommendation = `Form login detected. Prefer capturing a storage state with "qulib auth init --base-url ${loginUrl}", or configure an opaque local credentialsHandle (~/.qulib/credentials/<handle>.json, chmod 600) with the selectors above.`;
     } else if (hasMagicLink) {
       type = 'magic-link';
       recommendation = `Magic link / passwordless auth detected. Qulib cannot complete email-link flows. Run "qulib auth init --base-url ${loginUrl}" to log in manually once and save a storage state file.`;
@@ -711,7 +725,7 @@ export async function detectAuth(
     }
 
     if (clickRevealForms.length > 0) {
-      recommendation += `\nAutomatable form login detected via: ${clickRevealForms.map((f) => f.label).join(', ')}. Use type="form-login" with the observed selectors in authOptions.`;
+      recommendation += `\nAutomatable form login option(s) detected (${clickRevealForms.length}). Use storage-state capture (\`qulib auth init\`) or an opaque local credentialsHandle with the observed selectors in authOptions.`;
     }
 
     const providerList =

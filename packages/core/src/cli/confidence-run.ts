@@ -26,6 +26,7 @@ import { computeReleaseConfidence } from '../tools/scoring/confidence.js';
 import type { BlastRadiusResult } from '../schemas/blast-radius.schema.js';
 import type { ReleaseConfidence } from '../schemas/confidence.schema.js';
 import type { HarnessConfig } from '../schemas/config.schema.js';
+import { assertCredentialFreeCliUrl } from '../security/url-safety.js';
 
 export interface ConfidenceOptions {
   url?: string;
@@ -171,6 +172,9 @@ export async function runConfidence(
 ): Promise<ReleaseConfidence> {
   if (!options.url && !options.repo) {
     throw new Error('qulib confidence requires at least one of --url or --repo.');
+  }
+  if (options.url) {
+    assertCredentialFreeCliUrl(options.url, '--url');
   }
 
   const repoPath = maybeResolveRepoPath(options.repo);

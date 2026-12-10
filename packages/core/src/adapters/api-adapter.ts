@@ -27,7 +27,11 @@ import type { DiscoveredEndpoint, ApiSurface } from '../tools/repo/api-surface.j
 // `//`-comment template, so a future new field is caught automatically
 // without needing a matching update to the guard's field list.
 import { sanitizeForComment } from './comment-safety.js';
-import { isSafeScenarioNetworkTarget } from '../security/scenario-sanitizer.js';
+import {
+  assertGeneratedSourceSecretFree,
+  isSafeScenarioNetworkTarget,
+  sanitizeScenarioCredentials,
+} from '../security/scenario-sanitizer.js';
 
 function slugify(title: string): string {
   return (
@@ -51,7 +55,8 @@ function slugify(title: string): string {
 export class ApiAdapter implements TestAdapter {
   readonly adapterType = 'api';
 
-  render(scenario: NeutralScenario): GeneratedTest {
+  render(rawScenario: NeutralScenario): GeneratedTest {
+    const { scenario, taintedSecrets } = sanitizeScenarioCredentials(rawScenario);
     const slug = slugify(scenario.title);
     const filename = `${slug}.api.test.ts`;
 
@@ -107,6 +112,8 @@ export class ApiAdapter implements TestAdapter {
       `});`,
       ``,
     ].join('\n');
+
+    assertGeneratedSourceSecretFree(code, taintedSecrets, `API test (${filename})`);
 
     return {
       scenarioId: scenario.id,
@@ -179,6 +186,8 @@ export class ApiAdapter implements TestAdapter {
       `});`,
       ``,
     ].join('\n');
+
+    assertGeneratedSourceSecretFree(code, undefined, 'API scaffold test');
 
     return {
       scenarioId: 'qulib-api-scaffold',

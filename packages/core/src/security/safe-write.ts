@@ -167,6 +167,13 @@ export async function safeWriteFileWithinRoot(
 
   await assertNotSymlink(destPath, 'destination artifact file');
 
+  // Capture parent directory identity (dev/ino) before temp creation and re-verify
+  // before commit so an ancestor-directory swap is detected before rename.
+  const preParentStat = await lstat(canonicalParent);
+  if (preParentStat.isSymbolicLink() || !preParentStat.isDirectory()) {
+    throw new Error(`Security violation: output parent "${canonicalParent}" is not a regular directory.`);
+  }
+
   const tmpName = `.qulib-tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
   const tmpPath = join(canonicalParent, tmpName);
   const handle = await open(tmpPath, 'wx', mode);
@@ -179,6 +186,19 @@ export async function safeWriteFileWithinRoot(
 
   try {
     await chmod(tmpPath, mode);
+    const postParentStat = await lstat(canonicalParent);
+    const postParentReal = await realpath(canonicalParent);
+    if (
+      postParentStat.isSymbolicLink() ||
+      !postParentStat.isDirectory() ||
+      postParentStat.dev !== preParentStat.dev ||
+      postParentStat.ino !== preParentStat.ino ||
+      (postParentReal !== canonicalRoot && !postParentReal.startsWith(canonicalRoot + sep))
+    ) {
+      throw new Error(
+        `Security violation: output parent directory identity changed during write ("${canonicalParent}"); aborting rename.`
+      );
+    }
     await assertNotSymlink(destPath, 'destination artifact file');
     await rename(tmpPath, destPath);
   } catch (err) {

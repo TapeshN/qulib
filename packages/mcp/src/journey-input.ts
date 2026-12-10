@@ -10,7 +10,13 @@
  * crawl-derived and recipe-derived scenarios already use — see
  * `scaffold-tests.ts` in `@qulib/core`.
  */
-import { NeutralScenarioSchema, importRecorderFlow, isRecorderFlow, type NeutralScenario } from '@qulib/core';
+import {
+  NeutralScenarioSchema,
+  importRecorderFlow,
+  isRecorderFlow,
+  sanitizeScenarioCredentials,
+  type NeutralScenario,
+} from '@qulib/core';
 
 /**
  * A journeys[] entry that converted (or parsed) to a scenario with ZERO
@@ -130,7 +136,9 @@ export function resolveJourneyScenarios(
         `journeys total step budget exceeded (${totalConvertedSteps} > ${MAX_MCP_TOTAL_JOURNEY_STEPS} max steps across request).`
       );
     }
-    scenarios.push(parsed.data);
+    const sanitized = sanitizeScenarioCredentials(parsed.data);
+    for (const w of sanitized.warnings) warnings.push(`journeys[${index}]: ${w}`);
+    scenarios.push(sanitized.scenario);
   });
 
   return { scenarios, warnings, rejectedJourneys };

@@ -130,6 +130,11 @@ import type { NeutralScenario, TestStep } from '../../schemas/gap-analysis.schem
 import { NeutralScenarioSchema } from '../../schemas/gap-analysis.schema.js';
 import { RecorderFlowSchema, type RecorderFlow, type RecorderStep } from '../../schemas/recorder-flow.schema.js';
 import { isCypressTypeableKey, isSingleTypeableCharacter } from '../../adapters/cypress-special-keys.js';
+import {
+  SCENARIO_REDACTED_CREDENTIAL_PLACEHOLDER,
+  sanitizeScenarioCredentials,
+} from '../../security/scenario-sanitizer.js';
+import { sanitizeUrlPathname } from '../../security/url-safety.js';
 
 // ---------------------------------------------------------------------------
 // Format auto-detection
@@ -219,12 +224,12 @@ const SENSITIVE_QUERY_PARAM_RE =
   /^(?:token|access_token|id_token|refresh_token|api[-_]?key|apikey|key|secret|password|passwd|sig|signature|auth|auth_token|code|magic_token|invite_token|jwt|session|session_id|sid|bearer)$/i;
 
 const SENSITIVE_SELECTOR_RE =
-  /(?:password|passwd|passcode|secret|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|otp|totp|cvv|cvc|ssn|pin[-_]?code|type\s*=\s*["']?password)/i;
+  /(?:password|passwd|passcode|passphrase|recovery[-_ ]?phrase|seed[-_ ]?phrase|mnemonic|master[-_ ]?key|security[-_ ]?answer|client[-_ ]?secret|secret|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|otp|totp|cvv|cvc|ssn|pin[-_]?code|type\s*=\s*["']?password)/i;
 
 const SECRET_LIKE_VALUE_RE =
-  /^(?:Bearer\s+\S+|Basic\s+[A-Za-z0-9+/=]{8,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})$/i;
+  /^(?:Bearer\s+\S+|Basic\s+[A-Za-z0-9+/=]{8,}|-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|sk-[A-Za-z0-9_-]{16,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|whsec_[A-Za-z0-9_-]{16,}|sq0[a-z]{3}-[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|sbp_[A-Za-z0-9]{20,}|dop_v1_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9._-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})$/i;
 
-export const RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER = '{{REDACTED_CREDENTIAL}}';
+export const RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER = SCENARIO_REDACTED_CREDENTIAL_PLACEHOLDER;
 
 function sanitizeQueryParams(searchParams: URLSearchParams): { search: string; redactedAny: boolean } {
   const entries = [...searchParams.entries()];
@@ -245,29 +250,36 @@ function sanitizeQueryParams(searchParams: URLSearchParams): { search: string; r
 function sanitizeRecorderDisplayUrl(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
+    const safePath = sanitizeUrlPathname(u.pathname);
     const { search } = sanitizeQueryParams(u.searchParams);
-    return `${u.protocol}//${u.host}${u.pathname}${search}`;
+    return `${u.protocol}//${u.host}${safePath}${search}`;
   } catch {
-    return rawUrl.split('?')[0]!.split('#')[0]!;
+    return sanitizeUrlPathname(rawUrl.split('?')[0]!.split('#')[0]!);
   }
 }
 
 function pathFromUrl(url: string): { path: string; redactedQuery: boolean } {
   try {
     const u = new URL(url);
+    const safePath = sanitizeUrlPathname(u.pathname);
     const { search, redactedAny } = sanitizeQueryParams(u.searchParams);
-    const path = `${u.pathname}${search}`;
-    return { path: path.length > 0 ? path : '/', redactedQuery: redactedAny || Boolean(u.username || u.password || u.hash) };
+    const path = `${safePath}${search}`;
+    return {
+      path: path.length > 0 ? path : '/',
+      redactedQuery:
+        redactedAny || safePath !== u.pathname || Boolean(u.username || u.password || u.hash),
+    };
   } catch {
     const qIdx = url.indexOf('?');
     const cleanBase = (qIdx >= 0 ? url.slice(0, qIdx) : url).split('#')[0]!;
+    const rawBase = cleanBase.startsWith('/') ? cleanBase : `/${cleanBase}`;
+    const safeBase = sanitizeUrlPathname(rawBase);
     if (qIdx >= 0) {
       const rawQuery = url.slice(qIdx + 1).split('#')[0]!;
       const { search, redactedAny } = sanitizeQueryParams(new URLSearchParams(rawQuery));
-      const base = cleanBase.startsWith('/') ? cleanBase : `/${cleanBase}`;
-      return { path: `${base}${search}`, redactedQuery: redactedAny };
+      return { path: `${safeBase}${search}`, redactedQuery: redactedAny || safeBase !== rawBase };
     }
-    return { path: cleanBase.startsWith('/') ? cleanBase : `/${cleanBase}`, redactedQuery: url.includes('#') };
+    return { path: safeBase, redactedQuery: url.includes('#') || safeBase !== rawBase };
   }
 }
 
@@ -644,7 +656,18 @@ export function importRecorderFlow(raw: unknown): RecorderImportResult {
     sourceGapIds: [],
   };
 
+  // Unified credential sanitizer (handles opaque selectors, descriptions, titles,
+  // assertions, and tokenized paths identically to direct NeutralScenario inputs).
+  const sanitized = sanitizeScenarioCredentials(scenario);
+  for (const w of sanitized.warnings) {
+    warnings.push(w);
+  }
+
   // Self-verifying: never hand back a scenario that would fail the schema
   // every other producer/consumer in the codebase already trusts.
-  return { scenario: NeutralScenarioSchema.parse(scenario), warnings, rejected: steps.length === 0 };
+  return {
+    scenario: NeutralScenarioSchema.parse(sanitized.scenario),
+    warnings,
+    rejected: steps.length === 0,
+  };
 }

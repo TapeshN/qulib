@@ -1,7 +1,7 @@
 import type { LlmCallOptions, LlmCallResult, LlmProvider } from '../provider.interface.js';
 import type { TelemetrySink } from '../../telemetry/telemetry.interface.js';
 import { emitTelemetry } from '../../telemetry/emit.js';
-import { redactSecretsInText } from '../../security/url-safety.js';
+import { assertOutboundPromptSecretFree, redactSecretsInText } from '../../security/url-safety.js';
 
 const DEFAULT_MODEL = 'claude-haiku-4-5-20251001';
 const DEFAULT_ANTHROPIC_TIMEOUT_MS = 30_000;
@@ -37,6 +37,12 @@ export class AnthropicProvider implements LlmProvider {
 
     const safePrompt = redactSecretsInText(prompt);
     const safeSystem = options?.system ? redactSecretsInText(options.system) : undefined;
+    // Independent provider-boundary deny scan: fail closed if any residual tainted secret
+    // or unredacted Cookie/Set-Cookie/Authorization/JWT/API-key syntax survived scrubbing.
+    assertOutboundPromptSecretFree(safePrompt, undefined, 'Anthropic user prompt');
+    if (safeSystem) {
+      assertOutboundPromptSecretFree(safeSystem, undefined, 'Anthropic system prompt');
+    }
     const started = Date.now();
     emitTelemetry(this.telemetry, 'llm.call.started', this.sessionId, {
       model: this.model,
@@ -67,10 +73,10 @@ export class AnthropicProvider implements LlmProvider {
       });
 
       if (!response.ok) {
-        const errBody = await response.text();
+        const errBody = redactSecretsInText(await response.text()).slice(0, 500);
         emitTelemetry(this.telemetry, 'llm.call.failed', this.sessionId, {
           model: this.model,
-          error: `${response.status} ${errBody.slice(0, 500)}`,
+          error: `${response.status} ${errBody}`,
           provider: this.name,
         });
         throw new Error(`LLM call failed: ${response.status} ${errBody}`);

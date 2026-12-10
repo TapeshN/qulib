@@ -24,6 +24,7 @@
 import { resolve } from 'node:path';
 import type { Command } from 'commander';
 import { readBoundedRegularFile } from '../security/bounded-read.js';
+import { assertCredentialFreeCliUrl } from '../security/url-safety.js';
 import { validateSpecConformance } from '../tools/scoring/spec-conformance.js';
 import { anthropicKeyPresent, noteLlmFallback } from './llm-fallback-note.js';
 import type {
@@ -199,6 +200,9 @@ export function registerSpecValidateCommand(program: Command): void {
         }
         if (options.url && options.report) {
           throw new Error('qulib validate requires exactly one of --url or --report, not both.');
+        }
+        if (options.url) {
+          assertCredentialFreeCliUrl(options.url, '--url');
         }
         if (options.llmProvider && options.llmProvider !== 'anthropic' && options.llmProvider !== 'ollama') {
           throw new Error(`--llm-provider must be 'anthropic' or 'ollama' (got "${options.llmProvider}")`);

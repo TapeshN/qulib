@@ -7,7 +7,7 @@ import type {
   SemanticDriftItem,
   SemanticDriftSummary,
 } from '../../baseline/baseline.schema.js';
-import { redactSecretsInText } from '../../security/url-safety.js';
+import { redactSecretsInText, sanitizeUrlPathname } from '../../security/url-safety.js';
 
 const CAPTURE_SEMANTIC_ELEMENTS_SCRIPT = `((maxNodes) => {
   const isVisible = (el) => {
@@ -141,7 +141,7 @@ export async function capturePageSemanticElements(
       landmark: node.landmark,
       ...(node.testId ? { testId: redactSecretsInText(node.testId) } : {}),
       ...(node.elemId ? { elemId: redactSecretsInText(node.elemId) } : {}),
-      ...(node.hrefPath ? { hrefPath: node.hrefPath } : {}),
+      ...(node.hrefPath ? { hrefPath: sanitizeUrlPathname(node.hrefPath) } : {}),
     }));
   } catch {
     return [];
@@ -166,8 +166,43 @@ function buildFallbackRoleSelector(node: SemanticElementNode): string {
   return `getByRole('${node.role}')`;
 }
 
+const MAX_DRIFT_SNAPSHOTS = 250;
+const MAX_DRIFT_ELEMENTS_PER_ROUTE = 250;
+const MAX_TOTAL_DRIFT_ELEMENTS = 10_000;
+
+interface IndexedQueue {
+  indices: number[];
+  cursor: number;
+}
+
+function pushToQueueMap(map: Map<string, IndexedQueue>, key: string, idx: number): void {
+  let q = map.get(key);
+  if (!q) {
+    q = { indices: [], cursor: 0 };
+    map.set(key, q);
+  }
+  q.indices.push(idx);
+}
+
+function popNextUnmatched(
+  map: Map<string, IndexedQueue>,
+  key: string,
+  matched: Set<number>
+): number {
+  const q = map.get(key);
+  if (!q) return -1;
+  while (q.cursor < q.indices.length) {
+    const idx = q.indices[q.cursor++]!;
+    if (!matched.has(idx)) {
+      return idx;
+    }
+  }
+  return -1;
+}
+
 /**
- * Attribute differences between two sets of per-route semantic snapshots into:
+ * Attribute differences between two sets of per-route semantic snapshots in O(N) time
+ * using pre-indexed queues (bounded by hard cardinality caps to resist DoS):
  *   - `selector-drift`     : same semantic role + accessible name in landmark, selector changed
  *   - `copy-drift`         : same selector + role in landmark, accessible name changed
  *   - `structural-removal` : landmark or named interactive element removed with no counterpart
@@ -180,36 +215,59 @@ export function attributeSemanticDrift(
     return undefined;
   }
 
+  const boundedCurrent = currentSnapshots.slice(0, MAX_DRIFT_SNAPSHOTS);
+  const boundedPrior = priorSnapshots.slice(0, MAX_DRIFT_SNAPSHOTS);
+
   const currentByPath = new Map<string, SemanticElementNode[]>();
-  for (const snap of currentSnapshots) {
-    currentByPath.set(snap.path, snap.elements);
+  for (const snap of boundedCurrent) {
+    currentByPath.set(snap.path, snap.elements.slice(0, MAX_DRIFT_ELEMENTS_PER_ROUTE));
   }
 
   let routesCompared = 0;
   let selectorDriftCount = 0;
   let copyDriftCount = 0;
   let structuralRemovalCount = 0;
+  let totalElementsProcessed = 0;
   const items: SemanticDriftItem[] = [];
 
-  for (const priorSnap of priorSnapshots) {
+  for (const priorSnap of boundedPrior) {
+    if (totalElementsProcessed >= MAX_TOTAL_DRIFT_ELEMENTS) break;
     const currElements = currentByPath.get(priorSnap.path);
     if (!currElements) continue;
     routesCompared += 1;
 
-    const matchedCurrentIndices = new Set<number>();
+    // Pre-index current route elements once in O(M) for O(1)-amortized matching
+    const exactMap = new Map<string, IndexedQueue>();
+    const semanticMap = new Map<string, IndexedQueue>();
+    const selectorMap = new Map<string, IndexedQueue>();
+    for (let idx = 0; idx < currElements.length; idx++) {
+      const c = currElements[idx]!;
+      const cSel = primarySelectorOf(c) ?? '';
+      const cNormName = normalizeName(c.name);
+      pushToQueueMap(exactMap, `${c.role}\0${c.landmark}\0${cNormName}\0${cSel}`, idx);
+      if (cNormName) {
+        pushToQueueMap(semanticMap, `${c.role}\0${c.landmark}\0${cNormName}`, idx);
+      }
+      if (cSel) {
+        pushToQueueMap(selectorMap, `${c.role}\0${cSel}`, idx);
+      }
+    }
 
-    for (const pNode of priorSnap.elements) {
+    const matchedCurrentIndices = new Set<number>();
+    const priorElements = priorSnap.elements.slice(0, MAX_DRIFT_ELEMENTS_PER_ROUTE);
+
+    for (const pNode of priorElements) {
+      if (totalElementsProcessed >= MAX_TOTAL_DRIFT_ELEMENTS) break;
+      totalElementsProcessed += 1;
+
       const pSel = primarySelectorOf(pNode);
       const pNormName = normalizeName(pNode.name);
 
       // 1. Exact identity match (both selector and semantic name unchanged)
-      const exactIdx = currElements.findIndex(
-        (c, idx) =>
-          !matchedCurrentIndices.has(idx) &&
-          c.role === pNode.role &&
-          c.landmark === pNode.landmark &&
-          normalizeName(c.name) === pNormName &&
-          primarySelectorOf(c) === pSel
+      const exactIdx = popNextUnmatched(
+        exactMap,
+        `${pNode.role}\0${pNode.landmark}\0${pNormName}\0${pSel ?? ''}`,
+        matchedCurrentIndices
       );
       if (exactIdx >= 0) {
         matchedCurrentIndices.add(exactIdx);
@@ -218,12 +276,10 @@ export function attributeSemanticDrift(
 
       // 2. Selector-drift: same role + landmark + accessible name (non-empty), but testId / id changed!
       if (pNormName) {
-        const semanticIdx = currElements.findIndex(
-          (c, idx) =>
-            !matchedCurrentIndices.has(idx) &&
-            c.role === pNode.role &&
-            c.landmark === pNode.landmark &&
-            normalizeName(c.name) === pNormName
+        const semanticIdx = popNextUnmatched(
+          semanticMap,
+          `${pNode.role}\0${pNode.landmark}\0${pNormName}`,
+          matchedCurrentIndices
         );
         if (semanticIdx >= 0) {
           matchedCurrentIndices.add(semanticIdx);
@@ -270,13 +326,12 @@ export function attributeSemanticDrift(
         }
       }
 
-      // 3. Copy-drift: same selector + role + landmark, accessible name changed
+      // 3. Copy-drift: same selector + role, accessible name changed
       if (pSel) {
-        const selectorIdx = currElements.findIndex(
-          (c, idx) =>
-            !matchedCurrentIndices.has(idx) &&
-            c.role === pNode.role &&
-            primarySelectorOf(c) === pSel
+        const selectorIdx = popNextUnmatched(
+          selectorMap,
+          `${pNode.role}\0${pSel}`,
+          matchedCurrentIndices
         );
         if (selectorIdx >= 0) {
           matchedCurrentIndices.add(selectorIdx);

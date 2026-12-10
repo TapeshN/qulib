@@ -57,6 +57,15 @@ export const CypressStructureSchema = z.object({
   existingComponentFiles: z.array(z.string()),
 });
 
+export const CiProbeResultSchema = z.object({
+  status: z.enum(['detected', 'none', 'unknown']),
+  evidence: z.array(z.string()),
+  truncated: z.boolean().optional(),
+  reason: z.string().optional(),
+});
+
+export type CiProbeResult = z.infer<typeof CiProbeResultSchema>;
+
 export const RepoAnalysisSchema = z.object({
   scannedAt: z.string().datetime(),
   repoPath: z.string(),
@@ -66,6 +75,7 @@ export const RepoAnalysisSchema = z.object({
   interactiveTsxFilesScanned: z.number().int().min(0).optional(),
   cypressStructure: CypressStructureSchema,
   framework: FrameworkDetectionSchema.optional(),
+  ciProbe: CiProbeResultSchema.optional(),
   automationMaturity: AutomationMaturitySchema.optional(),
   truncated: z.boolean().optional(),
   omittedCount: z.number().int().min(0).optional(),

@@ -24,6 +24,9 @@ import type {
   WitnessRequirement,
 } from '../../schemas/provenance.schema.js';
 import {
+  MAX_PROVENANCE_CHANGE_TYPES,
+  MAX_PROVENANCE_EVIDENCE_ITEMS,
+  MAX_PROVENANCE_INPUT_BYTES,
   PROVENANCE_RUBRIC_VERSION,
   ProvenancePolicySchema,
   ProvenanceScoreSchema,
@@ -264,42 +267,46 @@ function computeWsrTotals(graded: GradedEvidence[]): {
   return { wsr, witnessedMass, claimedMass, staleMass };
 }
 
-function hasWitnessForChangeType(
-  changeType: ChangeType,
-  graded: GradedEvidence[]
-): boolean {
-  const requirement = WITNESS_TAXONOMY.find((w) => w.changeType === changeType);
-  if (!requirement) {
-    return false;
-  }
+const TAXONOMY_BY_TYPE = new Map<ChangeType, WitnessRequirement>(
+  WITNESS_TAXONOMY.map((w) => [w.changeType, w])
+);
 
-  const witnessKeyword = requirement.requiredWitness.toLowerCase();
-
-  return graded.some((g) => {
-    if (g.stateClass !== 'witnessed') {
-      return false;
-    }
+/**
+ * Single linear O(N) pass over witnessed items to compute the set of satisfied
+ * ChangeTypes without quadratic nested scans across `changeTypes × evidence`.
+ */
+function computeSatisfiedChangeTypes(graded: GradedEvidence[]): Set<ChangeType> {
+  const satisfied = new Set<ChangeType>();
+  for (const g of graded) {
+    if (g.stateClass !== 'witnessed') continue;
     const haystack = `${g.source} ${g.collectorTool} ${g.inputRef ?? ''} ${g.rationale}`.toLowerCase();
-    if (haystack.includes(witnessKeyword)) {
-      return true;
+
+    for (const req of WITNESS_TAXONOMY) {
+      if (!satisfied.has(req.changeType) && haystack.includes(req.requiredWitness.toLowerCase())) {
+        satisfied.add(req.changeType);
+      }
     }
-    switch (changeType) {
-      case 'dependency-bump':
-        return g.source === 'ci-results' && g.grade === 'high';
-      case 'test-addition':
-        return g.source === 'ci-results' || g.collectorTool.includes('test');
-      case 'new-export':
-        return g.collectorTool.includes('import') || g.collectorTool.includes('analyze');
-      case 'artifact-reader':
-        return g.collectorTool.includes('fixture') || g.collectorTool.includes('on-disk');
-      case 'refactor':
-        return g.collectorTool.includes('diff') || g.inputRef?.includes('diff') === true;
-      case 'config-change':
-        return g.collectorTool.includes('config') || g.collectorTool.includes('smoke');
-      default:
-        return false;
+
+    if (g.source === 'ci-results' && g.grade === 'high') {
+      satisfied.add('dependency-bump');
     }
-  });
+    if (g.source === 'ci-results' || g.collectorTool.includes('test')) {
+      satisfied.add('test-addition');
+    }
+    if (g.collectorTool.includes('import') || g.collectorTool.includes('analyze')) {
+      satisfied.add('new-export');
+    }
+    if (g.collectorTool.includes('fixture') || g.collectorTool.includes('on-disk')) {
+      satisfied.add('artifact-reader');
+    }
+    if (g.collectorTool.includes('diff') || g.inputRef?.includes('diff') === true) {
+      satisfied.add('refactor');
+    }
+    if (g.collectorTool.includes('config') || g.collectorTool.includes('smoke')) {
+      satisfied.add('config-change');
+    }
+  }
+  return satisfied;
 }
 
 function buildWitnessCoverage(
@@ -310,10 +317,15 @@ function buildWitnessCoverage(
     return [];
   }
 
-  return changeTypes.map((changeType) => {
+  // Deduplicate changeTypes (bounded to at most 7 unique ChangeType enum values)
+  // and resolve satisfaction in O(N + K) time.
+  const uniqueTypes = [...new Set(changeTypes)];
+  const satisfied = computeSatisfiedChangeTypes(graded);
+
+  return uniqueTypes.map((changeType) => {
     const requirement =
-      WITNESS_TAXONOMY.find((w) => w.changeType === changeType) ??
-      WITNESS_TAXONOMY.find((w) => w.changeType === 'unknown') ?? {
+      TAXONOMY_BY_TYPE.get(changeType) ??
+      TAXONOMY_BY_TYPE.get('unknown') ?? {
         changeType: 'unknown' as ChangeType,
         requiredWitness: 'execution-trail',
         description: 'Unknown change types require at least one witnessed evidence item.',
@@ -323,7 +335,7 @@ function buildWitnessCoverage(
       changeType,
       requiredWitness: requirement.requiredWitness,
       description: requirement.description,
-      satisfied: hasWitnessForChangeType(changeType, graded),
+      satisfied: satisfied.has(changeType),
     };
   });
 }
@@ -378,6 +390,23 @@ export function computeProvenanceScore(
   referenceTime?: string,
   options?: ComputeProvenanceOptions
 ): ProvenanceScore {
+  if (input.evidence.length > MAX_PROVENANCE_EVIDENCE_ITEMS) {
+    throw new Error(
+      `Provenance input exceeds maximum evidence item count (${input.evidence.length} > ${MAX_PROVENANCE_EVIDENCE_ITEMS}).`
+    );
+  }
+  if (input.changeTypes && input.changeTypes.length > MAX_PROVENANCE_CHANGE_TYPES) {
+    throw new Error(
+      `Provenance input exceeds maximum changeTypes count (${input.changeTypes.length} > ${MAX_PROVENANCE_CHANGE_TYPES}).`
+    );
+  }
+  const serializedBytes = Buffer.byteLength(JSON.stringify(input), 'utf8');
+  if (serializedBytes > MAX_PROVENANCE_INPUT_BYTES) {
+    throw new Error(
+      `Provenance input exceeds maximum payload size (${serializedBytes} bytes > ${MAX_PROVENANCE_INPUT_BYTES} byte limit).`
+    );
+  }
+
   const policy = resolvePolicy(input.policy);
   const now = referenceTime ?? new Date().toISOString();
   const requireReceipts = options?.requireReceipts === true;

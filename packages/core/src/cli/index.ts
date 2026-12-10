@@ -2,38 +2,15 @@
 import { Command } from 'commander';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 
 const requirePkg = createRequire(import.meta.url);
 const pkg = requirePkg('../../package.json') as { version: string };
-import { HarnessConfigSchema, type HarnessConfig } from '../schemas/config.schema.js';
+import { type HarnessConfig } from '../schemas/config.schema.js';
+import { DEFAULT_HARNESS_CONFIG, loadConfigFile } from './config-loader.js';
+import { assertCredentialFreeCliUrl } from '../security/url-safety.js';
 
-/**
- * Built-in fallback used when no --config is passed AND the default qulib.config.ts
- * is absent from the working directory. Mirrors the values in packages/core/qulib.config.ts
- * so `npx @qulib/core analyze --url ... --ephemeral` works in any directory.
- *
- * An EXPLICIT --config pointing at a missing file is always a hard error.
- * This constant lives in the CLI layer — schemas remain additive-only and required
- * fields are NOT converted to defaulted ones.
- */
-export const DEFAULT_HARNESS_CONFIG: HarnessConfig = {
-  maxPagesToScan: 20,
-  maxDepth: 3,
-  minPagesForConfidence: 3,
-  timeoutMs: 30000,
-  retryCount: 2,
-  llmTokenBudget: 4000,
-  testGenerationLimit: 10,
-  enableLlmScenarios: true,
-  readOnlyMode: true,
-  requireHumanReview: true,
-  failOnConsoleError: false,
-  explorer: 'playwright',
-  defaultAdapter: 'playwright',
-  adapters: ['playwright'],
-};
+export { DEFAULT_HARNESS_CONFIG };
 import { analyzeApp } from '../analyze.js';
 import { toAgentSummary } from '../agent-summary.js';
 import { detectAuth } from '../tools/auth/detect.js';
@@ -58,7 +35,6 @@ import { registerBlastRadiusCommand } from './blast-radius-run.js';
 import { computeBlastRadius } from '../tools/repo/blast-radius.js';
 
 const program = new Command();
-const AnalyzeUrlSchema = z.string().url();
 type AnalyzeMode = 'url-only' | 'url-repo';
 
 const FormLoginCliSchema = z.object({
@@ -69,61 +45,6 @@ const FormLoginCliSchema = z.object({
   passwordSelector: z.string().min(1),
   submitSelector: z.string().min(1),
 });
-
-/**
- * Load a harness config from a file path.
- *
- * When `explicit` is false (the user did not pass --config) and the file does
- * not exist, this returns DEFAULT_HARNESS_CONFIG silently rather than crashing.
- * An explicit --config that points at a missing file is always a hard error.
- */
-async function loadConfigFile(relativePath: string, explicit: boolean): Promise<HarnessConfig> {
-  const configPath = resolve(process.cwd(), relativePath);
-
-  // Implicit default + file absent → use built-in fallback, no crash.
-  if (!explicit) {
-    const { existsSync } = await import('node:fs');
-    if (!existsSync(configPath)) {
-      console.error(
-        '[qulib] No qulib.config.ts found in the working directory; using built-in default config. ' +
-          'Pass --config <file> to supply your own.'
-      );
-      return DEFAULT_HARNESS_CONFIG;
-    }
-  }
-
-  const href = pathToFileURL(configPath).href;
-  let configModule: { default?: unknown };
-  try {
-    configModule = await import(href);
-  } catch (err) {
-    // Plain node (the published CLI) cannot import a .ts config directly.
-    if (
-      !configPath.endsWith('.ts') ||
-      (err as NodeJS.ErrnoException).code !== 'ERR_UNKNOWN_FILE_EXTENSION'
-    ) {
-      throw err;
-    }
-    configModule = await importTsConfigViaTsx(configPath, href);
-  }
-  return HarnessConfigSchema.parse(configModule.default);
-}
-
-async function importTsConfigViaTsx(
-  configPath: string,
-  href: string
-): Promise<{ default?: unknown }> {
-  let tsImport: typeof import('tsx/esm/api').tsImport;
-  try {
-    ({ tsImport } = await import('tsx/esm/api'));
-  } catch {
-    throw new Error(
-      `"${configPath}" is a TypeScript config, which this Node runtime cannot import directly. ` +
-        'Install tsx (npm i -D tsx) or point --config at a .js or .mjs config file.'
-    );
-  }
-  return tsImport(href, import.meta.url);
-}
 
 function redactConfigForLog(config: HarnessConfig): Record<string, unknown> {
   const base = { ...config } as Record<string, unknown>;
@@ -189,6 +110,9 @@ async function mergeAuthFromCli(
       );
     }
 
+    if (options.loginUrl) {
+      assertCredentialFreeCliUrl(options.loginUrl, '--login-url');
+    }
     const parsed = FormLoginCliSchema.parse({
       loginUrl: options.loginUrl,
       username: resolvedUsername,
@@ -241,12 +165,12 @@ async function runAnalyze(options: {
   if (options.ephemeral && options.agentSummary) {
     throw new Error('Use either --agent-summary or --ephemeral, not both — pick one stdout output mode.');
   }
-  const validatedUrl = AnalyzeUrlSchema.parse(options.url);
+  const validatedUrl = assertCredentialFreeCliUrl(options.url, '--url').toString();
   const mode: AnalyzeMode = options.repo ? 'url-repo' : 'url-only';
   // configFile is undefined when --config was not explicitly passed (Commander
   // no longer sets a default on the flag so we can distinguish the two cases).
   const configFileExplicit = options.configFile !== undefined;
-  const baseConfig = await loadConfigFile(options.configFile ?? 'qulib.config.ts', configFileExplicit);
+  const baseConfig = await loadConfigFile(options.configFile, configFileExplicit);
   const authMerged = await mergeAuthFromCli(baseConfig, options);
   let priorityPaths: string[] | undefined;
   if (options.repo && options.diff) {
@@ -374,7 +298,7 @@ program
   .requiredOption('--url <url>', 'Base URL of the app to analyze')
   .option('--repo <path>', 'Path to the app repo')
   .option('--prd <path>', 'Path to a PRD markdown file')
-  .option('--config <file>', 'Path to config file (relative to cwd; defaults to qulib.config.ts if present, otherwise built-in defaults are used)')
+  .option('--config <file>', 'Path to config file (relative to cwd; implicit discovery loads non-executable qulib.config.json only, otherwise built-in defaults are used; pass --config explicitly for .ts/.js/.mjs modules)')
   .option(
     '--adapter <type>',
     'Override default test adapter (playwright, cypress-e2e, cypress-component, api)',
@@ -455,7 +379,8 @@ program
   .requiredOption('--url <url>', 'URL of the app or login page')
   .option('--timeout <ms>', 'Navigation timeout in ms', '20000')
   .action(async (options) => {
-    const result = await exploreAuth(options.url, parseInt(options.timeout, 10));
+    const safeUrl = assertCredentialFreeCliUrl(options.url, '--url').toString();
+    const result = await exploreAuth(safeUrl, parseInt(options.timeout, 10));
     console.log(JSON.stringify(result, null, 2));
   });
 
@@ -465,7 +390,8 @@ program
   .requiredOption('--url <url>', 'URL of the app or login page')
   .option('--timeout <ms>', 'Page load timeout in ms', '15000')
   .action(async (options) => {
-    const result = await detectAuth(options.url, parseInt(options.timeout, 10));
+    const safeUrl = assertCredentialFreeCliUrl(options.url, '--url').toString();
+    const result = await detectAuth(safeUrl, parseInt(options.timeout, 10));
     console.log(JSON.stringify(result, null, 2));
   });
 
@@ -517,7 +443,7 @@ authCmd
   .action(async (options) => {
     const { assertHttpUrl, sanitizeUrlForOutput } = await import('../security/url-safety.js');
     const { filterAndSaveStorageState } = await import('../security/storage-state-guard.js');
-    const targetParsed = assertHttpUrl(options.baseUrl, '--base-url');
+    const targetParsed = assertCredentialFreeCliUrl(options.baseUrl, '--base-url');
     const extraOrigins =
       typeof options.allowedOrigins === 'string' && options.allowedOrigins.trim().length > 0
         ? options.allowedOrigins
@@ -534,7 +460,7 @@ authCmd
 
     const { chromium } = await import('@playwright/test');
     const browser = await chromium.launch({ headless: false });
-    const context = await browser.newContext();
+    const context = await browser.newContext({ serviceWorkers: 'block' });
     const page = await context.newPage();
 
     const timeoutMs = parseInt(options.timeout, 10);
@@ -618,19 +544,20 @@ authCmd
       headed?: boolean;
     }) => {
       const effectiveCredFile = options.credentialsFile ?? process.env.QULIB_AUTH_CREDENTIALS_FILE;
+      const safeBaseUrl = assertCredentialFreeCliUrl(options.baseUrl, '--base-url').toString();
       assertExactlyOneCredentialSource(undefined, effectiveCredFile);
       const credentials = await loadOwnerOnlyCredentialsFile(effectiveCredFile!);
 
       const timeoutMs = parseInt(options.timeout, 10);
-      const detection = await detectAuth(options.baseUrl, timeoutMs);
+      const detection = await detectAuth(safeBaseUrl, timeoutMs);
       const { path } = resolveAuthLoginConfig({
-        baseUrl: options.baseUrl,
+        baseUrl: safeBaseUrl,
         authOptions: detection.authOptions,
         credentials,
         authPathId: options.authPath,
       });
 
-      const loginUrl = detection.loginUrl ?? options.baseUrl;
+      const loginUrl = detection.loginUrl ?? safeBaseUrl;
       await runAutomatedAuthLogin({
         loginUrl,
         path,
@@ -639,7 +566,7 @@ authCmd
         headed: Boolean(options.headed),
         timeoutMs,
         successUrlContains: options.successUrlContains,
-        baseUrlHint: options.baseUrl,
+        baseUrlHint: safeBaseUrl,
       });
       process.exit(0);
     }

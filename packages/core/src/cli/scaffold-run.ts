@@ -27,6 +27,7 @@ import { z } from 'zod';
 import { scaffoldTests, type ScaffoldResult } from '../scaffold-tests.js';
 import type { SpecValidationReport } from '../adapters/validate-specs.js';
 import { RecipeIdSchema, type RecipeId } from '../schemas/recipe.schema.js';
+import { assertCredentialFreeCliUrl } from '../security/url-safety.js';
 
 const ScaffoldUrlSchema = z.string().url();
 
@@ -180,7 +181,7 @@ async function writeScaffoldToDisk(files: ScaffoldFile[], outDir: string): Promi
 }
 
 export async function runScaffold(options: ScaffoldRunOptions): Promise<void> {
-  const url = ScaffoldUrlSchema.parse(options.url);
+  const url = assertCredentialFreeCliUrl(ScaffoldUrlSchema.parse(options.url), '--url').toString();
   const framework = FrameworkSchema.parse(options.framework);
 
   if (options.json) {

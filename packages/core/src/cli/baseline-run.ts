@@ -38,8 +38,12 @@ import { GapAnalysisSchema, type GapAnalysis } from '../schemas/gap-analysis.sch
 import { analyzeApp } from '../analyze.js';
 import type { HarnessConfig } from '../schemas/config.schema.js';
 import { readBoundedRegularFile } from '../security/bounded-read.js';
+import { assertCredentialFreeCliUrl } from '../security/url-safety.js';
 
-const UrlSchema = z.string().url();
+const UrlSchema = z.string().transform((val) => {
+  assertCredentialFreeCliUrl(val, '--url');
+  return val;
+});
 
 /** Harness config used when `save --url` crawls live (no repo, read-only, no LLM). */
 function liveCrawlConfig(): HarnessConfig {

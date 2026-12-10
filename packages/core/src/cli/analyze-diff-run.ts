@@ -35,7 +35,11 @@ import { resolve } from 'node:path';
 import type { Command } from 'commander';
 import type { GapAnalysis } from '../schemas/gap-analysis.schema.js';
 import { GapAnalysisSchema } from '../schemas/gap-analysis.schema.js';
-import { readBoundedRegularFile, type BoundedReadOptions } from '../security/bounded-read.js';
+import {
+  parseAllowedReportRootsEnv,
+  readBoundedRegularFile,
+  type BoundedReadOptions,
+} from '../security/bounded-read.js';
 import { compareBaselines } from '../baseline/baseline.js';
 import type {
   BaselineDelta,
@@ -205,7 +209,7 @@ export async function loadGapAnalysisFile(
   try {
     raw = await readBoundedRegularFile(abs, {
       maxBytes: readOptions?.maxBytes ?? 10 * 1024 * 1024,
-      allowedRoots: readOptions?.allowedRoots,
+      allowedRoots: readOptions?.allowedRoots ?? parseAllowedReportRootsEnv(),
       label: readOptions?.label ?? 'qulib report.json',
       requireOwnerOnly: readOptions?.requireOwnerOnly,
     });

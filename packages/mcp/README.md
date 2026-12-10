@@ -96,7 +96,7 @@ Returns a verdict like:
 
 Returns: release confidence score (0–100), accessibility violations (axe-core, WCAG 2 A/AA), broken links, console errors and coverage warnings, prioritized gaps with severity.
 
-Supports optional form-login auth for scanning authenticated pages. If auth is required but not configured, the scan can stop early with `mode: auth-required` and guidance in `detectedAuth` / the decision log.
+Supports authenticated scanning via owner-only (`0600`) Playwright `storage-state` session handles (`~/.qulib/sessions`) or host-local opaque `credentialsHandle` form-login profiles (`~/.qulib/credentials`, requires `QULIB_MCP_ALLOW_FORM_LOGIN=1`). Primary passwords are never accepted in MCP tool schemas or model arguments. If auth is required but not configured, the scan stops early with `mode: auth-required` and guidance in `detectedAuth` / the decision log.
 
 ## Install for Claude Code
 
@@ -173,11 +173,23 @@ Claude will call `analyze_app({ url: "https://example.com" })` and reason about 
 
 ## Authenticated scanning
 
-### Form login (automated)
+### Form login (automated via opaque local credential handle)
 
-> "Use Qulib to scan my staging app at https://staging.example.com. Log in as user@example.com with password Test123, the login form is at /login with selectors [data-testid='email'], [data-testid='password'], and [data-testid='submit']."
+Primary passwords never enter MCP tool schemas or LLM context. Instead, save credentials once on the MCP host in an owner-only (`chmod 600`) JSON file under `~/.qulib/credentials/` (or `QULIB_MCP_CREDENTIALS_DIR`):
 
-Claude will pass auth credentials to `analyze_app`; Qulib signs in, then scans.
+```bash
+mkdir -p -m 700 ~/.qulib/credentials
+cat <<'EOF' > ~/.qulib/credentials/staging-app.json
+{ "username": "qa@staging.example.com", "password": "<secret>", "allowedOrigins": ["https://staging.example.com"] }
+EOF
+chmod 600 ~/.qulib/credentials/staging-app.json
+```
+
+Start the MCP host with `QULIB_MCP_ALLOW_FORM_LOGIN=1` (and optionally `QULIB_MCP_ALLOWED_AUTH_ORIGINS=https://sso.example.com` if login redirects to a separate IdP), then ask Claude using the opaque handle:
+
+> "Use Qulib to scan my staging app at https://staging.example.com using credentialsHandle `staging-app` on `/login` with selectors `[data-testid='email']`, `[data-testid='password']`, and `[data-testid='submit']`."
+
+The stdio MCP server resolves `staging-app` strictly inside `~/.qulib/credentials/` without ever exposing the password to the model, enters origin-only egress lockdown before credential entry, and aborts any unapproved cross-origin requests.
 
 ### OAuth, SSO, magic link, or anything that cannot be scripted
 

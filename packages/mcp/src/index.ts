@@ -34,17 +34,24 @@ import {
   loadGapAnalysisFile,
   detectPromptLeakage,
   scoreBugReport,
+  BUG_REPORT_JUDGE_MODEL,
   scoreDecisions,
   loadDecisionForks,
   validateSpecConformance,
   computeBlastRadius,
   HttpUrlSchema,
+  CredentialFreeHttpUrlSchema,
+  assertCredentialFreeCliUrl,
   isLoopbackUrl,
   sanitizeUrlForOutput,
   defaultMcpStorageStateRoot,
+  defaultMcpCredentialsRoot,
+  resolveMcpCredentialsHandle,
   isOperatorNoEgressEnforced,
   buildMcpBrowserNetworkPolicy,
   parseAllowedFilesystemRootsEnv,
+  parseAllowedReportRootsEnv,
+  assertHttpUrl,
 } from '@qulib/core';
 import type {
   AnalyzeDiffResult,
@@ -59,7 +66,7 @@ import { buildAnalyzeAppMcpPayload } from './analyze-app-mcp-payload.js';
 import { resolveJourneyScenarios } from './journey-input.js';
 import { log } from './logger.js';
 import { safeErrorDetail, toolError } from './tool-error.js';
-import { getJudgeRateLimiter, sessionKey } from './rate-limit.js';
+import { computeLlmCostUnits, getJudgeRateLimiter, sessionKey } from './rate-limit.js';
 import {
   TAP_TIER_ENV,
   buildEntitlementNotice,
@@ -99,29 +106,43 @@ const mcpProgressLog: AnalyzeProgressSink = {
 // "alias" in their descriptions. Removal is planned for 1.0.
 // ---------------------------------------------------------------------------
 
-// NOTE: MCP `auth` shape intentionally flattens the core `AuthConfigSchema` so an LLM
-// can populate it without nested objects. We translate it back into core's nested
-// `AuthConfig` (with `credentials: { username, password }` and `selectors: { ... }`)
-// before passing it to `analyzeApp` below. If core's `AuthConfigSchema` changes, mirror
-// the change here. Drift is allowed because the surfaces serve different consumers
-// (LLM tool input vs internal harness contract), but the translation must stay 1:1.
-const FormLoginMcpAuthSchema = z.object({
+// NOTE: MCP `auth` intentionally NEVER exposes raw primary passwords in any LLM-facing
+// tool schema. Form-login credentials are referenced by an opaque host-local
+// `credentialsHandle` resolved inside the MCP stdio server from owner-only (chmod 600)
+// files under `~/.qulib/credentials/` (or `QULIB_MCP_CREDENTIALS_DIR`).
+// Extra auth/session origins supplied in MCP requests are ALWAYS intersected against
+// host-owned `QULIB_MCP_ALLOWED_AUTH_ORIGINS` (never expanded via target allowlists);
+// untrusted request arguments can select from, never expand, host-approved origins.
+export const FormLoginMcpAuthSchema = z.object({
   type: z.literal('form-login'),
-  loginUrl: HttpUrlSchema,
+  loginUrl: CredentialFreeHttpUrlSchema,
   allowedAuthOrigins: z
-    .array(HttpUrlSchema)
+    .array(CredentialFreeHttpUrlSchema)
     .max(20)
     .optional()
-    .describe('Explicitly approved separate identity-provider origins allowed to receive form credentials.'),
-  username: z.string().max(512),
-  password: z.string().max(1024),
+    .describe(
+      'Optional subset of host-approved extra identity-provider origins (must be present in host QULIB_MCP_ALLOWED_AUTH_ORIGINS).'
+    ),
+  credentialsHandle: z
+    .string()
+    .min(1)
+    .max(128)
+    .regex(/^[A-Za-z0-9._-]+$/, 'credentialsHandle must match ^[A-Za-z0-9._-]+$')
+    .describe(
+      'Opaque local credential handle resolved inside the MCP server from ~/.qulib/credentials/<handle>.json (chmod 600) or QULIB_MCP_CREDENTIALS_DIR.'
+    ),
+  username: z
+    .string()
+    .max(512)
+    .optional()
+    .describe('Optional non-secret username override when not present in the credentials handle file.'),
   usernameSelector: z.string().max(512),
   passwordSelector: z.string().max(512),
   submitSelector: z.string().max(512),
   successUrlContains: z.string().max(512).optional(),
 });
 
-const StorageStateMcpAuthSchema = z.object({
+export const StorageStateMcpAuthSchema = z.object({
   type: z.literal('storage-state'),
   path: z
     .string()
@@ -130,15 +151,84 @@ const StorageStateMcpAuthSchema = z.object({
     .describe(
       'Session handle or relative filename inside the authorized MCP session root (~/.qulib/sessions or QULIB_MCP_STORAGE_STATE_DIR).'
     ),
-  allowedOrigins: z.array(HttpUrlSchema).max(20).optional(),
+  allowedOrigins: z
+    .array(CredentialFreeHttpUrlSchema)
+    .max(20)
+    .optional()
+    .describe(
+      'Optional subset of host-approved extra origins permitted in storage state (must be present in host QULIB_MCP_ALLOWED_AUTH_ORIGINS).'
+    ),
 });
 
 const LoopbackHttpUrlSchema = HttpUrlSchema.refine((u) => isLoopbackUrl(u), {
   message: 'llmBaseUrl must be a loopback HTTP(S) URL (127.0.0.1, localhost, or ::1)',
 });
 
-const AnalyzeInputSchema = z.object({
-  url: HttpUrlSchema,
+export const DEFAULT_HOST_ALLOWED_ANTHROPIC_MODELS = [
+  'claude-haiku-4-5-20251001',
+  'claude-haiku-4-5',
+  'claude-sonnet-4-5-20250929',
+  'claude-sonnet-4-6',
+] as const;
+
+export const DEFAULT_HOST_MAX_OUTPUT_TOKENS_PER_CALL = 4096;
+
+export function parseHostAllowedAuthOriginsEnv(env: NodeJS.ProcessEnv = process.env): Set<string> {
+  const dedicated = env.QULIB_MCP_ALLOWED_AUTH_ORIGINS?.trim();
+  if (!dedicated) return new Set();
+  const out = new Set<string>();
+  for (const token of dedicated.split(',')) {
+    const trimmed = token.trim();
+    if (!trimmed) continue;
+    out.add(assertHttpUrl(trimmed, 'QULIB_MCP_ALLOWED_AUTH_ORIGINS entry').origin);
+  }
+  return out;
+}
+
+export function resolveAndValidateMcpAnthropicModel(
+  requestedModel?: string,
+  defaultModel = BUG_REPORT_JUDGE_MODEL,
+  env: NodeJS.ProcessEnv = process.env
+):
+  | { ok: true; model: string }
+  | { ok: false; error: { content: [{ type: 'text'; text: string }] } } {
+  const effectiveModel = requestedModel?.trim() || defaultModel;
+  const allowedModels = resolveHostAllowedAnthropicModels(env);
+  if (!allowedModels.has(effectiveModel)) {
+    return {
+      ok: false,
+      error: toolError(
+        'QULIB_POLICY_VIOLATION',
+        `Anthropic model "${effectiveModel}" is not in host-approved QULIB_MCP_ALLOWED_ANTHROPIC_MODELS.`,
+        undefined
+      ),
+    };
+  }
+  return { ok: true, model: effectiveModel };
+}
+
+export function resolveHostAllowedAnthropicModels(env: NodeJS.ProcessEnv = process.env): Set<string> {
+  const raw = env.QULIB_MCP_ALLOWED_ANTHROPIC_MODELS?.trim();
+  if (!raw) {
+    return new Set(DEFAULT_HOST_ALLOWED_ANTHROPIC_MODELS);
+  }
+  const parsed = raw
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+  return parsed.length > 0 ? new Set(parsed) : new Set(DEFAULT_HOST_ALLOWED_ANTHROPIC_MODELS);
+}
+
+export function resolveHostMaxOutputTokensPerCall(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.QULIB_MCP_MAX_OUTPUT_TOKENS_PER_CALL?.trim();
+  if (!raw) return DEFAULT_HOST_MAX_OUTPUT_TOKENS_PER_CALL;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 256) return DEFAULT_HOST_MAX_OUTPUT_TOKENS_PER_CALL;
+  return Math.min(32768, Math.floor(parsed));
+}
+
+export const AnalyzeInputSchema = z.object({
+  url: CredentialFreeHttpUrlSchema,
   maxPagesToScan: z.number().int().min(1).max(50).optional(),
   timeoutMs: z.number().int().positive().max(120000).optional(),
   auth: z.discriminatedUnion('type', [FormLoginMcpAuthSchema, StorageStateMcpAuthSchema]).optional(),
@@ -217,15 +307,17 @@ function validateAbsoluteRepoPath(repoPath: string): string {
   return abs;
 }
 
-function willInvokeCloudLlm(opts: {
+function willInvokeLlm(opts: {
   enabled: boolean;
   noEgress?: boolean;
   llmProvider?: string;
   requireApiKey?: boolean;
 }): boolean {
   if (!opts.enabled) return false;
+  // Ollama runs locally (including under QULIB_NO_EGRESS=1) and MUST share the
+  // unified judge rate-limiter and concurrency semaphore.
+  if (opts.llmProvider === 'ollama') return true;
   if (isOperatorNoEgressEnforced() || opts.noEgress === true) return false;
-  if (opts.llmProvider === 'ollama') return false;
   if (opts.requireApiKey !== false && !process.env.ANTHROPIC_API_KEY?.trim()) return false;
   return true;
 }
@@ -253,12 +345,12 @@ if (!process.env.ANTHROPIC_API_KEY && process.env.QULIB_NO_EGRESS !== '1' && !pr
 }
 
 const ExploreAuthToolInputSchema = z.object({
-  url: HttpUrlSchema.describe('Full HTTP(S) URL of the deployed app or login page'),
+  url: CredentialFreeHttpUrlSchema.describe('Full HTTP(S) URL of the deployed app or login page'),
   timeoutMs: z.number().int().positive().max(120000).optional().describe('Navigation timeout in milliseconds (default 20000, max 120000)'),
 });
 
 const DetectAuthToolInputSchema = z.object({
-  url: HttpUrlSchema.describe('Full HTTP(S) URL of the deployed app or login page'),
+  url: CredentialFreeHttpUrlSchema.describe('Full HTTP(S) URL of the deployed app or login page'),
   timeoutMs: z.number().int().positive().max(120000).optional().describe('Page load timeout in milliseconds (default 15000, max 120000)'),
 });
 
@@ -270,6 +362,7 @@ async function handleExploreAuth({
   timeoutMs?: number;
 }): Promise<{ content: [{ type: 'text'; text: string }] }> {
   try {
+    assertCredentialFreeCliUrl(url, 'url');
     log.info(`explore_auth url=${sanitizeUrlForOutput(url)} timeoutMs=${timeoutMs ?? 20000}`);
     const result = await exploreAuth(url, timeoutMs, mcpProgressLog, buildMcpBrowserNetworkPolicy());
     log.info(`explore_auth done authRequired=${result.authRequired} paths=${result.authPaths.length}`);
@@ -284,7 +377,7 @@ async function handleExploreAuth({
 }
 
 const EXPLORE_AUTH_DESCRIPTION =
-  'Use this BEFORE analyze_app when scanning unfamiliar apps. Returns all detected sign-in paths with per-path requirements describing what credentials or actions the agent must collect from the user before calling analyze_app. Combines built-in OAuth/SSO labels, user-local patterns from ~/.qulib/providers.json, and heuristic unknown buttons.';
+  'Use this BEFORE analyze_app when scanning unfamiliar apps. Returns normalized sign-in paths with per-path requirements (storage-state capture via `qulib auth init` or host-local opaque `credentialsHandle` — never ask for or pass raw passwords in MCP arguments). Combines built-in OAuth/SSO labels, user-local patterns from ~/.qulib/providers.json, and sanitized heuristic controls.';
 
 mcpServer.registerTool(
   'explore_auth',
@@ -312,6 +405,7 @@ async function handleDetectAuth({
   timeoutMs?: number;
 }): Promise<{ content: [{ type: 'text'; text: string }] }> {
   try {
+    assertCredentialFreeCliUrl(url, 'url');
     log.info(`detect_auth url=${sanitizeUrlForOutput(url)} timeoutMs=${timeoutMs ?? 15000}`);
     const result = await detectAuth(url, timeoutMs, mcpProgressLog, buildMcpBrowserNetworkPolicy());
     const providerSummary =
@@ -379,20 +473,131 @@ export async function handleAnalyzeApp(
       );
     }
 
+    // Host-owned form-login mutation opt-in: form-login submits an unsafe POST request
+    // and is denied by default unless the host operator opts in (prefer storage-state).
     if (
-      willInvokeCloudLlm({
+      input.auth?.type === 'form-login' &&
+      process.env.QULIB_MCP_ALLOW_FORM_LOGIN !== '1' &&
+      process.env.QULIB_MCP_ALLOW_MUTATIONS !== '1' &&
+      process.env.QULIB_MCP_ALLOW_NON_READONLY !== '1'
+    ) {
+      return toolError(
+        'QULIB_POLICY_VIOLATION',
+        'MCP form-login performs an unsafe credential POST and is disabled by default in read-only mode. Use pre-captured storage-state auth (`qulib auth init`) or set host QULIB_MCP_ALLOW_FORM_LOGIN=1 (or QULIB_MCP_ALLOW_MUTATIONS=1).',
+        undefined
+      );
+    }
+
+    // Reject credential-bearing target/login URLs before logging or browser navigation
+    try {
+      assertCredentialFreeCliUrl(input.url, 'url');
+      if (input.auth?.type === 'form-login') {
+        assertCredentialFreeCliUrl(input.auth.loginUrl, 'auth.loginUrl');
+      }
+    } catch (err) {
+      return toolError(
+        'QULIB_INPUT_INVALID',
+        err instanceof Error ? err.message : 'Credential-bearing URL is not permitted.',
+        undefined
+      );
+    }
+
+    // Host-owned auth/session origin policy: request arguments may only select from
+    // host-approved origins (target origin + QULIB_MCP_ALLOWED_AUTH_ORIGINS).
+    const targetOrigin = assertHttpUrl(input.url, 'url').origin;
+    const hostAllowedAuthOrigins = parseHostAllowedAuthOriginsEnv();
+    let verifiedAuthOrigins: string[] | undefined;
+
+    if (input.auth?.type === 'form-login') {
+      const loginOrigin = assertHttpUrl(input.auth.loginUrl, 'auth.loginUrl').origin;
+      if (loginOrigin !== targetOrigin && !hostAllowedAuthOrigins.has(loginOrigin)) {
+        return toolError(
+          'QULIB_POLICY_VIOLATION',
+          `Cross-origin auth.loginUrl "${loginOrigin}" is not permitted by host QULIB_MCP_ALLOWED_AUTH_ORIGINS.`,
+          undefined
+        );
+      }
+      if (input.auth.allowedAuthOrigins && input.auth.allowedAuthOrigins.length > 0) {
+        const subset: string[] = [];
+        for (const rawOrigin of input.auth.allowedAuthOrigins) {
+          const orig = assertHttpUrl(rawOrigin, 'auth.allowedAuthOrigins').origin;
+          if (orig !== targetOrigin && !hostAllowedAuthOrigins.has(orig)) {
+            return toolError(
+              'QULIB_POLICY_VIOLATION',
+              `Requested auth origin "${orig}" is not in host-owned QULIB_MCP_ALLOWED_AUTH_ORIGINS; untrusted MCP input cannot expand approved credential origins.`,
+              undefined
+            );
+          }
+          subset.push(orig);
+        }
+        verifiedAuthOrigins = [...new Set(subset)];
+      }
+    } else if (input.auth?.type === 'storage-state') {
+      if (input.auth.allowedOrigins && input.auth.allowedOrigins.length > 0) {
+        const subset: string[] = [];
+        for (const rawOrigin of input.auth.allowedOrigins) {
+          const orig = assertHttpUrl(rawOrigin, 'auth.allowedOrigins').origin;
+          if (orig !== targetOrigin && !hostAllowedAuthOrigins.has(orig)) {
+            return toolError(
+              'QULIB_POLICY_VIOLATION',
+              `Requested storage-state origin "${orig}" is not in host-owned QULIB_MCP_ALLOWED_AUTH_ORIGINS; untrusted MCP input cannot expand approved session origins.`,
+              undefined
+            );
+          }
+          subset.push(orig);
+        }
+        verifiedAuthOrigins = [...new Set(subset)];
+      }
+    }
+
+    // Host-owned Anthropic model allowlist & monotonic per-call max output token ceiling
+    const effectiveProvider = input.llmProvider ?? 'anthropic';
+    const hostMaxOutputTokens = resolveHostMaxOutputTokensPerCall();
+    const requestedMaxOutputTokens = Math.max(
+      input.llmMaxOutputTokensPerCall ?? 0,
+      input.llmTokenBudget ?? 0
+    );
+    if (requestedMaxOutputTokens > hostMaxOutputTokens) {
+      return toolError(
+        'QULIB_POLICY_VIOLATION',
+        `Requested max output tokens (${requestedMaxOutputTokens}) exceeds host ceiling QULIB_MCP_MAX_OUTPUT_TOKENS_PER_CALL (${hostMaxOutputTokens}).`,
+        undefined
+      );
+    }
+    if (
+      effectiveProvider === 'anthropic' &&
+      (input.llmModel ||
+        (input.enableLlmScenarios !== false && !isOperatorNoEgressEnforced() && input.noEgress !== true))
+    ) {
+      const modelCheck = resolveAndValidateMcpAnthropicModel(input.llmModel);
+      if (!modelCheck.ok) return modelCheck.error;
+    }
+
+    const effectiveMaxOutputTokens = Math.min(
+      hostMaxOutputTokens,
+      input.llmMaxOutputTokensPerCall ?? input.llmTokenBudget ?? hostMaxOutputTokens
+    );
+
+    if (
+      willInvokeLlm({
         enabled: input.enableLlmScenarios !== false,
         noEgress: input.noEgress,
         llmProvider: input.llmProvider,
       })
     ) {
-      const limited = enforceJudgeRateLimit('qulib_analyze_app', extra, 1);
+      const costUnits = computeLlmCostUnits({
+        calls: 1,
+        maxOutputTokens: effectiveMaxOutputTokens,
+        provider: effectiveProvider,
+        model: input.llmModel,
+      });
+      const limited = enforceJudgeRateLimit('qulib_analyze_app', extra, costUnits);
       if (limited) return limited;
       releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
       if (!releaseConcurrency) {
         return toolError(
           'QULIB_RATE_LIMITED',
-          'Maximum concurrent cloud LLM operations reached. Retry shortly.'
+          'Maximum concurrent LLM operations reached. Retry shortly.'
         );
       }
     }
@@ -404,13 +609,31 @@ export async function handleAnalyzeApp(
         ? { urlContains: input.auth.successUrlContains }
         : {};
 
+    let resolvedFormCredentials:
+      | { username: string; password: string; allowedOrigins: string[] }
+      | undefined;
+    if (input.auth?.type === 'form-login') {
+      const loginOrigin = assertHttpUrl(input.auth.loginUrl, 'auth.loginUrl').origin;
+      resolvedFormCredentials = await resolveMcpCredentialsHandle(input.auth.credentialsHandle, {
+        credentialsDir: defaultMcpCredentialsRoot(),
+        usernameOverride: input.auth.username,
+        expectedOrigins: [...new Set([targetOrigin, loginOrigin, ...(verifiedAuthOrigins ?? [])])],
+      });
+      // Restrict form-login auth origins strictly to the handle's immutable binding
+      const handleBound = new Set(resolvedFormCredentials.allowedOrigins);
+      verifiedAuthOrigins = (verifiedAuthOrigins ?? [loginOrigin]).filter((o) => handleBound.has(o));
+    }
+
     const authConfig =
       input.auth?.type === 'form-login'
         ? {
             type: 'form-login' as const,
             loginUrl: input.auth.loginUrl,
-            ...(input.auth.allowedAuthOrigins && { allowedAuthOrigins: input.auth.allowedAuthOrigins }),
-            credentials: { username: input.auth.username, password: input.auth.password },
+            ...(verifiedAuthOrigins && verifiedAuthOrigins.length > 0 && { allowedAuthOrigins: verifiedAuthOrigins }),
+            credentials: {
+              username: resolvedFormCredentials!.username,
+              password: resolvedFormCredentials!.password,
+            },
             selectors: {
               username: input.auth.usernameSelector,
               password: input.auth.passwordSelector,
@@ -425,7 +648,7 @@ export async function handleAnalyzeApp(
               allowedRootDir: defaultMcpStorageStateRoot(),
               requireOwnerOnly: true,
               strictAllEntriesApproved: true,
-              ...(input.auth.allowedOrigins && { allowedOrigins: input.auth.allowedOrigins }),
+              ...(verifiedAuthOrigins && { allowedOrigins: verifiedAuthOrigins }),
             }
           : undefined;
 
@@ -435,8 +658,8 @@ export async function handleAnalyzeApp(
       minPagesForConfidence: 3,
       timeoutMs: input.timeoutMs ?? 30000,
       retryCount: 0,
-      llmTokenBudget: input.llmTokenBudget ?? input.llmMaxOutputTokensPerCall ?? 4096,
-      llmMaxOutputTokensPerCall: input.llmMaxOutputTokensPerCall,
+      llmTokenBudget: effectiveMaxOutputTokens,
+      llmMaxOutputTokensPerCall: effectiveMaxOutputTokens,
       testGenerationLimit: input.testGenerationLimit ?? 5,
       enableLlmScenarios: input.enableLlmScenarios !== false,
       readOnlyMode: input.readOnlyMode ?? true,
@@ -476,6 +699,16 @@ export async function handleAnalyzeApp(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('Credential handle origin mismatch')) {
+      return toolError('QULIB_POLICY_VIOLATION', msg, undefined);
+    }
+    if (
+      msg.includes('credentialsHandle') ||
+      msg.includes('Credential handle') ||
+      msg.includes('credentials handle file')
+    ) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
     log.error(`analyze_app failed: ${msg}`);
     return toolError('QULIB_SCAN_FAILED', msg, safeErrorDetail(err));
   } finally {
@@ -520,7 +753,7 @@ mcpServer.registerTool(
       const abs = validateAbsoluteRepoPath(repoPath);
       log.info(`qulib_score_automation repoPath=${abs}`);
       const repo = await scanRepo(abs);
-      const maturity = computeAutomationMaturity(repo);
+      const maturity = repo.automationMaturity ?? computeAutomationMaturity(repo);
       const payload =
         includeFullDimensions === true
           ? maturity
@@ -549,7 +782,7 @@ mcpServer.registerTool(
 );
 
 const ScaffoldTestsInputSchema = z.object({
-  url: HttpUrlSchema.describe('HTTP(S) URL of the deployed web app to scaffold tests for'),
+  url: CredentialFreeHttpUrlSchema.describe('HTTP(S) URL of the deployed web app to scaffold tests for'),
   framework: z
     .enum(['cypress-e2e', 'playwright'])
     .optional()
@@ -613,6 +846,16 @@ export async function handleScaffoldTests(
     };
   }
 
+  try {
+    assertCredentialFreeCliUrl(url, 'url');
+  } catch (err) {
+    return toolError(
+      'QULIB_INPUT_INVALID',
+      err instanceof Error ? err.message : 'Credential-bearing URL is not permitted.',
+      undefined
+    );
+  }
+
   let journeyScenarios: ReturnType<typeof resolveJourneyScenarios> | undefined;
   if (journeys && journeys.length > 0) {
     try {
@@ -624,16 +867,29 @@ export async function handleScaffoldTests(
     }
   }
 
+  const hostMaxOutputTokens = resolveHostMaxOutputTokensPerCall();
+  const scaffoldMaxOutputTokens = Math.min(4096, hostMaxOutputTokens);
+
   let releaseConcurrency: (() => void) | null = null;
-  if (!journeyScenarios && willInvokeCloudLlm({ enabled: true })) {
-    const limited = enforceJudgeRateLimit('qulib_scaffold_tests', extra, 1);
-    if (limited) return limited;
-    releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
-    if (!releaseConcurrency) {
-      return toolError(
-        'QULIB_RATE_LIMITED',
-        'Maximum concurrent cloud LLM operations reached. Retry shortly.'
-      );
+  if (!journeyScenarios && !isOperatorNoEgressEnforced()) {
+    const modelCheck = resolveAndValidateMcpAnthropicModel(undefined);
+    if (!modelCheck.ok) return modelCheck.error;
+    if (willInvokeLlm({ enabled: true })) {
+      const costUnits = computeLlmCostUnits({
+        calls: 1,
+        maxOutputTokens: scaffoldMaxOutputTokens,
+        provider: 'anthropic',
+        model: modelCheck.model,
+      });
+      const limited = enforceJudgeRateLimit('qulib_scaffold_tests', extra, costUnits);
+      if (limited) return limited;
+      releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
+      if (!releaseConcurrency) {
+        return toolError(
+          'QULIB_RATE_LIMITED',
+          'Maximum concurrent LLM operations reached. Retry shortly.'
+        );
+      }
     }
   }
 
@@ -644,6 +900,7 @@ export async function handleScaffoldTests(
     const result = await scaffoldTests(url, {
       framework: framework ?? 'cypress-e2e',
       maxPagesToScan: maxPagesToScan ?? 10,
+      llmMaxOutputTokensPerCall: scaffoldMaxOutputTokens,
       progressLog: mcpProgressLog,
       telemetry: telemetrySink,
       networkPolicy: buildMcpBrowserNetworkPolicy(),
@@ -780,8 +1037,8 @@ mcpServer.registerTool(
 // tool-explosion guardrail by composing, not fanning out (index.ts lines 4–10).
 // ---------------------------------------------------------------------------
 
-const ScoreConfidenceInputSchema = z.object({
-  url: HttpUrlSchema.optional().describe('HTTP(S) URL of the deployed app to analyze (runs analyze_app if provided)'),
+export const ScoreConfidenceInputSchema = z.object({
+  url: CredentialFreeHttpUrlSchema.optional().describe('HTTP(S) URL of the deployed app to analyze (runs analyze_app if provided)'),
   repoPath: z
     .string()
     .optional()
@@ -796,8 +1053,8 @@ const ScoreConfidenceInputSchema = z.object({
   subject: z
     .object({
       kind: z.enum(['release', 'pr', 'deploy', 'app', 'repo']).optional(),
-      ref: z.string().optional(),
-      tenantId: z.string().optional(),
+      ref: z.string().max(512).optional(),
+      tenantId: z.string().max(128).optional(),
     })
     .optional()
     .describe('Subject metadata for the confidence verdict; defaults are inferred from url/repoPath'),
@@ -813,8 +1070,9 @@ const ScoreConfidenceInputSchema = z.object({
         'unknown',
       ])
     )
+    .max(20)
     .optional()
-    .describe('Change types in this release — drives witness-coverage gap analysis'),
+    .describe('Change types in this release — drives witness-coverage gap analysis (max 20)'),
   provenancePolicy: z
     .object({
       wsrShipThreshold: z.number().min(0).max(1).optional(),
@@ -842,6 +1100,17 @@ mcpServer.registerTool(
   },
   async ({ url, repoPath, includeViews, subject, changeTypes, provenancePolicy, diffRef }) => {
     try {
+      if (url) {
+        try {
+          assertCredentialFreeCliUrl(url, 'url');
+        } catch (err) {
+          return toolError(
+            'QULIB_INPUT_INVALID',
+            err instanceof Error ? err.message : 'Credential-bearing URL is not permitted.',
+            undefined
+          );
+        }
+      }
       const safeUrlRef = url ? sanitizeUrlForOutput(url) : undefined;
       const subjectRef = subject?.ref ?? safeUrlRef ?? repoPath ?? 'unknown';
       const subjectKind = subject?.kind ?? (url && repoPath ? 'release' : url ? 'app' : 'repo');
@@ -858,7 +1127,7 @@ mcpServer.registerTool(
         const abs = validateAbsoluteRepoPath(repoPath);
         log.info(`qulib_score_confidence: running qulib_score_automation + qulib_score_api repoPath=${abs}`);
         const repo = await scanRepo(abs);
-        maturityResult = computeAutomationMaturity(repo);
+        maturityResult = repo.automationMaturity ?? computeAutomationMaturity(repo);
         const apiSurface = await discoverApiSurfaceWithRepo(abs, repo, { enableTier3: false });
         apiCoverageResult = computeApiCoverage(repo, apiSurface);
         if (diffRef) {
@@ -958,7 +1227,9 @@ mcpServer.registerTool(
 // Grades whether release evidence is WITNESSED or merely CLAIMED.
 // ---------------------------------------------------------------------------
 
-const ScoreProvenanceInputSchema = z.object({
+const MAX_PROVENANCE_PAYLOAD_BYTES = 256 * 1024;
+
+export const ScoreProvenanceInputSchema = z.object({
   evidence: z
     .array(
       z.object({
@@ -980,9 +1251,9 @@ const ScoreProvenanceInputSchema = z.object({
         weight: z.number().min(0).max(1),
         applicability: z.enum(['applicable', 'not_applicable', 'unknown']).optional(),
         blocking: z.boolean().optional(),
-        evidence: z.array(z.string()),
-        recommendations: z.array(z.string()).optional(),
-        reason: z.string().optional(),
+        evidence: z.array(z.string().max(1000)).max(50),
+        recommendations: z.array(z.string().max(1000)).max(50).optional(),
+        reason: z.string().max(2000).optional(),
         collectedAt: z.string().datetime(),
         collector: z.object({
           tool: z.string().max(256),
@@ -993,12 +1264,13 @@ const ScoreProvenanceInputSchema = z.object({
       })
     )
     .min(1)
-    .describe('Evidence bundle to grade — same shape as Release Confidence evidence items'),
+    .max(100)
+    .describe('Evidence bundle to grade (1–100 items) — same shape as Release Confidence evidence items'),
   subject: z
     .object({
       kind: z.enum(['release', 'pr', 'deploy', 'app', 'repo']).default('release'),
-      ref: z.string(),
-      tenantId: z.string().optional(),
+      ref: z.string().max(512),
+      tenantId: z.string().max(128).optional(),
     })
     .describe('What is being graded'),
   changeTypes: z
@@ -1013,8 +1285,9 @@ const ScoreProvenanceInputSchema = z.object({
         'unknown',
       ])
     )
+    .max(20)
     .optional()
-    .describe('Change types in this release for witness-coverage taxonomy'),
+    .describe('Change types in this release for witness-coverage taxonomy (max 20, deduplicated)'),
   policy: z
     .object({
       wsrShipThreshold: z.number().min(0).max(1).optional(),
@@ -1024,6 +1297,63 @@ const ScoreProvenanceInputSchema = z.object({
     .optional()
     .describe('Provenance rubric policy (WSR ship threshold, TTL decay windows)'),
 });
+
+export async function handleScoreProvenance({
+  evidence,
+  subject,
+  changeTypes,
+  policy,
+}: z.infer<typeof ScoreProvenanceInputSchema>): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const payloadBytes = Buffer.byteLength(
+      JSON.stringify({ evidence, subject, changeTypes, policy }),
+      'utf8'
+    );
+    if (payloadBytes > MAX_PROVENANCE_PAYLOAD_BYTES) {
+      return toolError(
+        'QULIB_INPUT_INVALID',
+        `Provenance input payload exceeds ${MAX_PROVENANCE_PAYLOAD_BYTES} byte limit (${payloadBytes} bytes).`,
+        undefined
+      );
+    }
+
+    const normalizedEvidence = evidence.map((item) => ({
+      ...item,
+      applicability: item.applicability ?? ('applicable' as const),
+      blocking: item.blocking ?? false,
+      recommendations: item.recommendations ?? [],
+    }));
+    const uniqueChangeTypes = changeTypes ? [...new Set(changeTypes)] : undefined;
+
+    const ps = computeProvenanceScore(
+      {
+        subject: {
+          kind: subject.kind,
+          ref: subject.ref,
+          tenantId: subject.tenantId ?? 'default',
+        },
+        evidence: normalizedEvidence,
+        changeTypes: uniqueChangeTypes,
+        policy: policy as Parameters<typeof computeProvenanceScore>[0]['policy'],
+      },
+      undefined,
+      { requireReceipts: true }
+    );
+
+    log.info(
+      `qulib_score_provenance done wsr=${ps.wsr ?? 'null'} shipGate=${ps.shipGate} ` +
+        `witnessed=${ps.witnessedMass.toFixed(3)} claimed=${ps.claimedMass.toFixed(3)} stale=${ps.staleMass.toFixed(3)}`
+    );
+
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ provenance: ps }, null, 2) }],
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    log.error(`qulib_score_provenance failed: ${msg}`);
+    return toolError('QULIB_PROVENANCE_FAILED', msg, safeErrorDetail(err));
+  }
+}
 
 mcpServer.registerTool(
   'qulib_score_provenance',
@@ -1035,44 +1365,7 @@ mcpServer.registerTool(
       'and shipGate (ship | no-ship) when WSR falls below threshold. No LLM — fully deterministic.',
     inputSchema: ScoreProvenanceInputSchema,
   },
-  async ({ evidence, subject, changeTypes, policy }) => {
-    try {
-      const normalizedEvidence = evidence.map((item) => ({
-        ...item,
-        applicability: item.applicability ?? ('applicable' as const),
-        blocking: item.blocking ?? false,
-        recommendations: item.recommendations ?? [],
-      }));
-
-      const ps = computeProvenanceScore(
-        {
-          subject: {
-            kind: subject.kind,
-            ref: subject.ref,
-            tenantId: subject.tenantId ?? 'default',
-          },
-          evidence: normalizedEvidence,
-          changeTypes,
-          policy: policy as Parameters<typeof computeProvenanceScore>[0]['policy'],
-        },
-        undefined,
-        { requireReceipts: true }
-      );
-
-      log.info(
-        `qulib_score_provenance done wsr=${ps.wsr ?? 'null'} shipGate=${ps.shipGate} ` +
-          `witnessed=${ps.witnessedMass.toFixed(3)} claimed=${ps.claimedMass.toFixed(3)} stale=${ps.staleMass.toFixed(3)}`
-      );
-
-      return {
-        content: [{ type: 'text', text: JSON.stringify({ provenance: ps }, null, 2) }],
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      log.error(`qulib_score_provenance failed: ${msg}`);
-      return toolError('QULIB_PROVENANCE_FAILED', msg, safeErrorDetail(err));
-    }
-  }
+  handleScoreProvenance
 );
 
 function validateAbsoluteGapAnalysisPath(path: string): string {
@@ -1092,7 +1385,7 @@ export async function handleQulibDiff(input: {
   try {
     const fromPath = validateAbsoluteGapAnalysisPath(input.from);
     const toPath = validateAbsoluteGapAnalysisPath(input.to);
-    const allowedRoots = parseAllowedFilesystemRootsEnv();
+    const allowedRoots = parseAllowedReportRootsEnv();
     log.info(`qulib_diff from=${fromPath} to=${toPath}`);
     const fromGap = await loadGapAnalysisFile(fromPath, process.cwd(), {
       allowedRoots,
@@ -1265,11 +1558,18 @@ function enforceJudgeRateLimit(
 ): { content: [{ type: 'text'; text: string }] } | null {
   const decision = getJudgeRateLimiter().tryConsume(sessionKey(extra), cost);
   if (decision.allowed) return null;
+  if (decision.cumulativeExhausted) {
+    log.warn(`${toolName} cumulative LLM budget exhausted: cost=${cost} remaining=${decision.cumulativeRemaining ?? 0}`);
+    return toolError(
+      'QULIB_RATE_LIMITED',
+      `Cumulative process LLM cost budget exceeded (requested ${cost} unit(s), remaining ${decision.cumulativeRemaining ?? 0}).`
+    );
+  }
   const retryAfterSec = Math.ceil(decision.retryAfterMs / 1000);
   log.warn(`${toolName} rate-limited: cost=${cost} limit=${decision.limit}/min retryAfterMs=${decision.retryAfterMs}`);
   return toolError(
     'QULIB_RATE_LIMITED',
-    `Judge/LLM call rate limit exceeded (requested ${cost} call(s), limit ${decision.limit}/min). Retry in ${retryAfterSec}s.`
+    `Judge/LLM call rate limit exceeded (requested ${cost} unit(s), limit ${decision.limit}/min). Retry in ${retryAfterSec}s.`
   );
 }
 
@@ -1277,7 +1577,22 @@ export async function handleScoreBugReport(
   input: z.infer<typeof ScoreBugReportInputSchema>,
   extra?: { sessionId?: string }
 ): Promise<{ content: [{ type: 'text'; text: string }] }> {
-  const limited = enforceJudgeRateLimit('qulib_score_bug_report', extra, 1);
+  const hostMaxOutputTokens = resolveHostMaxOutputTokensPerCall();
+  const judgeMaxTokens = Math.min(1024, hostMaxOutputTokens);
+  const usingAnthropic = willInvokeLlm({ enabled: true, requireApiKey: true });
+  if (usingAnthropic) {
+    const modelCheck = resolveAndValidateMcpAnthropicModel(undefined, BUG_REPORT_JUDGE_MODEL);
+    if (!modelCheck.ok) return modelCheck.error;
+  }
+  const costUnits = usingAnthropic
+    ? computeLlmCostUnits({
+        calls: 1,
+        maxOutputTokens: judgeMaxTokens,
+        provider: 'anthropic',
+        model: BUG_REPORT_JUDGE_MODEL,
+      })
+    : 1;
+  const limited = enforceJudgeRateLimit('qulib_score_bug_report', extra, costUnits);
   if (limited) return limited;
   const releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
   if (!releaseConcurrency) {
@@ -1288,7 +1603,7 @@ export async function handleScoreBugReport(
   }
   try {
     log.info('qulib_score_bug_report scoring learner report');
-    const result = await scoreBugReport(input);
+    const result = await scoreBugReport(input, { maxOutputTokens: judgeMaxTokens });
     log.info(
       `qulib_score_bug_report done matched=${result.matched} confidence=${result.matchConfidence} path=${result.scoringPath}`
     );
@@ -1382,6 +1697,11 @@ export async function handleScoreDecisions(
     log.warn(`qulib_score_decisions entitlement-shallow tier=${entitlementCtx.tier}`);
   }
 
+  if (enableLlmJudge === true && !isOperatorNoEgressEnforced()) {
+    const modelCheck = resolveAndValidateMcpAnthropicModel(undefined, BUG_REPORT_JUDGE_MODEL);
+    if (!modelCheck.ok) return modelCheck.error;
+  }
+
   let releaseConcurrency: (() => void) | null = null;
   try {
     const norm = normalize(input.forksPath.trim());
@@ -1396,27 +1716,38 @@ export async function handleScoreDecisions(
     const mcpRootOverride = mcpMatch?.root;
     const forks = await loadDecisionForks(effectiveForksPath, mcpRootOverride);
 
+    const hostMaxOutputTokens = resolveHostMaxOutputTokensPerCall();
+    const judgeMaxTokens = Math.min(1024, hostMaxOutputTokens);
+
     if (
-      willInvokeCloudLlm({
+      willInvokeLlm({
         enabled: enableLlmJudge === true,
         requireApiKey: false,
       })
     ) {
+      const modelCheck = resolveAndValidateMcpAnthropicModel(undefined, BUG_REPORT_JUDGE_MODEL);
+      if (!modelCheck.ok) return modelCheck.error;
       if (forks.length > MAX_MCP_DECISION_LLM_FORKS) {
         throw new Error(
           `forks file exceeds maximum LLM-judged fork count (${MAX_MCP_DECISION_LLM_FORKS}); split the file or run deterministic scoring.`
         );
       }
-      const extraCalls = Math.max(0, forks.length - 1);
-      if (extraCalls > 0) {
-        const batchLimited = enforceJudgeRateLimit('qulib_score_decisions', extra, extraCalls);
+      const totalUnits = computeLlmCostUnits({
+        calls: Math.max(1, forks.length),
+        maxOutputTokens: judgeMaxTokens,
+        provider: 'anthropic',
+        model: modelCheck.model,
+      });
+      const extraUnits = Math.max(0, totalUnits - 1);
+      if (extraUnits > 0) {
+        const batchLimited = enforceJudgeRateLimit('qulib_score_decisions', extra, extraUnits);
         if (batchLimited) return batchLimited;
       }
       releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
       if (!releaseConcurrency) {
         return toolError(
           'QULIB_RATE_LIMITED',
-          'Maximum concurrent cloud LLM operations reached. Retry shortly.'
+          'Maximum concurrent LLM operations reached. Retry shortly.'
         );
       }
     }
@@ -1431,6 +1762,7 @@ export async function handleScoreDecisions(
         allowedRoot: mcpRootOverride,
         forks,
         maxLlmForks: MAX_MCP_DECISION_LLM_FORKS,
+        maxOutputTokens: judgeMaxTokens,
       }
     );
     log.info(
@@ -1485,14 +1817,14 @@ const SpecRequirementMcpSchema = z.object({
   text: z.string().min(1).max(2000).describe('The requirement text (untrusted; max 2000 chars)'),
 });
 
-const ValidateSpecInputSchema = z.object({
+export const ValidateSpecInputSchema = z.object({
   requirements: z
     .array(SpecRequirementMcpSchema)
     .min(1)
     .max(100)
     .describe('List of requirements to grade (1–100). Each has an id and text.'),
   observed: z.object({
-    url: z.string().optional().describe('URL of the app that was observed (informational)'),
+    url: CredentialFreeHttpUrlSchema.optional().describe('URL of the app that was observed (informational)'),
     summary: z
       .string()
       .min(1)
@@ -1525,6 +1857,17 @@ export async function handleValidateSpec(
   input: z.infer<typeof ValidateSpecInputSchema>,
   extra?: { sessionId?: string }
 ): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  if (input.observed.url) {
+    try {
+      assertCredentialFreeCliUrl(input.observed.url, 'observed.url');
+    } catch (err) {
+      return toolError(
+        'QULIB_INPUT_INVALID',
+        err instanceof Error ? err.message : 'Credential-bearing URL is not permitted.',
+        undefined
+      );
+    }
+  }
   if (input.noEgress === false && isOperatorNoEgressEnforced()) {
     return toolError(
       'QULIB_POLICY_VIOLATION',
@@ -1541,9 +1884,23 @@ export async function handleValidateSpec(
     log.warn(`qulib_validate_spec entitlement-shallow tier=${entitlementCtx.tier}`);
   }
 
+  const effectiveProvider = input.llmProvider ?? 'anthropic';
+  const hostMaxOutputTokens = resolveHostMaxOutputTokensPerCall();
+  const judgeMaxTokens = Math.min(512, hostMaxOutputTokens);
+  if (
+    effectiveProvider === 'anthropic' &&
+    (input.llmModel ||
+      (effectiveInput.enableLlmJudge === true &&
+        !isOperatorNoEgressEnforced() &&
+        effectiveInput.noEgress !== true))
+  ) {
+    const modelCheck = resolveAndValidateMcpAnthropicModel(input.llmModel, BUG_REPORT_JUDGE_MODEL);
+    if (!modelCheck.ok) return modelCheck.error;
+  }
+
   let releaseConcurrency: (() => void) | null = null;
   if (
-    willInvokeCloudLlm({
+    willInvokeLlm({
       enabled: effectiveInput.enableLlmJudge === true,
       noEgress: effectiveInput.noEgress,
       llmProvider: effectiveInput.llmProvider,
@@ -1551,13 +1908,19 @@ export async function handleValidateSpec(
     })
   ) {
     const projectedCalls = Math.max(1, effectiveInput.requirements.length);
-    const limited = enforceJudgeRateLimit('qulib_validate_spec', extra, projectedCalls);
+    const projectedUnits = computeLlmCostUnits({
+      calls: projectedCalls,
+      maxOutputTokens: judgeMaxTokens,
+      provider: effectiveProvider,
+      model: effectiveInput.llmModel ?? BUG_REPORT_JUDGE_MODEL,
+    });
+    const limited = enforceJudgeRateLimit('qulib_validate_spec', extra, projectedUnits);
     if (limited) return limited;
     releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
     if (!releaseConcurrency) {
       return toolError(
         'QULIB_RATE_LIMITED',
-        'Maximum concurrent cloud LLM operations reached. Retry shortly.'
+        'Maximum concurrent LLM operations reached. Retry shortly.'
       );
     }
   }
@@ -1571,6 +1934,7 @@ export async function handleValidateSpec(
       llmModel: effectiveInput.llmModel,
       llmBaseUrl: effectiveInput.llmBaseUrl,
       noEgress: effectiveInput.noEgress,
+      maxOutputTokens: judgeMaxTokens,
     });
     log.info(
       `qulib_validate_spec done verdict=${result.verdict} conformanceRate=${result.conformanceRate} unmet=${result.unmet.length}`

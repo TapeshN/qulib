@@ -83,11 +83,22 @@ export function resolveChromiumExecutablePath(): string | null {
   return null;
 }
 
+/**
+ * Chromium launch arguments that disable non-proxied UDP / WebRTC ICE egress so
+ * target JavaScript cannot bypass Playwright HTTP/WebSocket network firewalls.
+ */
+export const DEFAULT_CHROMIUM_SECURITY_ARGS = [
+  '--webrtc-ip-handling-policy=disable_non_proxied_udp',
+  '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+  '--disable-features=WebRtcHideLocalIpsWithMdns',
+] as const;
+
 export async function launchBrowser(): Promise<Browser> {
   const executablePath = resolveChromiumExecutablePath();
   try {
     return await chromium.launch({
       headless: true,
+      args: [...DEFAULT_CHROMIUM_SECURITY_ARGS],
       ...(executablePath ? { executablePath } : {}),
     });
   } catch (err) {

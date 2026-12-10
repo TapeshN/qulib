@@ -7,6 +7,75 @@ import { StateManager } from '../harness/state-manager.js';
 import { logDecision } from '../harness/decision-logger.js';
 import type { RunArtifactsOptions } from '../harness/run-options.js';
 import { emitTelemetry, redactUrlForTelemetry } from '../telemetry/emit.js';
+import {
+  redactSecretsInText,
+  sanitizeHeadersForRetention,
+  sanitizeUrlForOutput,
+  sanitizeUrlPathname,
+} from '../security/url-safety.js';
+
+function sanitizeLinkEntry(link: string): string {
+  if (link.startsWith('/') && !link.startsWith('//')) {
+    const clean = link.split('?')[0]!.split('#')[0]!;
+    return sanitizeUrlPathname(clean);
+  }
+  return sanitizeUrlForOutput(link);
+}
+
+function sanitizeRouteInventoryAtBoundary(raw: RouteInventory): RouteInventory {
+  return {
+    ...raw,
+    baseUrl: sanitizeUrlForOutput(raw.baseUrl),
+    routes: raw.routes.map((route) => {
+      const safeHeaders = sanitizeHeadersForRetention(route.headers);
+      const { headers: _rawHeaders, ...restRoute } = route;
+      return {
+        ...restRoute,
+        path: sanitizeUrlPathname(restRoute.path),
+        pageTitle: redactSecretsInText(restRoute.pageTitle),
+        links: restRoute.links.map(sanitizeLinkEntry),
+        buttonLabels: restRoute.buttonLabels.map((b) => redactSecretsInText(b)),
+        consoleErrors: restRoute.consoleErrors.map((e) => redactSecretsInText(e)),
+        brokenLinks: restRoute.brokenLinks.map((bl) => ({
+          ...bl,
+          url: sanitizeLinkEntry(bl.url),
+          ...(bl.reason ? { reason: redactSecretsInText(bl.reason) } : {}),
+        })),
+        ...(safeHeaders ? { headers: safeHeaders } : {}),
+        ...(restRoute.bodySnippet ? { bodySnippet: redactSecretsInText(restRoute.bodySnippet) } : {}),
+        ...(restRoute.noOpControls
+          ? {
+              noOpControls: restRoute.noOpControls.map((n) => ({
+                ...n,
+                selector: redactSecretsInText(n.selector),
+                label: redactSecretsInText(n.label),
+              })),
+            }
+          : {}),
+        ...(restRoute.semanticElements
+          ? {
+              semanticElements: restRoute.semanticElements.map((el) => ({
+                ...el,
+                name: redactSecretsInText(el.name),
+                ...(el.testId ? { testId: redactSecretsInText(el.testId) } : {}),
+                ...(el.elemId ? { elemId: redactSecretsInText(el.elemId) } : {}),
+                ...(el.hrefPath ? { hrefPath: sanitizeUrlPathname(el.hrefPath) } : {}),
+              })),
+            }
+          : {}),
+        ...(restRoute.layoutViolations
+          ? {
+              layoutViolations: restRoute.layoutViolations.map((lv) => ({
+                ...lv,
+                selector: redactSecretsInText(lv.selector),
+                detail: redactSecretsInText(lv.detail),
+              })),
+            }
+          : {}),
+      };
+    }),
+  };
+}
 
 export interface ObserveResult {
   routes: RouteInventory;
@@ -34,7 +103,7 @@ export async function observe(
   });
 
   const rawRoutes = await explorer.explore(baseUrl, config, artifacts);
-  const routes = RouteInventorySchema.parse(rawRoutes);
+  const routes = RouteInventorySchema.parse(sanitizeRouteInventoryAtBoundary(rawRoutes));
   if (artifacts.writeArtifacts) {
     await stateManager.writeState('discovered-routes.json', routes, RouteInventorySchema);
   }

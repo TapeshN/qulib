@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { lstat } from 'node:fs/promises';
-import { posix, relative, resolve } from 'node:path';
+import { lstat, realpath } from 'node:fs/promises';
+import { posix, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
-import { readBoundedRegularFile } from '../../security/bounded-read.js';
+import { parseAllowedFilesystemRootsEnv, readBoundedRegularFile } from '../../security/bounded-read.js';
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_GIT_DIFF_TIMEOUT_MS = 10_000;
@@ -43,6 +43,8 @@ export interface ResolveGitChangedFilesOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   gitBinary?: string;
+  /** Optional allowed filesystem roots; discovered Git top-level must reside inside one of them. */
+  allowedRoots?: string[];
 }
 
 const UNSAFE_GIT_CONFIG_DIRECTIVE_RE =
@@ -75,7 +77,31 @@ async function inspectGitConfigFile(configPath: string): Promise<void> {
   }
 }
 
-async function assertSafeGitMetadata(repoPath: string): Promise<void> {
+async function assertPathInsideAllowedRoots(
+  candidatePath: string,
+  allowedRoots: string[] | undefined,
+  label: string
+): Promise<string> {
+  const canonicalCandidate = await realpath(resolve(candidatePath)).catch(() => resolve(candidatePath));
+  if (allowedRoots && allowedRoots.length > 0) {
+    let allowed = false;
+    for (const root of allowedRoots) {
+      const canonicalRoot = await realpath(resolve(root)).catch(() => resolve(root));
+      if (canonicalCandidate === canonicalRoot || canonicalCandidate.startsWith(canonicalRoot + sep)) {
+        allowed = true;
+        break;
+      }
+    }
+    if (!allowed) {
+      throw new Error(
+        `Security violation: ${label} resolves outside configured allowed roots; refusing parent-worktree/gitdir escape.`
+      );
+    }
+  }
+  return canonicalCandidate;
+}
+
+async function assertSafeGitMetadata(repoPath: string, allowedRoots?: string[]): Promise<void> {
   const dotGitPath = resolve(repoPath, '.git');
   let gitStat;
   try {
@@ -99,7 +125,11 @@ async function assertSafeGitMetadata(repoPath: string): Promise<void> {
     });
     const match = pointer.match(/^\s*gitdir:\s*(.+)\s*$/m);
     if (match?.[1]) {
-      const resolvedGitDir = resolve(repoPath, match[1].trim());
+      const resolvedGitDir = await assertPathInsideAllowedRoots(
+        resolve(repoPath, match[1].trim()),
+        allowedRoots,
+        'discovered .git gitdir pointer'
+      );
       await inspectGitConfigFile(resolve(resolvedGitDir, 'config'));
       const commonDirFile = resolve(resolvedGitDir, 'commondir');
       if (existsSync(commonDirFile)) {
@@ -107,7 +137,12 @@ async function assertSafeGitMetadata(repoPath: string): Promise<void> {
           await readBoundedRegularFile(commonDirFile, { maxBytes: 4096, label: '.git commondir' })
         ).trim();
         if (commonRel) {
-          await inspectGitConfigFile(resolve(resolvedGitDir, commonRel, 'config'));
+          const resolvedCommonDir = await assertPathInsideAllowedRoots(
+            resolve(resolvedGitDir, commonRel),
+            allowedRoots,
+            'discovered .git commondir'
+          );
+          await inspectGitConfigFile(resolve(resolvedCommonDir, 'config'));
         }
       }
     }
@@ -120,27 +155,97 @@ export async function resolveGitChangedFiles(
   options: ResolveGitChangedFilesOptions = {}
 ): Promise<string[]> {
   const safeRef = validateGitDiffRef(diffRef);
-  await assertSafeGitMetadata(repoPath);
+  const absRepoPath = resolve(repoPath);
+  const canonicalRepoPath = await realpath(absRepoPath).catch(() => absRepoPath);
+  const effectiveAllowedRoots = options.allowedRoots ?? parseAllowedFilesystemRootsEnv();
+  await assertSafeGitMetadata(canonicalRepoPath, effectiveAllowedRoots);
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_DIFF_TIMEOUT_MS;
+  const gitBinary = options.gitBinary ?? 'git';
+  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  const safeGitFlags = [
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'diff.external=',
+    '-c',
+    'diff.relative=false',
+    '-c',
+    'core.hooksPath=/dev/null',
+  ];
+
+  // Discover canonical Git top-level, git-dir, and git-common-dir FIRST so a nested allowed
+  // subdirectory or `.git` gitfile pointer cannot escape into an unauthorized parent/external
+  // repository or uninspected `.git/config`.
+  let revParseRaw: string;
+  try {
+    ({ stdout: revParseRaw } = await execFileAsync(
+      gitBinary,
+      [...safeGitFlags, '-C', canonicalRepoPath, 'rev-parse', '--show-toplevel', '--git-dir', '--git-common-dir'],
+      {
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        killSignal: 'SIGKILL',
+        maxBuffer: 64 * 1024,
+        signal: options.signal,
+        env: gitEnv,
+      }
+    ));
+  } catch (err) {
+    const procErr = err as { killed?: boolean; signal?: string; code?: string };
+    if (procErr.killed || procErr.signal === 'SIGKILL' || procErr.code === 'ABORT_ERR') {
+      throw new Error(`git rev-parse timed out or was cancelled after ${timeoutMs}ms`);
+    }
+    throw err;
+  }
+
+  const revLines = revParseRaw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (revLines.length < 3) {
+    throw new Error('git rev-parse did not return toplevel, git-dir, and git-common-dir.');
+  }
+
+  const discoveredToplevel = await assertPathInsideAllowedRoots(
+    revLines[0]!,
+    effectiveAllowedRoots,
+    'discovered Git repository top-level'
+  );
+  const discoveredGitDir = await assertPathInsideAllowedRoots(
+    resolve(canonicalRepoPath, revLines[1]!),
+    effectiveAllowedRoots,
+    'discovered Git directory (--git-dir)'
+  );
+  const discoveredGitCommonDir = await assertPathInsideAllowedRoots(
+    resolve(canonicalRepoPath, revLines[2]!),
+    effectiveAllowedRoots,
+    'discovered Git common directory (--git-common-dir)'
+  );
+
+  if (discoveredToplevel !== canonicalRepoPath) {
+    await assertSafeGitMetadata(discoveredToplevel, effectiveAllowedRoots);
+  }
+  await inspectGitConfigFile(resolve(discoveredGitDir, 'config'));
+  if (discoveredGitCommonDir !== discoveredGitDir) {
+    await inspectGitConfigFile(resolve(discoveredGitCommonDir, 'config'));
+  }
+
   let stdout: string;
   try {
     ({ stdout } = await execFileAsync(
-      options.gitBinary ?? 'git',
+      gitBinary,
       [
-        '-c',
-        'core.fsmonitor=false',
-        '-c',
-        'diff.external=',
-        '-c',
-        'core.hooksPath=/dev/null',
+        ...safeGitFlags,
         '-C',
-        repoPath,
+        canonicalRepoPath,
         'diff',
+        '--no-relative',
         '--no-ext-diff',
         '--no-textconv',
         '--name-only',
         safeRef,
         '--',
+        '.',
       ],
       {
         encoding: 'utf8',
@@ -148,7 +253,7 @@ export async function resolveGitChangedFiles(
         killSignal: 'SIGKILL',
         maxBuffer: MAX_GIT_DIFF_BUFFER_BYTES,
         signal: options.signal,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+        env: gitEnv,
       }
     ));
   } catch (err) {
@@ -158,14 +263,21 @@ export async function resolveGitChangedFiles(
     }
     throw err;
   }
-  return [
-    ...new Set(
-      stdout
-        .split(/\r?\n/)
-        .map((line) => toPosix(line.trim()))
-        .filter(Boolean)
-    ),
-  ];
+
+  // Filter every returned path to stay canonically inside canonicalRepoPath
+  const scopedFiles: string[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const trimmed = toPosix(rawLine.trim());
+    if (!trimmed) continue;
+    const absChanged = resolve(discoveredToplevel, trimmed);
+    if (absChanged === canonicalRepoPath || absChanged.startsWith(canonicalRepoPath + sep)) {
+      const relToRepo = toPosix(relative(canonicalRepoPath, absChanged));
+      if (relToRepo && !relToRepo.startsWith('..')) {
+        scopedFiles.push(relToRepo);
+      }
+    }
+  }
+  return [...new Set(scopedFiles)];
 }
 
 const IMPORT_SPECIFIER_RE =

@@ -317,7 +317,7 @@ describe('Security hardening controls (Daybreak scan remediations)', () => {
         });
         res.end(`<!doctype html><html><head><title>App</title></head><body>
           <main><h1>Authenticated Workspace</h1></main>
-          <form action="/dashboard" method="GET">
+          <form action="/dashboard" method="POST">
             <label>User <input name="user" type="text" /></label>
             <label>Pass <input name="pass" type="password" /></label>
             <button type="submit">Log in</button>

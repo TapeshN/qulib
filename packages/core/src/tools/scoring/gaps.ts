@@ -3,6 +3,7 @@ import { GapSchema, type GapAnalysis, type Gap } from '../../schemas/gap-analysi
 import type { RouteInventory } from '../../schemas/route-inventory.schema.js';
 import type { RepoAnalysis } from '../../schemas/repo-analysis.schema.js';
 import type { HarnessConfig } from '../../schemas/config.schema.js';
+import { redactSecretsInText, sanitizeUrlPathname } from '../../security/url-safety.js';
 
 // TODO: Add category-specific weight overrides (e.g., auth-surface gaps should cost more than untested-route gaps by default).
 // Requires a 2D weight matrix: { [severity]: { [category]: number } }.
@@ -114,13 +115,14 @@ export function analyzeGaps(
   let hasNavigationFailures = false;
 
   for (const route of routes.routes) {
-    if (repo && !coveredPaths.has(route.path)) {
-      const highRisk = /checkout|payment|auth|login|order/i.test(route.path);
+    const safeRoutePath = sanitizeUrlPathname(route.path);
+    if (repo && !coveredPaths.has(safeRoutePath) && !coveredPaths.has(route.path)) {
+      const highRisk = /checkout|payment|auth|login|order/i.test(safeRoutePath);
       addGap({
         id: randomUUID(),
-        path: route.path,
+        path: safeRoutePath,
         severity: highRisk ? 'high' : 'medium',
-        reason: `Route is not covered by existing tests: ${route.path}`,
+        reason: `Route is not covered by existing tests: ${safeRoutePath}`,
         category: 'untested-route',
       });
     }
@@ -130,15 +132,15 @@ export function analyzeGaps(
       hasNavigationFailures = true;
       addGap({
         id: randomUUID(),
-        path: route.path,
+        path: safeRoutePath,
         severity: 'high',
-        reason: `Navigation failed: ${navErrors.join('; ')}`,
+        reason: `Navigation failed: ${redactSecretsInText(navErrors.join('; '))}`,
         category: 'console-error',
       });
     } else if (route.consoleErrors.length > 0) {
       addGap({
         id: randomUUID(),
-        path: route.path,
+        path: safeRoutePath,
         severity: 'high',
         reason: `Console errors detected (${route.consoleErrors.length})`,
         category: 'console-error',
@@ -148,7 +150,7 @@ export function analyzeGaps(
     if (route.brokenLinks.length > 0) {
       addGap({
         id: randomUUID(),
-        path: route.path,
+        path: safeRoutePath,
         severity: 'medium',
         reason: `Broken or invalid links detected (${route.brokenLinks.length})`,
         category: 'broken-link',
@@ -167,7 +169,7 @@ export function analyzeGaps(
               : 'low';
       addGap({
         id: randomUUID(),
-        path: route.path,
+        path: safeRoutePath,
         severity,
         reason: `A11y violation ${violation.id} (${violation.impact}): ${violation.helpUrl}`,
         category: 'a11y',
@@ -185,9 +187,9 @@ export function analyzeGaps(
               : 'medium';
       addGap({
         id: randomUUID(),
-        path: route.path,
+        path: safeRoutePath,
         severity,
-        reason: `Layout geometry [${lv.kind}] (${lv.viewport}): ${lv.detail}`,
+        reason: `Layout geometry [${lv.kind}] (${lv.viewport}): ${redactSecretsInText(lv.detail)}`,
         category: 'layout-geometry',
       });
     }
@@ -195,9 +197,9 @@ export function analyzeGaps(
     for (const noop of route.noOpControls ?? []) {
       addGap({
         id: randomUUID(),
-        path: route.path,
+        path: safeRoutePath,
         severity: 'medium',
-        reason: `No-op interactive control (${noop.triggerKind}): clicking "${noop.label}" (${noop.selector}) produced no observable DOM, ARIA, or network state change`,
+        reason: `No-op interactive control (${noop.triggerKind}): clicking "${redactSecretsInText(noop.label)}" (${redactSecretsInText(noop.selector)}) produced no observable DOM, ARIA, or network state change`,
         category: 'no-op-control',
       });
     }

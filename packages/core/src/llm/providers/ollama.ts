@@ -2,7 +2,7 @@ import type { LlmCallOptions, LlmCallResult, LlmProvider } from '../provider.int
 import type { TelemetrySink } from '../../telemetry/telemetry.interface.js';
 import { emitTelemetry } from '../../telemetry/emit.js';
 import { isNoEgressActive } from '../provider-registry.js';
-import { redactSecretsInText } from '../../security/url-safety.js';
+import { assertOutboundPromptSecretFree, redactSecretsInText } from '../../security/url-safety.js';
 import {
   assertAllowedBrowserTargetUrl,
   buildMcpBrowserNetworkPolicy,
@@ -89,6 +89,10 @@ export class OllamaProvider implements LlmProvider {
 
     const safePrompt = redactSecretsInText(prompt);
     const safeSystem = options?.system ? redactSecretsInText(options.system) : undefined;
+    assertOutboundPromptSecretFree(safePrompt, undefined, 'Ollama user prompt');
+    if (safeSystem) {
+      assertOutboundPromptSecretFree(safeSystem, undefined, 'Ollama system prompt');
+    }
     const started = Date.now();
     emitTelemetry(this.telemetry, 'llm.call.started', this.sessionId, {
       model: this.model,
