@@ -13,7 +13,7 @@ On npm: **`@qulib/core`** (engine + CLI `qulib`) and **`@qulib/mcp`** (MCP serve
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![CI](https://github.com/TapeshN/qulib/actions/workflows/ci.yml/badge.svg)](https://github.com/TapeshN/qulib/actions/workflows/ci.yml)
 
-**Status:** [`@qulib/core`](https://www.npmjs.com/package/@qulib/core) and [`@qulib/mcp`](https://www.npmjs.com/package/@qulib/mcp) **v0.15.0** — adds dual-viewport layout geometry auditing, bounded mutation-safe stateful UI exploration, PR `git diff` blast-radius mapping (`qulib blast-radius`), accessibility-tree selector vs. structural drift attribution, local `--no-egress` Ollama inference, cryptographic HMAC provenance receipts, and DNS-pinned SSRF/auth security hardening. See [`CHANGELOG.md`](./CHANGELOG.md) and [`roadmap.json`](./roadmap.json) for the path to v1.0.0.
+**Status:** [`@qulib/core`](https://www.npmjs.com/package/@qulib/core) and [`@qulib/mcp`](https://www.npmjs.com/package/@qulib/mcp) **v0.15.1** are live on npm with SLSA OIDC provenance — featuring dual-viewport layout geometry auditing, bounded mutation-safe stateful UI exploration, PR `git diff` blast-radius mapping (`qulib blast-radius`), accessibility-tree selector vs. structural drift attribution, local `--no-egress` Ollama inference, cryptographic HMAC provenance receipts, and DNS-pinned SSRF/auth security hardening. See [`CHANGELOG.md`](./CHANGELOG.md), [`SECURITY.md`](./SECURITY.md), and [`roadmap.json`](./roadmap.json) for the path to v1.0.0.
 
 ---
 
@@ -122,7 +122,7 @@ npx @qulib/core score-automation --repo /path/to/repo
 # or equivalently: npx @qulib/core automation-score --repo /path/to/repo
 ```
 
-**Score pivotal-decision forks (LLM-judge tool — now in the CLI):**
+**Score pivotal-decision forks (deterministic + optional LLM judge):**
 
 ```bash
 npx @qulib/core score-decisions --forks agent-decisions.jsonl
@@ -139,7 +139,7 @@ The `--forks` file is a JSONL file, one `DecisionFork` object per line. Each for
 
 The `--min-quality <n>` gate (0..1) exits non-zero when `aggregate.meanDecisionQuality < n` and prints `[qulib] GATE: PASS|FAIL — <reason>`. In `--json` mode the gate line goes to stderr so stdout stays pure JSON.
 
-**Score a learner bug report (LLM-judge tool — now in the CLI):**
+**Score a learner bug report (deterministic + optional LLM judge):**
 
 ```bash
 npx @qulib/core score-bug-report --input bug-report.json
@@ -237,7 +237,7 @@ The agent will call **`qulib_score_confidence`** for the fused release verdict, 
 | `qulib_analyze_app` | Live-app gaps — a11y, layout geometry, stateful UI probes, broken links, console errors, release confidence. |
 | `qulib_score_automation` | Repo test-maturity from L1 (none) to L5 (advanced), across 6–7 scored dimensions. |
 | `qulib_score_api` | API endpoint discovery + test coverage: are your routes exercised? |
-| `qulib_scaffold_tests` | Ready-to-run Cypress spec + config, generated from a live crawl. |
+| `qulib_scaffold_tests` | Ready-to-run Playwright or Cypress specs + config, generated from a live crawl, 7 built-in recipes, or Chrome DevTools Recorder journeys. |
 | **`qulib_diff`** | Structured diff between two analyze outputs — added findings, resolved findings, severity changes, and a confidence delta. |
 | **`qulib_detect_prompt_leakage`** | Scan a page surface for signals that AI system prompts or agent instructions are inadvertently exposed publicly. |
 | **`qulib_score_bug_report`** *(opt-in: `QULIB_ENABLE_EVAL_TOOLS=1`)* | LLM-as-judge of a learner bug report against a planted-bug target — matched verdict, rubric (coverage/severity/repro/evidence), and feedback. Falls back to deterministic scoring without `ANTHROPIC_API_KEY`. |
@@ -266,8 +266,8 @@ jobs:
         uses: TapeshN/qulib/.github/actions/qulib-analyze@v1
         with:
           url: https://your-app.example.com
-          fail-on: fail        # fail (default) | warn | never
-          qulib-version: 0.10.0 # pin a version for reproducible CI
+          fail-on: fail         # fail (default) | warn | never
+          qulib-version: 0.15.1 # pin a version for reproducible CI
 ```
 
 ### Option B — reusable workflow (whole job in one line)
@@ -434,6 +434,25 @@ qulib analyze --url https://staging.example.com
 qulib baseline save --url https://staging.example.com --from-report output/report.json
 qulib baseline compare --url https://staging.example.com --json
 ```
+
+### Diff two reports directly (`analyze-diff`)
+
+```bash
+npx @qulib/core analyze-diff --from baseline-report.json --to current-report.json
+```
+
+---
+
+## Security by default
+
+Qulib is hardened for untrusted checkouts, staging/production crawls, and AI agent hosts:
+
+- **DNS-pinned browser firewall & SSRF defense:** Unconditionally blocks cloud metadata endpoints (IPv4/IPv6/DNS), pins non-private hostnames to validated IPs behind a bounded semaphore queue, validates every `3xx` redirect hop, blocks Service Workers and read-only WebSockets, and neutralizes WebRTC non-proxied UDP leaks.
+- **Zero raw passwords in CLI `argv` or MCP schemas:** CLI form login reads owner-only (`chmod 600`) `--auth-credentials-file`; MCP resolves opaque host-local `credentialsHandle` profiles bound to immutable `allowedOrigins`, entering origin-only egress lockdown and enforcing `POST`-only forms before credential entry.
+- **Non-executable implicit config policy & bounded file I/O:** Running `qulib` in an unfamiliar repo never executes `qulib.config.ts`/`.js`/`.mjs` without explicit `--config`; `.git` worktree/gitfile paths and report/repo readers enforce `O_NOFOLLOW` canonical root containment.
+- **Strict `--no-egress` & outbound secret boundary scans:** `QULIB_NO_EGRESS=1` is a monotonic floor (pair with loopback Ollama), and credentials, cookies, PEM keys, and provider PATs are scrubbed across reports, telemetry, generated tests, and outbound LLM prompts.
+
+Full details and reporting policy: [`SECURITY.md`](./SECURITY.md).
 
 ---
 
