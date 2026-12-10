@@ -5,6 +5,11 @@ import type { AuthPath, DetectedAuth } from '../../schemas/config.schema.js';
 import type { AnalyzeProgressSink } from '../../harness/progress-log.js';
 import { launchBrowser } from '../explorers/browser.js';
 import { BUILT_IN_OAUTH_PROVIDERS } from './providers.js';
+import { assertHttpUrl, sanitizeUrlForOutput } from '../../security/url-safety.js';
+import {
+  resolveAuthorizedStorageStatePath,
+  type ValidateStorageStateFileOptions,
+} from '../../security/storage-state-guard.js';
 
 export type StorageStateInvalidReason =
   | 'missing-file'
@@ -444,24 +449,54 @@ export async function waitForReturnToOrigin(
 export async function validateStorageState(
   url: string,
   storagePath: string,
-  timeoutMs = 10000
+  timeoutMs = 10000,
+  securityOptions: ValidateStorageStateFileOptions = {}
 ): Promise<StorageStateValidationResult> {
   let expectedOrigin: string;
   try {
-    expectedOrigin = new URL(url).origin;
+    expectedOrigin = assertHttpUrl(url, 'target URL').origin;
   } catch {
     return {
       valid: false,
       reasonCode: 'unknown',
-      reason: 'target URL could not be parsed for origin matching',
+      reason: 'target URL must be a valid http:// or https:// URL',
     };
   }
 
-  const storageAbs = resolve(process.cwd(), storagePath);
+  let storageAbs: string;
+  try {
+    storageAbs = await resolveAuthorizedStorageStatePath(storagePath, {
+      ...securityOptions,
+      targetUrl: undefined, // run preflight shape checks first so existing reasonCodes remain exact
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const missing = /does not exist/i.test(msg);
+    return {
+      valid: false,
+      reasonCode: missing ? 'missing-file' : 'unreadable-file',
+      reason: msg,
+    };
+  }
 
   const preflight = await preflightStorageStateFile(storageAbs);
   if (preflight !== null) {
     return preflight;
+  }
+
+  try {
+    await resolveAuthorizedStorageStatePath(storageAbs, {
+      requireOwnerOnly: securityOptions.requireOwnerOnly,
+      targetUrl: url,
+      allowedOrigins: securityOptions.allowedOrigins,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      valid: false,
+      reasonCode: 'wrong-origin',
+      reason: msg,
+    };
   }
 
   let hadUnauthorizedHttp = false;
@@ -509,22 +544,24 @@ export async function detectAuth(
   timeoutMs = 15000,
   progress?: AnalyzeProgressSink
 ): Promise<DetectedAuth> {
+  const entryParsed = assertHttpUrl(url, 'url');
+  const safeEntryUrl = sanitizeUrlForOutput(url);
   const browser = await launchBrowser();
   try {
     const context = await browser.newContext();
     const page = await context.newPage();
 
-    progress?.info(`detect_auth URL=${url}`);
+    progress?.info(`detect_auth URL=${safeEntryUrl}`);
 
     await page.goto(url, { timeout: timeoutMs, waitUntil: 'domcontentloaded' });
     await waitNetworkIdleBestEffort(page);
 
     if (debugAuth()) {
-      const html = await page.content();
-      progress?.debug(`detect_auth HTML byteLength=${Buffer.byteLength(html, 'utf8')}`);
+      const htmlLen = await page.evaluate('document.documentElement ? document.documentElement.outerHTML.length : 0');
+      progress?.debug(`detect_auth HTML charLength=${String(htmlLen)}`);
     }
 
-    let loginUrl = url;
+    let loginUrl = sanitizeUrlForOutput(page.url() || safeEntryUrl);
     const looksLikeLoginPage =
       /login|sign[- ]?in|auth/i.test(page.url()) ||
       (await page.locator('input[type="password"]:visible').count()) > 0;
@@ -537,9 +574,21 @@ export async function detectAuth(
         const href = await loginLink.getAttribute('href');
         progress?.debug(`detect_auth selector loginLink href matched=${Boolean(href)}`);
         if (href) {
-          loginUrl = new URL(href, url).toString();
-          await page.goto(loginUrl, { timeout: timeoutMs, waitUntil: 'domcontentloaded' });
-          await waitNetworkIdleBestEffort(page);
+          try {
+            const candidate = new URL(href, url);
+            if (
+              (candidate.protocol === 'http:' || candidate.protocol === 'https:') &&
+              candidate.origin === entryParsed.origin
+            ) {
+              await page.goto(candidate.toString(), { timeout: timeoutMs, waitUntil: 'domcontentloaded' });
+              await waitNetworkIdleBestEffort(page);
+              if (new URL(page.url()).origin === entryParsed.origin) {
+                loginUrl = sanitizeUrlForOutput(page.url());
+              }
+            }
+          } catch {
+            // Ignore malformed or cross-origin sign-in link during passive detection
+          }
         }
       }
     }

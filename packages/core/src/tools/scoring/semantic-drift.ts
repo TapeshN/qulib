@@ -1,0 +1,303 @@
+import type { Page } from '@playwright/test';
+import type {
+  RouteSemanticSnapshot,
+  SemanticElementNode,
+} from '../../schemas/route-inventory.schema.js';
+import type {
+  SemanticDriftItem,
+  SemanticDriftSummary,
+} from '../../baseline/baseline.schema.js';
+
+const CAPTURE_SEMANTIC_ELEMENTS_SCRIPT = `((maxNodes) => {
+  const isVisible = (el) => {
+    if (!el || !el.getBoundingClientRect) return false;
+    if (el.closest && el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+
+  const inferRole = (el) => {
+    const explicit = (el.getAttribute('role') || '').trim().toLowerCase();
+    if (explicit) return explicit;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'button') return 'button';
+    if (tag === 'a' && el.hasAttribute('href')) return 'link';
+    if (tag === 'main') return 'main';
+    if (tag === 'nav') return 'navigation';
+    if (tag === 'header') return 'banner';
+    if (tag === 'form') return 'form';
+    if (tag === 'select') return 'combobox';
+    if (tag === 'textarea') return 'textbox';
+    if (tag === 'input') {
+      const t = (el.getAttribute('type') || 'text').toLowerCase();
+      if (t === 'checkbox') return 'checkbox';
+      if (t === 'radio') return 'radio';
+      if (t === 'submit' || t === 'button') return 'button';
+      if (t === 'search') return 'searchbox';
+      return 'textbox';
+    }
+    return tag;
+  };
+
+  const inferLandmark = (el) => {
+    const lm = el.closest && el.closest('main, [role="main"], nav, [role="navigation"], header, footer, aside, [role="dialog"], form');
+    if (!lm) return 'document';
+    const r = (lm.getAttribute('role') || '').toLowerCase();
+    if (r) return r;
+    return lm.tagName.toLowerCase();
+  };
+
+  const inferAccessibleName = (el) => {
+    const ariaLabel = (el.getAttribute('aria-label') || '').trim();
+    if (ariaLabel) return ariaLabel.slice(0, 80);
+    const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
+    if (labelledBy) {
+      const target = document.getElementById(labelledBy.split(/\\s+/)[0]);
+      if (target && target.textContent) return target.textContent.replace(/\\s+/g, ' ').trim().slice(0, 80);
+    }
+    if (el.id) {
+      const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+      if (lbl && lbl.textContent) return lbl.textContent.replace(/\\s+/g, ' ').trim().slice(0, 80);
+    }
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'input' || tag === 'textarea') {
+      return ((el.getAttribute('placeholder') || el.getAttribute('name') || '')).trim().slice(0, 80);
+    }
+    return ((el.innerText || el.textContent || '')).replace(/\\s+/g, ' ').trim().slice(0, 80);
+  };
+
+  const query = 'main, [role="main"], nav, [role="navigation"], form, button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="tab"]';
+  const nodes = Array.from(document.querySelectorAll(query));
+  const out = [];
+  const seen = new Set();
+
+  for (let i = 0; i < nodes.length && out.length < maxNodes; i++) {
+    const el = nodes[i];
+    if (!isVisible(el)) continue;
+    const tag = el.tagName.toLowerCase();
+    const role = inferRole(el);
+    const landmark = inferLandmark(el);
+    const name = inferAccessibleName(el);
+    const testId = (el.getAttribute('data-testid') || el.getAttribute('data-cy') || el.getAttribute('data-test') || '').trim();
+    const elemId = (el.id || '').trim();
+
+    // Skip unnamed generic links/containers with no selector anchor
+    if (!name && !testId && !elemId && role !== 'main' && role !== 'navigation' && role !== 'form') {
+      continue;
+    }
+
+    let hrefPath = '';
+    if (tag === 'a' && el.href) {
+      try {
+        const u = new URL(el.href, window.location.origin);
+        if (u.origin === window.location.origin) hrefPath = u.pathname;
+      } catch {}
+    }
+
+    const dedupKey = [role, landmark, name.toLowerCase(), testId, elemId, hrefPath].join('|');
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+
+    const entry = { role, name, tag, landmark };
+    if (testId) entry.testId = testId;
+    if (elemId) entry.elemId = elemId;
+    if (hrefPath) entry.hrefPath = hrefPath;
+    out.push(entry);
+  }
+
+  return out;
+})`;
+
+export async function capturePageSemanticElements(
+  page: Page,
+  maxNodes = 60
+): Promise<SemanticElementNode[]> {
+  try {
+    return (await page.evaluate(
+      `${CAPTURE_SEMANTIC_ELEMENTS_SCRIPT}(${maxNodes})`
+    )) as SemanticElementNode[];
+  } catch {
+    return [];
+  }
+}
+
+function normalizeName(name: string): string {
+  return name.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function primarySelectorOf(node: SemanticElementNode): string | undefined {
+  if (node.testId) return `[data-testid="${node.testId}"]`;
+  if (node.elemId) return `#${node.elemId}`;
+  return undefined;
+}
+
+function buildFallbackRoleSelector(node: SemanticElementNode): string {
+  const safeName = node.name.replace(/'/g, "\\'");
+  if (node.name) {
+    return `getByRole('${node.role}', { name: '${safeName}' })`;
+  }
+  return `getByRole('${node.role}')`;
+}
+
+/**
+ * Attribute differences between two sets of per-route semantic snapshots into:
+ *   - `selector-drift`     : same semantic role + accessible name in landmark, selector changed
+ *   - `copy-drift`         : same selector + role in landmark, accessible name changed
+ *   - `structural-removal` : landmark or named interactive element removed with no counterpart
+ */
+export function attributeSemanticDrift(
+  priorSnapshots: RouteSemanticSnapshot[] | undefined,
+  currentSnapshots: RouteSemanticSnapshot[] | undefined
+): SemanticDriftSummary | undefined {
+  if (!priorSnapshots || !currentSnapshots || priorSnapshots.length === 0 || currentSnapshots.length === 0) {
+    return undefined;
+  }
+
+  const currentByPath = new Map<string, SemanticElementNode[]>();
+  for (const snap of currentSnapshots) {
+    currentByPath.set(snap.path, snap.elements);
+  }
+
+  let routesCompared = 0;
+  let selectorDriftCount = 0;
+  let copyDriftCount = 0;
+  let structuralRemovalCount = 0;
+  const items: SemanticDriftItem[] = [];
+
+  for (const priorSnap of priorSnapshots) {
+    const currElements = currentByPath.get(priorSnap.path);
+    if (!currElements) continue;
+    routesCompared += 1;
+
+    const matchedCurrentIndices = new Set<number>();
+
+    for (const pNode of priorSnap.elements) {
+      const pSel = primarySelectorOf(pNode);
+      const pNormName = normalizeName(pNode.name);
+
+      // 1. Exact identity match (both selector and semantic name unchanged)
+      const exactIdx = currElements.findIndex(
+        (c, idx) =>
+          !matchedCurrentIndices.has(idx) &&
+          c.role === pNode.role &&
+          c.landmark === pNode.landmark &&
+          normalizeName(c.name) === pNormName &&
+          primarySelectorOf(c) === pSel
+      );
+      if (exactIdx >= 0) {
+        matchedCurrentIndices.add(exactIdx);
+        continue;
+      }
+
+      // 2. Selector-drift: same role + landmark + accessible name (non-empty), but testId / id changed!
+      if (pNormName) {
+        const semanticIdx = currElements.findIndex(
+          (c, idx) =>
+            !matchedCurrentIndices.has(idx) &&
+            c.role === pNode.role &&
+            c.landmark === pNode.landmark &&
+            normalizeName(c.name) === pNormName
+        );
+        if (semanticIdx >= 0) {
+          matchedCurrentIndices.add(semanticIdx);
+          const cNode = currElements[semanticIdx]!;
+          const cSel = primarySelectorOf(cNode);
+          if (pSel && cSel && pSel !== cSel) {
+            selectorDriftCount += 1;
+            items.push({
+              path: priorSnap.path,
+              kind: 'selector-drift',
+              role: pNode.role,
+              landmark: pNode.landmark,
+              priorName: pNode.name,
+              currentName: cNode.name,
+              priorSelector: pSel,
+              currentSelector: cSel,
+              suggestedSelectorPatch: {
+                fromSelector: pSel,
+                toSelector: cSel,
+                fallbackRoleSelector: buildFallbackRoleSelector(cNode),
+              },
+              summary: `Selector drift on ${priorSnap.path}: ${pNode.role} "${pNode.name}" moved from ${pSel} to ${cSel} (behavior intact)`,
+            });
+          } else if (pSel && !cSel) {
+            selectorDriftCount += 1;
+            const roleSel = buildFallbackRoleSelector(cNode);
+            items.push({
+              path: priorSnap.path,
+              kind: 'selector-drift',
+              role: pNode.role,
+              landmark: pNode.landmark,
+              priorName: pNode.name,
+              currentName: cNode.name,
+              priorSelector: pSel,
+              suggestedSelectorPatch: {
+                fromSelector: pSel,
+                toSelector: roleSel,
+                fallbackRoleSelector: roleSel,
+              },
+              summary: `Selector drift on ${priorSnap.path}: ${pSel} attribute dropped on ${pNode.role} "${pNode.name}" — migrate to ${roleSel}`,
+            });
+          }
+          continue;
+        }
+      }
+
+      // 3. Copy-drift: same selector + role + landmark, accessible name changed
+      if (pSel) {
+        const selectorIdx = currElements.findIndex(
+          (c, idx) =>
+            !matchedCurrentIndices.has(idx) &&
+            c.role === pNode.role &&
+            primarySelectorOf(c) === pSel
+        );
+        if (selectorIdx >= 0) {
+          matchedCurrentIndices.add(selectorIdx);
+          const cNode = currElements[selectorIdx]!;
+          if (normalizeName(cNode.name) !== pNormName) {
+            copyDriftCount += 1;
+            items.push({
+              path: priorSnap.path,
+              kind: 'copy-drift',
+              role: pNode.role,
+              landmark: pNode.landmark,
+              priorName: pNode.name,
+              currentName: cNode.name,
+              priorSelector: pSel,
+              currentSelector: pSel,
+              summary: `Copy drift on ${priorSnap.path}: ${pSel} (${pNode.role}) label changed from "${pNode.name}" to "${cNode.name}"`,
+            });
+          }
+          continue;
+        }
+      }
+
+      // 4. Structural removal: landmark or interactive element disappeared completely
+      if (pNode.role === 'main' || pNode.role === 'navigation' || pNode.role === 'form' || pNormName || pSel) {
+        structuralRemovalCount += 1;
+        const targetDesc = pNode.name ? `${pNode.role} "${pNode.name}"` : `${pNode.role}${pSel ? ` (${pSel})` : ''}`;
+        items.push({
+          path: priorSnap.path,
+          kind: 'structural-removal',
+          role: pNode.role,
+          landmark: pNode.landmark,
+          priorName: pNode.name,
+          ...(pSel ? { priorSelector: pSel } : {}),
+          summary: `Structural removal on ${priorSnap.path}: ${targetDesc} in <${pNode.landmark}> is no longer present`,
+        });
+      }
+    }
+  }
+
+  if (routesCompared === 0) return undefined;
+
+  return {
+    routesCompared,
+    selectorDriftCount,
+    copyDriftCount,
+    structuralRemovalCount,
+    items,
+  };
+}

@@ -6,6 +6,15 @@ import { createAuthenticatedContext } from '../auth/apply.js';
 import { RouteInventorySchema, type RouteInventory, type Route } from '../../schemas/route-inventory.schema.js';
 import type { HarnessConfig } from '../../schemas/config.schema.js';
 import type { RunArtifactsOptions } from '../../harness/run-options.js';
+import { auditPageLayoutGeometry } from './layout-geometry.js';
+import { explorePageStatefulUi } from './stateful-interactions.js';
+import { capturePageSemanticElements } from '../scoring/semantic-drift.js';
+import {
+  assertHttpUrl,
+  redactSecretsInText,
+  sanitizeHeadersForRetention,
+  sanitizeUrlForOutput,
+} from '../../security/url-safety.js';
 
 function crawlHostKey(hostname: string): string {
   return hostname.replace(/^www\./i, '').toLowerCase();
@@ -28,6 +37,12 @@ function debugMode(): boolean {
 const HEAD_FALLBACK_STATUSES = new Set([403, 405, 501]);
 const MAX_BODY_SNIPPET_CHARS = 8000;
 const MAX_SERVER_ERRORS_PER_PAGE = 10;
+const MAX_CONSOLE_ERRORS_PER_PAGE = 50;
+const MAX_CONSOLE_ERROR_CHARS = 500;
+const MAX_LINKS_PER_PAGE = 200;
+const MAX_BUTTONS_PER_PAGE = 100;
+const MAX_BUTTON_LABEL_CHARS = 200;
+const MAX_CRAWL_QUEUE_SIZE = 250;
 
 interface LinkProbeOutcome {
   broken: boolean;
@@ -77,35 +92,59 @@ async function settlePageForSpa(page: Page, timeoutMs: number): Promise<void> {
 
 export class PlaywrightExplorer implements AppExplorer {
   async explore(baseUrl: string, config: HarnessConfig, artifacts?: RunArtifactsOptions): Promise<RouteInventory> {
+    assertHttpUrl(baseUrl, 'baseUrl');
+    const safeBaseUrl = sanitizeUrlForOutput(baseUrl);
     const progress = artifacts?.progressLog;
     const browser = await launchBrowser();
 
     let context: BrowserContext;
     try {
-      context = await createAuthenticatedContext(browser, config.auth, config.timeoutMs);
+      context = await createAuthenticatedContext(browser, config.auth, config.timeoutMs, baseUrl);
     } catch (err) {
       await browser.close();
-      throw new Error(`Authentication failed: ${String(err)}. Check your auth config and credentials.`);
+      throw new Error(
+        `Authentication failed: ${redactSecretsInText(String(err))}. Check your auth config and credentials.`
+      );
     }
 
     if (config.auth) {
-      const label =
-        config.auth.type === 'form-login' ? config.auth.credentials.username : 'storage-state';
-      progress?.info(`Authenticated context: ${label}`);
+      const authMode = config.auth.type;
+      progress?.info(`Authenticated context initialized (mode=${authMode})`);
       if (!progress) {
-        process.stderr.write(`[qulib] authenticated as ${label}\n`);
+        process.stderr.write(`[qulib] authenticated context initialized (mode=${authMode})\n`);
       }
     }
 
     const visited = new Set<string>();
     const linkProbeCache = new Map<string, LinkProbeOutcome>();
     const queue: string[] = [baseUrl];
+    if (config.priorityPaths && config.priorityPaths.length > 0) {
+      for (const rawPath of config.priorityPaths) {
+        if (!rawPath || rawPath.includes('[') || rawPath.includes(':')) continue;
+        try {
+          const seeded = new URL(rawPath.startsWith('/') ? rawPath : `/${rawPath}`, baseUrl)
+            .toString()
+            .split('?')[0]!
+            .split('#')[0]!;
+          if (!queue.includes(seeded) && queue.length < MAX_CRAWL_QUEUE_SIZE) {
+            queue.push(seeded);
+          }
+        } catch {
+          // Ignore malformed priorityPath
+        }
+      }
+    }
     const routes: Route[] = [];
     let budgetExceeded = false;
+    const scanStartedAt = Date.now();
+    const maxTotalScanMs = Math.min(
+      Math.max(config.timeoutMs * Math.max(2, config.maxPagesToScan), 30_000),
+      180_000
+    );
 
     try {
       while (queue.length > 0) {
-        if (visited.size >= config.maxPagesToScan) {
+        if (visited.size >= config.maxPagesToScan || Date.now() - scanStartedAt > maxTotalScanMs) {
           budgetExceeded = queue.length > 0;
           break;
         }
@@ -114,23 +153,28 @@ export class PlaywrightExplorer implements AppExplorer {
         if (!url) {
           continue;
         }
+        assertHttpUrl(url, 'crawl route url');
 
-        const normalized = url.split('?')[0].split('#')[0];
+        const normalized = sanitizeUrlForOutput(url.split('?')[0]!.split('#')[0]!);
         if (visited.has(normalized)) continue;
         visited.add(normalized);
 
         const page = await context.newPage();
         const consoleErrors: string[] = [];
         const recordedServerErrors = new Set<string>();
+        const pushBoundedConsoleError = (rawMsg: string): void => {
+          if (consoleErrors.length >= MAX_CONSOLE_ERRORS_PER_PAGE) return;
+          consoleErrors.push(redactSecretsInText(rawMsg).slice(0, MAX_CONSOLE_ERROR_CHARS));
+        };
 
         page.on('console', (msg) => {
           if (msg.type() === 'error') {
-            consoleErrors.push(msg.text());
+            pushBoundedConsoleError(msg.text());
           }
         });
 
         page.on('pageerror', (err) => {
-          consoleErrors.push(`Uncaught exception: ${err.message || String(err)}`);
+          pushBoundedConsoleError(`Uncaught exception: ${err.message || String(err)}`);
         });
 
         page.on('response', (res) => {
@@ -147,7 +191,7 @@ export class PlaywrightExplorer implements AppExplorer {
             const label = `HTTP ${status} (${resourceType}): ${resPath}`;
             if (!recordedServerErrors.has(label)) {
               recordedServerErrors.add(label);
-              consoleErrors.push(label);
+              pushBoundedConsoleError(label);
             }
           } catch {
             // Ignore malformed URLs on auxiliary responses.
@@ -162,32 +206,59 @@ export class PlaywrightExplorer implements AppExplorer {
           await settlePageForSpa(page, config.timeoutMs);
 
           const httpStatus = navResponse?.status() ?? 0;
-          const headers = navResponse ? navResponse.headers() : undefined;
-          const html = await page.content();
-          const bodySnippet = html.slice(0, MAX_BODY_SNIPPET_CHARS);
-
-          if (debugMode()) {
-            progress?.debug(`page HTML byteLength=${Buffer.byteLength(html, 'utf8')} url=${normalized}`);
+          const headers = sanitizeHeadersForRetention(navResponse ? navResponse.headers() : undefined);
+          const shouldRetainBodySnippet =
+            !config.auth || config.retainRawAuthenticatedBody === true;
+          let bodySnippet: string | undefined;
+          if (shouldRetainBodySnippet) {
+            const rawSnippet = (await page.evaluate(
+              `(document.documentElement ? document.documentElement.outerHTML : '').slice(0, ${MAX_BODY_SNIPPET_CHARS})`
+            )) as string;
+            bodySnippet = rawSnippet ? redactSecretsInText(rawSnippet) : undefined;
           }
 
-          const pageTitle = await page.title();
-          const formCount = await page.locator('form').count();
-          const buttonLabels = await page.locator('button').allInnerTexts();
+          if (debugMode()) {
+            const domLen = await page.evaluate(
+              'document.documentElement ? document.documentElement.outerHTML.length : 0'
+            );
+            progress?.debug(`page HTML charLength=${String(domLen)} url=${normalized}`);
+          }
 
-          const hrefs = await page.evaluate(() =>
-            Array.from(document.querySelectorAll('a[href]'))
-              .map((a) => (a as HTMLAnchorElement).href)
-              .filter(Boolean)
-          );
+          const pageTitle = redactSecretsInText((await page.title()).slice(0, 500));
+          const formCount = await page.locator('form').count();
+          const buttonLabels = (await page.evaluate(`(() => {
+            const out = [];
+            const btns = document.querySelectorAll('button');
+            for (let i = 0; i < btns.length && out.length < ${MAX_BUTTONS_PER_PAGE}; i++) {
+              const txt = (btns[i].innerText || btns[i].textContent || '').replace(/\\s+/g, ' ').trim();
+              if (txt) out.push(txt.slice(0, ${MAX_BUTTON_LABEL_CHARS}));
+            }
+            return out;
+          })()`)) as string[];
+
+          const hrefs = (await page.evaluate(`(() => {
+            const out = [];
+            const anchors = document.querySelectorAll('a[href]');
+            for (let i = 0; i < anchors.length && out.length < ${MAX_LINKS_PER_PAGE}; i++) {
+              const h = anchors[i].href;
+              if (h && h.length <= 2048) out.push(h);
+            }
+            return out;
+          })()`)) as string[];
 
           const internalLinks = hrefs
             .filter((href) => isInternalHref(href, baseUrl))
-            .map((href) => href.split('?')[0].split('#')[0]);
+            .map((href) => sanitizeUrlForOutput(href.split('?')[0]!.split('#')[0]!))
+            .filter((href) => href !== '[redacted-non-url]');
 
-          const uniqueInternal = [...new Set(internalLinks)];
+          const uniqueInternal = [...new Set(internalLinks)].slice(0, MAX_LINKS_PER_PAGE);
 
           for (const link of uniqueInternal) {
             if (!visited.has(link) && !queue.includes(link)) {
+              if (queue.length >= MAX_CRAWL_QUEUE_SIZE) {
+                budgetExceeded = true;
+                break;
+              }
               queue.push(link);
             }
           }
@@ -228,38 +299,83 @@ export class PlaywrightExplorer implements AppExplorer {
           }
 
           const path = new URL(url).pathname || '/';
+          const isHealthyDoc = httpStatus >= 200 && httpStatus < 400;
 
-          progress?.info(`Crawled ${normalized} status=${httpStatus} a11yViolations=${a11yViolations.length}`);
+          const semanticElements = isHealthyDoc ? await capturePageSemanticElements(page) : [];
+          const layoutViolations =
+            isHealthyDoc && config.checkLayoutGeometry !== false
+              ? await auditPageLayoutGeometry(page)
+              : [];
+
+          let interactionsExercised = 0;
+          let noOpControls: NonNullable<Route['noOpControls']> = [];
+          if (isHealthyDoc && config.exploreStatefulUi !== false) {
+            const stateful = await explorePageStatefulUi(page, {
+              maxInteractions: config.maxInteractionsPerPage ?? 5,
+              readOnlyMode: config.readOnlyMode,
+            });
+            interactionsExercised = stateful.interactionsExercised;
+            noOpControls = stateful.noOpControls;
+
+            for (const rawHref of stateful.discoveredLinks) {
+              if (!isInternalHref(rawHref, baseUrl)) continue;
+              const cleanLink = sanitizeUrlForOutput(rawHref.split('?')[0]!.split('#')[0]!);
+              if (cleanLink === '[redacted-non-url]') continue;
+              if (!uniqueInternal.includes(cleanLink) && uniqueInternal.length < MAX_LINKS_PER_PAGE) {
+                uniqueInternal.push(cleanLink);
+              }
+              if (!visited.has(cleanLink) && !queue.includes(cleanLink) && queue.length < MAX_CRAWL_QUEUE_SIZE) {
+                queue.push(cleanLink);
+              }
+            }
+
+            const existingIds = new Set(a11yViolations.map((v) => v.id));
+            for (const extra of stateful.additionalA11yViolations) {
+              if (!existingIds.has(extra.id)) {
+                existingIds.add(extra.id);
+                a11yViolations.push(extra);
+              }
+            }
+          }
+
+          progress?.info(
+            `Crawled ${normalized} status=${httpStatus} a11yViolations=${a11yViolations.length} layoutViolations=${layoutViolations.length} interactions=${interactionsExercised}`
+          );
 
           routes.push({
             path,
             pageTitle,
             links: uniqueInternal,
             formCount,
-            buttonLabels: buttonLabels.map((b) => b.trim()).filter(Boolean),
+            buttonLabels: buttonLabels.map((b) => redactSecretsInText(b.trim())).filter(Boolean),
             consoleErrors,
             brokenLinks,
             a11yViolations,
             statusCode: httpStatus,
             ...(headers ? { headers } : {}),
             ...(bodySnippet ? { bodySnippet } : {}),
+            ...(layoutViolations.length > 0 ? { layoutViolations } : {}),
+            ...(interactionsExercised > 0 ? { interactionsExercised } : {}),
+            ...(noOpControls.length > 0 ? { noOpControls } : {}),
+            ...(semanticElements.length > 0 ? { semanticElements } : {}),
           });
         } catch (err) {
           const path = (() => {
             try {
               return new URL(url).pathname || '/';
             } catch {
-              return url;
+              return '/';
             }
           })();
-          progress?.info(`Crawled ${normalized} status=error a11yViolations=0 err=${String(err).slice(0, 120)}`);
+          const safeErr = redactSecretsInText(String(err)).slice(0, 200);
+          progress?.info(`Crawled ${normalized} status=error a11yViolations=0 err=${safeErr.slice(0, 120)}`);
           routes.push({
             path,
             pageTitle: '',
             links: [],
             formCount: 0,
             buttonLabels: [],
-            consoleErrors: [`Navigation error: ${String(err)}`],
+            consoleErrors: [`Navigation error: ${safeErr}`],
             brokenLinks: [],
             a11yViolations: [],
           });
@@ -274,7 +390,7 @@ export class PlaywrightExplorer implements AppExplorer {
 
     return RouteInventorySchema.parse({
       scannedAt: new Date().toISOString(),
-      baseUrl,
+      baseUrl: safeBaseUrl,
       routes,
       pagesSkipped: budgetExceeded ? queue.length : 0,
       budgetExceeded,

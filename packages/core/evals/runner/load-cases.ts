@@ -24,8 +24,8 @@ const EvalCaseSchema = z.object({
     .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, 'case id must be kebab-case'),
   suite: z.enum(['scaffold', 'score-automation', 'confidence', 'evidence', 'analyze-diff', 'prompt-leakage', 'provenance']),
   description: z.string().min(1),
-  input: z.record(z.unknown()),
-  expected: z.record(z.unknown()),
+  input: z.record(z.string(), z.unknown()),
+  expected: z.record(z.string(), z.unknown()),
   tags: z.array(z.string()).optional(),
   cleanTwinOf: z.string().min(1).optional(),
 });
@@ -72,8 +72,10 @@ export function goldenRoot(): string {
   return resolve(here, '..', 'golden');
 }
 
-/** Absolute path to evals/ledger.jsonl. */
+/** Absolute path to evals/ledger.jsonl (overridable via QULIB_EVAL_LEDGER_PATH for clean-tree CI runs). */
 export function ledgerPath(): string {
+  const override = process.env.QULIB_EVAL_LEDGER_PATH?.trim();
+  if (override) return resolve(override);
   const here = dirname(fileURLToPath(import.meta.url));
   return resolve(here, '..', 'ledger.jsonl');
 }

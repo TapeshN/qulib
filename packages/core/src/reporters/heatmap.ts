@@ -25,6 +25,8 @@ export const HEATMAP_DIMENSIONS = [
   'untested-api-endpoint',
   'auth-surface',
   'prompt-leakage',
+  'layout-geometry',
+  'no-op-control',
 ] as const satisfies ReadonlyArray<Gap['category']>;
 
 export type HeatmapDimension = (typeof HEATMAP_DIMENSIONS)[number];
@@ -39,6 +41,8 @@ export const DIMENSION_LABELS: Record<HeatmapDimension, string> = {
   'untested-api-endpoint': 'API',
   'auth-surface': 'Auth',
   'prompt-leakage': 'PromptLeak',
+  'layout-geometry': 'Layout',
+  'no-op-control': 'NoOpUI',
 };
 
 /** Severity order — higher index = worse. */

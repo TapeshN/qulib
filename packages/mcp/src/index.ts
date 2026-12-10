@@ -35,8 +35,19 @@ import {
   scoreBugReport,
   scoreDecisions,
   validateSpecConformance,
+  computeBlastRadius,
+  HttpUrlSchema,
+  sanitizeUrlForOutput,
+  defaultMcpStorageStateRoot,
+  isOperatorNoEgressEnforced,
 } from '@qulib/core';
-import type { AnalyzeDiffResult, HarnessConfig, AnalyzeProgressSink, TelemetrySink } from '@qulib/core';
+import type {
+  AnalyzeDiffResult,
+  BlastRadiusResult,
+  HarnessConfig,
+  AnalyzeProgressSink,
+  TelemetrySink,
+} from '@qulib/core';
 import { RecipeIdSchema } from '@qulib/core';
 import { z } from 'zod';
 import { buildAnalyzeAppMcpPayload } from './analyze-app-mcp-payload.js';
@@ -91,24 +102,36 @@ const mcpProgressLog: AnalyzeProgressSink = {
 // (LLM tool input vs internal harness contract), but the translation must stay 1:1.
 const FormLoginMcpAuthSchema = z.object({
   type: z.literal('form-login'),
-  loginUrl: z.string().url(),
-  username: z.string(),
-  password: z.string(),
-  usernameSelector: z.string(),
-  passwordSelector: z.string(),
-  submitSelector: z.string(),
-  successUrlContains: z.string().optional(),
+  loginUrl: HttpUrlSchema,
+  allowedAuthOrigins: z
+    .array(HttpUrlSchema)
+    .max(20)
+    .optional()
+    .describe('Explicitly approved separate identity-provider origins allowed to receive form credentials.'),
+  username: z.string().max(512),
+  password: z.string().max(1024),
+  usernameSelector: z.string().max(512),
+  passwordSelector: z.string().max(512),
+  submitSelector: z.string().max(512),
+  successUrlContains: z.string().max(512).optional(),
 });
 
 const StorageStateMcpAuthSchema = z.object({
   type: z.literal('storage-state'),
-  path: z.string().min(1),
+  path: z
+    .string()
+    .min(1)
+    .max(512)
+    .describe(
+      'Session handle or relative filename inside the authorized MCP session root (~/.qulib/sessions or QULIB_MCP_STORAGE_STATE_DIR).'
+    ),
+  allowedOrigins: z.array(HttpUrlSchema).max(20).optional(),
 });
 
 const AnalyzeInputSchema = z.object({
-  url: z.string().url(),
+  url: HttpUrlSchema,
   maxPagesToScan: z.number().int().min(1).max(50).optional(),
-  timeoutMs: z.number().int().positive().optional(),
+  timeoutMs: z.number().int().positive().max(120000).optional(),
   auth: z.discriminatedUnion('type', [FormLoginMcpAuthSchema, StorageStateMcpAuthSchema]).optional(),
   includeFullReport: z.boolean().optional(),
   agentSummary: z
@@ -117,14 +140,14 @@ const AnalyzeInputSchema = z.object({
     .describe(
       'When true, return only the versioned agent-summary JSON ({ schemaVersion: 1, gate, coverageStatus, topRisks, recommendedNextChecks, honestyNotes, costSummary, deterministicFollowUps }). Use this for CI gates and orchestrators that need a single small payload to decide pass/warn/fail. Overrides includeFullReport.'
     ),
-  llmTokenBudget: z.number().int().positive().optional(),
-  llmMaxOutputTokensPerCall: z.number().int().positive().optional(),
+  llmTokenBudget: z.number().int().positive().max(32768).optional(),
+  llmMaxOutputTokensPerCall: z.number().int().positive().max(32768).optional(),
   testGenerationLimit: z.number().int().positive().max(50).optional(),
   enableLlmScenarios: z.boolean().optional(),
-  noEgress: z.boolean().optional().describe('Enforce local-only execution (blocks cloud LLM calls and non-loopback endpoints).'),
+  noEgress: z.boolean().optional().describe('Enforce local-only execution (blocks cloud LLM calls and non-loopback endpoints; monotonic with host QULIB_NO_EGRESS).'),
   llmProvider: z.enum(['anthropic', 'ollama']).optional().describe('LLM provider for scenario generation (anthropic | ollama).'),
-  llmModel: z.string().optional().describe('Optional LLM model override (e.g. qwen3.5:9b).'),
-  llmBaseUrl: z.string().url().optional().describe('Optional loopback base URL for local Ollama.'),
+  llmModel: z.string().max(256).optional().describe('Optional LLM model override (e.g. qwen3.5:9b).'),
+  llmBaseUrl: HttpUrlSchema.optional().describe('Optional loopback base URL for local Ollama.'),
 });
 
 const ScoreAutomationInputSchema = z.object({
@@ -169,13 +192,13 @@ if (!process.env.ANTHROPIC_API_KEY && process.env.QULIB_NO_EGRESS !== '1' && !pr
 }
 
 const ExploreAuthToolInputSchema = z.object({
-  url: z.string().url().describe('Full URL of the deployed app or login page'),
-  timeoutMs: z.number().int().positive().optional().describe('Navigation timeout in milliseconds (default 20000)'),
+  url: HttpUrlSchema.describe('Full HTTP(S) URL of the deployed app or login page'),
+  timeoutMs: z.number().int().positive().max(120000).optional().describe('Navigation timeout in milliseconds (default 20000, max 120000)'),
 });
 
 const DetectAuthToolInputSchema = z.object({
-  url: z.string().url().describe('Full URL of the deployed app or login page'),
-  timeoutMs: z.number().int().positive().optional().describe('Page load timeout in milliseconds (default 15000)'),
+  url: HttpUrlSchema.describe('Full HTTP(S) URL of the deployed app or login page'),
+  timeoutMs: z.number().int().positive().max(120000).optional().describe('Page load timeout in milliseconds (default 15000, max 120000)'),
 });
 
 async function handleExploreAuth({
@@ -186,7 +209,7 @@ async function handleExploreAuth({
   timeoutMs?: number;
 }): Promise<{ content: [{ type: 'text'; text: string }] }> {
   try {
-    log.info(`explore_auth url=${url} timeoutMs=${timeoutMs ?? 20000}`);
+    log.info(`explore_auth url=${sanitizeUrlForOutput(url)} timeoutMs=${timeoutMs ?? 20000}`);
     const result = await exploreAuth(url, timeoutMs, mcpProgressLog);
     log.info(`explore_auth done authRequired=${result.authRequired} paths=${result.authPaths.length}`);
     return {
@@ -228,7 +251,7 @@ async function handleDetectAuth({
   timeoutMs?: number;
 }): Promise<{ content: [{ type: 'text'; text: string }] }> {
   try {
-    log.info(`detect_auth url=${url} timeoutMs=${timeoutMs ?? 15000}`);
+    log.info(`detect_auth url=${sanitizeUrlForOutput(url)} timeoutMs=${timeoutMs ?? 15000}`);
     const result = await detectAuth(url, timeoutMs, mcpProgressLog);
     const providerSummary =
       result.oauthButtons.length > 0
@@ -268,25 +291,18 @@ mcpServer.registerTool(
   handleDetectAuth
 );
 
-type AnalyzeInput = {
-  url: string;
-  maxPagesToScan?: number;
-  timeoutMs?: number;
-  auth?: { type: 'form-login'; loginUrl: string; username: string; password: string; usernameSelector: string; passwordSelector: string; submitSelector: string; successUrlContains?: string } | { type: 'storage-state'; path: string };
-  includeFullReport?: boolean;
-  agentSummary?: boolean;
-  llmTokenBudget?: number;
-  llmMaxOutputTokensPerCall?: number;
-  testGenerationLimit?: number;
-  enableLlmScenarios?: boolean;
-  noEgress?: boolean;
-  llmProvider?: 'anthropic' | 'ollama';
-  llmModel?: string;
-  llmBaseUrl?: string;
-};
+type AnalyzeInput = z.infer<typeof AnalyzeInputSchema>;
 
 async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type: 'text'; text: string }] }> {
   try {
+    if (input.noEgress === false && isOperatorNoEgressEnforced()) {
+      return toolError(
+        'QULIB_POLICY_VIOLATION',
+        'Host operator policy QULIB_NO_EGRESS is active; per-request noEgress=false is not permitted.',
+        undefined
+      );
+    }
+
     const successIndicator =
       input.auth?.type === 'form-login' &&
       input.auth.successUrlContains !== undefined &&
@@ -299,6 +315,7 @@ async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type
         ? {
             type: 'form-login' as const,
             loginUrl: input.auth.loginUrl,
+            ...(input.auth.allowedAuthOrigins && { allowedAuthOrigins: input.auth.allowedAuthOrigins }),
             credentials: { username: input.auth.username, password: input.auth.password },
             selectors: {
               username: input.auth.usernameSelector,
@@ -308,7 +325,13 @@ async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type
             successIndicator,
           }
         : input.auth?.type === 'storage-state'
-          ? { type: 'storage-state' as const, path: input.auth.path }
+          ? {
+              type: 'storage-state' as const,
+              path: input.auth.path,
+              allowedRootDir: defaultMcpStorageStateRoot(),
+              requireOwnerOnly: true,
+              ...(input.auth.allowedOrigins && { allowedOrigins: input.auth.allowedOrigins }),
+            }
           : undefined;
 
     const harnessConfig: HarnessConfig = {
@@ -426,7 +449,7 @@ mcpServer.registerTool(
 );
 
 const ScaffoldTestsInputSchema = z.object({
-  url: z.string().url().describe('URL of the deployed web app to scaffold tests for'),
+  url: HttpUrlSchema.describe('HTTP(S) URL of the deployed web app to scaffold tests for'),
   framework: z
     .enum(['cypress-e2e', 'playwright'])
     .optional()
@@ -455,7 +478,8 @@ const ScaffoldTestsInputSchema = z.object({
         'Example: ["auth", "a11y"] adds 6 ready-to-run test scenarios.'
     ),
   journeys: z
-    .array(z.record(z.unknown()))
+    .array(z.record(z.string(), z.unknown()))
+    .max(25)
     .optional()
     .describe(
       'Optional list of pre-recorded user journeys to scaffold tests from INSTEAD of crawling the URL. ' +
@@ -500,7 +524,7 @@ export async function handleScaffoldTests({
   try {
     const recipesLog = recipes && recipes.length > 0 ? ` recipes=[${recipes.join(',')}]` : '';
     const journeysLog = journeyScenarios ? ` journeys=${journeyScenarios.scenarios.length}` : '';
-    log.info(`qulib_scaffold_tests url=${url} framework=${framework ?? 'cypress-e2e'} maxPagesToScan=${maxPagesToScan ?? 10}${recipesLog}${journeysLog}`);
+    log.info(`qulib_scaffold_tests url=${sanitizeUrlForOutput(url)} framework=${framework ?? 'cypress-e2e'} maxPagesToScan=${maxPagesToScan ?? 10}${recipesLog}${journeysLog}`);
     const result = await scaffoldTests(url, {
       framework: framework ?? 'cypress-e2e',
       maxPagesToScan: maxPagesToScan ?? 10,
@@ -625,7 +649,7 @@ mcpServer.registerTool(
 // ---------------------------------------------------------------------------
 
 const ScoreConfidenceInputSchema = z.object({
-  url: z.string().url().optional().describe('URL of the deployed app to analyze (runs analyze_app if provided)'),
+  url: HttpUrlSchema.optional().describe('HTTP(S) URL of the deployed app to analyze (runs analyze_app if provided)'),
   repoPath: z
     .string()
     .optional()
@@ -667,6 +691,10 @@ const ScoreConfidenceInputSchema = z.object({
     })
     .optional()
     .describe('Provenance rubric policy overrides (WSR ship threshold, TTL decay)'),
+  diffRef: z
+    .string()
+    .optional()
+    .describe('Optional git diff ref (e.g. "origin/main" or "HEAD~1") to prioritize crawling PR-affected routes and verify blast-radius test coverage when repoPath is set'),
 });
 
 mcpServer.registerTool(
@@ -680,9 +708,10 @@ mcpServer.registerTool(
       'Returns the Release Confidence view. Pass includeViews.replay for the full provenance trace; includeViews.provenance for WSR grading.',
     inputSchema: ScoreConfidenceInputSchema,
   },
-  async ({ url, repoPath, includeViews, subject, changeTypes, provenancePolicy }) => {
+  async ({ url, repoPath, includeViews, subject, changeTypes, provenancePolicy, diffRef }) => {
     try {
-      const subjectRef = subject?.ref ?? url ?? repoPath ?? 'unknown';
+      const safeUrlRef = url ? sanitizeUrlForOutput(url) : undefined;
+      const subjectRef = subject?.ref ?? safeUrlRef ?? repoPath ?? 'unknown';
       const subjectKind = subject?.kind ?? (url && repoPath ? 'release' : url ? 'app' : 'repo');
       const tenantId = subject?.tenantId ?? 'default';
       const confidenceSubject = { kind: subjectKind, ref: subjectRef, tenantId };
@@ -691,9 +720,26 @@ mcpServer.registerTool(
       let analyzeResult: Awaited<ReturnType<typeof analyzeApp>> | undefined;
       let maturityResult: Awaited<ReturnType<typeof computeAutomationMaturity>> | undefined;
       let apiCoverageResult: Awaited<ReturnType<typeof computeApiCoverage>> | undefined;
+      let blastRadiusResult: BlastRadiusResult | undefined;
+
+      if (repoPath) {
+        const abs = validateAbsoluteRepoPath(repoPath);
+        log.info(`qulib_score_confidence: running qulib_score_automation + qulib_score_api repoPath=${abs}`);
+        const repo = await scanRepo(abs);
+        maturityResult = computeAutomationMaturity(repo);
+        const apiSurface = await discoverApiSurfaceWithRepo(abs, repo, { enableTier3: false });
+        apiCoverageResult = computeApiCoverage(repo, apiSurface);
+        if (diffRef) {
+          blastRadiusResult = await computeBlastRadius(abs, {
+            diffRef,
+            repoAnalysis: repo,
+            apiSurface,
+          });
+        }
+      }
 
       if (url) {
-        log.info(`qulib_score_confidence: running analyze_app url=${url}`);
+        log.info(`qulib_score_confidence: running analyze_app url=${sanitizeUrlForOutput(url)}`);
         const harnessConfig: HarnessConfig = {
           maxPagesToScan: 10,
           maxDepth: 3,
@@ -709,6 +755,9 @@ mcpServer.registerTool(
           explorer: 'playwright',
           defaultAdapter: 'playwright',
           adapters: ['playwright'],
+          ...(blastRadiusResult && blastRadiusResult.affectedRoutes.length > 0
+            ? { priorityPaths: blastRadiusResult.affectedRoutes }
+            : {}),
         };
         analyzeResult = await analyzeApp({
           url,
@@ -719,20 +768,12 @@ mcpServer.registerTool(
         });
       }
 
-      if (repoPath) {
-        const abs = validateAbsoluteRepoPath(repoPath);
-        log.info(`qulib_score_confidence: running qulib_score_automation + qulib_score_api repoPath=${abs}`);
-        const repo = await scanRepo(abs);
-        maturityResult = computeAutomationMaturity(repo);
-        const apiSurface = await discoverApiSurfaceWithRepo(abs, repo, { enableTier3: false });
-        apiCoverageResult = computeApiCoverage(repo, apiSurface);
-      }
-
       // Build the evidence bundle from qulib's own collectors.
       const confidenceInput = buildConfidenceInputFromQulib({
         analyze: analyzeResult,
         maturity: maturityResult,
         apiCoverage: apiCoverageResult,
+        blastRadius: blastRadiusResult,
         subject: confidenceSubject,
       });
 
@@ -755,7 +796,8 @@ mcpServer.registerTool(
             policy: provenancePolicy as Parameters<typeof computeProvenanceScore>[0]['policy'],
             changeTypes,
           },
-          rc.computedAt
+          rc.computedAt,
+          { requireReceipts: true }
         );
       }
 
@@ -810,9 +852,10 @@ const ScoreProvenanceInputSchema = z.object({
         reason: z.string().optional(),
         collectedAt: z.string().datetime(),
         collector: z.object({
-          tool: z.string(),
-          inputRef: z.string().optional(),
+          tool: z.string().max(256),
+          inputRef: z.string().max(1024).optional(),
           durationMs: z.number().optional(),
+          receipt: z.string().max(256).optional(),
         }),
       })
     )
@@ -868,16 +911,20 @@ mcpServer.registerTool(
         recommendations: item.recommendations ?? [],
       }));
 
-      const ps = computeProvenanceScore({
-        subject: {
-          kind: subject.kind,
-          ref: subject.ref,
-          tenantId: subject.tenantId ?? 'default',
+      const ps = computeProvenanceScore(
+        {
+          subject: {
+            kind: subject.kind,
+            ref: subject.ref,
+            tenantId: subject.tenantId ?? 'default',
+          },
+          evidence: normalizedEvidence,
+          changeTypes,
+          policy: policy as Parameters<typeof computeProvenanceScore>[0]['policy'],
         },
-        evidence: normalizedEvidence,
-        changeTypes,
-        policy: policy as Parameters<typeof computeProvenanceScore>[0]['policy'],
-      });
+        undefined,
+        { requireReceipts: true }
+      );
 
       log.info(
         `qulib_score_provenance done wsr=${ps.wsr ?? 'null'} shipGate=${ps.shipGate} ` +
@@ -953,10 +1000,47 @@ mcpServer.registerTool(
   'qulib_diff',
   {
     description:
-      'Structured diff between two analyze outputs — added findings, resolved findings, severity changes, and a confidence delta.',
+      'Structured diff between two analyze outputs — added findings, resolved findings, severity changes, confidence delta, and semantic accessibility-tree attribution (separating selector/copy drift with self-healing selector patches from true structural removals).',
     inputSchema: QulibDiffInputSchema,
   },
   handleQulibDiff
+);
+
+const MapBlastRadiusInputSchema = z.object({
+  repoPath: z
+    .string()
+    .describe('Absolute path to the local git repository checkout'),
+  diffRef: z
+    .string()
+    .optional()
+    .describe('Git ref or range to diff against (default: "HEAD", e.g. "origin/main" or "HEAD~1")'),
+});
+
+mcpServer.registerTool(
+  'qulib_map_blast_radius',
+  {
+    description:
+      'Map a git diff through the repository reverse-import graph in <200ms to pinpoint exact affected UI routes, affected API endpoints, untested changed routes, and global-impact triggers (middleware, root layout, schema, dependencies) — so coding agents know exactly which URLs to crawl or scaffold.',
+    inputSchema: MapBlastRadiusInputSchema,
+  },
+  async ({ repoPath, diffRef }) => {
+    try {
+      const abs = validateAbsoluteRepoPath(repoPath);
+      const ref = diffRef ?? 'HEAD';
+      log.info(`qulib_map_blast_radius repoPath=${abs} diffRef=${ref}`);
+      const blastRadius = await computeBlastRadius(abs, { diffRef: ref });
+      return {
+        content: [{ type: 'text', text: JSON.stringify(blastRadius, null, 2) }],
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('repoPath must') || msg.includes('Invalid diffRef')) {
+        return toolError('QULIB_INPUT_INVALID', msg, undefined);
+      }
+      log.error(`qulib_map_blast_radius failed: ${msg}`);
+      return toolError('QULIB_BLAST_RADIUS_FAILED', msg, safeErrorDetail(err));
+    }
+  }
 );
 
 // ---------------------------------------------------------------------------
@@ -1195,10 +1279,10 @@ const ValidateSpecInputSchema = z.object({
       'Default false: all requirements return conforms=unknown and verdict=insufficient-evidence ' +
       '(honesty — never fabricates without the judge).'
     ),
-  noEgress: z.boolean().optional().describe('Enforce local-only execution (pair with llmProvider="ollama").'),
+  noEgress: z.boolean().optional().describe('Enforce local-only execution (pair with llmProvider="ollama"; monotonic with host QULIB_NO_EGRESS).'),
   llmProvider: z.enum(['anthropic', 'ollama']).optional().describe('Optional LLM judge provider (anthropic | ollama).'),
-  llmModel: z.string().optional().describe('Optional LLM judge model override (e.g. qwen3.5:9b).'),
-  llmBaseUrl: z.string().url().optional().describe('Optional loopback base URL for local Ollama judge.'),
+  llmModel: z.string().max(256).optional().describe('Optional LLM judge model override (e.g. qwen3.5:9b).'),
+  llmBaseUrl: HttpUrlSchema.optional().describe('Optional loopback base URL for local Ollama judge.'),
 });
 
 const VALIDATE_SPEC_DESCRIPTION =
@@ -1212,6 +1296,13 @@ const VALIDATE_SPEC_DESCRIPTION =
 export async function handleValidateSpec(
   input: z.infer<typeof ValidateSpecInputSchema>
 ): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  if (input.noEgress === false && isOperatorNoEgressEnforced()) {
+    return toolError(
+      'QULIB_POLICY_VIOLATION',
+      'Host operator policy QULIB_NO_EGRESS is active; per-request noEgress=false is not permitted.',
+      undefined
+    );
+  }
   const entitlementCtx = resolveEntitlementContext();
   let entitlementNotice: ReturnType<typeof buildEntitlementNotice> | undefined;
   let effectiveInput = input;

@@ -1,6 +1,7 @@
 import type { LlmCallOptions, LlmCallResult, LlmProvider } from '../provider.interface.js';
 import type { TelemetrySink } from '../../telemetry/telemetry.interface.js';
 import { emitTelemetry } from '../../telemetry/emit.js';
+import { isNoEgressActive } from '../provider-registry.js';
 
 export const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
 export const DEFAULT_OLLAMA_MODEL = 'qwen3.5:9b';
@@ -56,7 +57,7 @@ export class OllamaProvider implements LlmProvider {
     this.model = options?.model ?? process.env.QULIB_OLLAMA_MODEL ?? DEFAULT_OLLAMA_MODEL;
     const rawBase = options?.baseUrl ?? process.env.QULIB_OLLAMA_BASE_URL ?? DEFAULT_OLLAMA_BASE_URL;
     this.baseUrl = rawBase.replace(/\/+$/, '');
-    this.noEgress = options?.noEgress ?? process.env.QULIB_NO_EGRESS === '1';
+    this.noEgress = isNoEgressActive(options?.noEgress);
     this.timeoutMs = options?.timeoutMs ?? DEFAULT_OLLAMA_TIMEOUT_MS;
     this.think = options?.think ?? false;
     this.telemetry = this.noEgress ? undefined : options?.telemetry;

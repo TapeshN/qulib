@@ -7,6 +7,10 @@ import type { AdapterType } from './schemas/config.schema.js';
 import type { AnalyzeProgressSink } from './harness/progress-log.js';
 import type { TelemetrySink } from './telemetry/telemetry.interface.js';
 import type { RecipeId, RecipeConfig } from './schemas/recipe.schema.js';
+import { assertHttpUrl, sanitizeUrlForOutput } from './security/url-safety.js';
+
+export const MAX_SCAFFOLD_SCENARIOS = 60;
+export const MAX_SCAFFOLD_GENERATED_CODE_BYTES = 512 * 1024;
 
 export interface ScaffoldOptions {
   framework?: Extract<AdapterType, 'cypress-e2e' | 'playwright'>;
@@ -129,6 +133,8 @@ export async function scaffoldTests(
   url: string,
   options: ScaffoldOptions = {}
 ): Promise<ScaffoldResult> {
+  assertHttpUrl(url, 'url');
+  const safeUrl = sanitizeUrlForOutput(url);
   const framework = options.framework ?? 'cypress-e2e';
 
   let scenarios: NeutralScenario[];
@@ -173,17 +179,33 @@ export async function scaffoldTests(
     ? [...scenarios, ...recipeScenarios]
     : scenarios;
 
+  if (allScenarios.length > MAX_SCAFFOLD_SCENARIOS) {
+    throw new Error(
+      `Scaffold scenario budget exceeded (${allScenarios.length} > ${MAX_SCAFFOLD_SCENARIOS} max scenarios). Split journeys into smaller batches.`
+    );
+  }
+
   const adapter = createAdapter(framework);
   const generatedTests = adapter.renderAll(allScenarios);
 
+  const totalGeneratedBytes = generatedTests.reduce(
+    (sum, spec) => sum + Buffer.byteLength(spec.code, 'utf8'),
+    0
+  );
+  if (totalGeneratedBytes > MAX_SCAFFOLD_GENERATED_CODE_BYTES) {
+    throw new Error(
+      `Scaffold generated code budget exceeded (${totalGeneratedBytes} bytes > ${MAX_SCAFFOLD_GENERATED_CODE_BYTES} byte limit).`
+    );
+  }
+
   const projectConfig =
     framework === 'cypress-e2e'
-      ? buildCypressProjectConfig(url)
-      : buildPlaywrightProjectConfig(url);
+      ? buildCypressProjectConfig(safeUrl)
+      : buildPlaywrightProjectConfig(safeUrl);
 
   // Dry-run every generated spec through the TS compiler so a parse/compile
   // failure is caught here, not when a developer first runs the suite.
   const specValidation = validateGeneratedTests(generatedTests);
 
-  return { url, framework, generatedTests, scenarios: allScenarios, projectConfig, specValidation };
+  return { url: safeUrl, framework, generatedTests, scenarios: allScenarios, projectConfig, specValidation };
 }

@@ -13,6 +13,9 @@ export type {
   BaselineSnapshot,
   BaselineDeltaItem,
   BaselineDelta,
+  SuggestedSelectorPatch,
+  SemanticDriftItem,
+  SemanticDriftSummary,
 } from './baseline/baseline.schema.js';
 export { toAgentSummary } from './agent-summary.js';
 export type {
@@ -36,6 +39,23 @@ export type {
 export { exploreAuth } from './tools/auth/explore.js';
 export { addUserProvider, removeUserProvider, listUserProviders } from './tools/auth/custom-providers.js';
 export { scanRepo } from './tools/repo/scan.js';
+export {
+  computeBlastRadius,
+  validateGitDiffRef,
+  resolveGitChangedFiles,
+} from './tools/repo/blast-radius.js';
+export type { ComputeBlastRadiusOptions } from './tools/repo/blast-radius.js';
+export { auditPageLayoutGeometry } from './tools/explorers/layout-geometry.js';
+export {
+  explorePageStatefulUi,
+  isSafeNonDestructiveLabel,
+  DESTRUCTIVE_OR_MUTATING_VERB_RE,
+} from './tools/explorers/stateful-interactions.js';
+export type { StatefulExploreResult, StatefulCandidate } from './tools/explorers/stateful-interactions.js';
+export {
+  capturePageSemanticElements,
+  attributeSemanticDrift,
+} from './tools/scoring/semantic-drift.js';
 export { discoverApiSurface, discoverApiSurfaceWithRepo } from './tools/repo/api-surface.js';
 export type { ApiSurface, DiscoveredEndpoint, DiscoverApiSurfaceOptions } from './tools/repo/api-surface.js';
 export { computeAutomationMaturity } from './tools/scoring/automation-maturity.js';
@@ -166,8 +186,16 @@ export type {
   ScoredDecisionFork,
   DecisionFork,
   ScoreDecisionsInput,
+  LayoutViolationKind,
+  LayoutViewport,
+  LayoutViolation,
+  NoOpControl,
+  SemanticElementNode,
+  RouteSemanticSnapshot,
+  BlastRadiusApiItem,
+  BlastRadiusResult,
 } from './schemas/index.js';
-export { RecipeIdSchema } from './schemas/index.js';
+export { RecipeIdSchema, BlastRadiusResultSchema } from './schemas/index.js';
 // P3 — Confidence Layer exports
 export { computeReleaseConfidence } from './tools/scoring/confidence.js';
 export {
@@ -222,3 +250,29 @@ export {
   ProvenanceInputSchema,
   PROVENANCE_RUBRIC_VERSION,
 } from './schemas/index.js';
+export { isOperatorNoEgressEnforced } from './llm/provider-registry.js';
+export {
+  HttpUrlSchema,
+  assertHttpUrl,
+  sanitizeUrlForOutput,
+  sanitizeHeadersForRetention,
+  redactSecretsInText,
+  resolveApprovedAuthOrigins,
+  assertApprovedAuthOrigin,
+} from './security/url-safety.js';
+export { safeWriteFileWithinRoot } from './security/safe-write.js';
+export type { SafeWriteOptions } from './security/safe-write.js';
+export {
+  defaultMcpStorageStateRoot,
+  resolveAuthorizedStorageStatePath,
+  filterAndSaveStorageState,
+  storageStateMatchesApprovedTargets,
+} from './security/storage-state-guard.js';
+export {
+  issueEvidenceReceipt,
+  attachEvidenceReceipt,
+  verifyEvidenceReceipt,
+} from './security/provenance-receipt.js';
+export { RepoScanBudgetTracker, DEFAULT_REPO_SCAN_BUDGETS } from './tools/repo/bounded-fs.js';
+export type { RepoScanBudgetOptions } from './tools/repo/bounded-fs.js';
+export type { ComputeProvenanceOptions } from './tools/scoring/provenance.js';

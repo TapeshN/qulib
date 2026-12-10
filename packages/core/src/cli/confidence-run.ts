@@ -19,15 +19,18 @@ import { analyzeApp } from '../analyze.js';
 import { scanRepo } from '../tools/repo/scan.js';
 import { computeAutomationMaturity } from '../tools/scoring/automation-maturity.js';
 import { discoverApiSurfaceWithRepo } from '../tools/repo/api-surface.js';
+import { computeBlastRadius } from '../tools/repo/blast-radius.js';
 import { computeApiCoverage } from '../tools/scoring/api-coverage.js';
 import { buildConfidenceInputFromQulib } from '../tools/scoring/confidence-from-qulib.js';
 import { computeReleaseConfidence } from '../tools/scoring/confidence.js';
+import type { BlastRadiusResult } from '../schemas/blast-radius.schema.js';
 import type { ReleaseConfidence } from '../schemas/confidence.schema.js';
 import type { HarnessConfig } from '../schemas/config.schema.js';
 
 export interface ConfidenceOptions {
   url?: string;
   repo?: string;
+  diff?: string;
   json?: boolean;
   noEgress?: boolean;
   authStorageState?: string;
@@ -176,6 +179,24 @@ export async function runConfidence(
   let analyzeResult: Awaited<ReturnType<typeof analyzeApp>> | undefined;
   let maturityResult: Awaited<ReturnType<typeof computeAutomationMaturity>> | undefined;
   let apiCoverageResult: Awaited<ReturnType<typeof computeApiCoverage>> | undefined;
+  let blastRadiusResult: BlastRadiusResult | undefined;
+
+  if (repoPath) {
+    if (!options.json) {
+      out(`[qulib] Scoring automation maturity + API coverage for ${repoPath}…`);
+    }
+    const repo = await scanRepo(repoPath);
+    maturityResult = computeAutomationMaturity(repo);
+    const apiSurface = await discoverApiSurfaceWithRepo(repoPath, repo, { enableTier3: false });
+    apiCoverageResult = computeApiCoverage(repo, apiSurface);
+    if (options.diff) {
+      blastRadiusResult = await computeBlastRadius(repoPath, {
+        diffRef: options.diff,
+        repoAnalysis: repo,
+        apiSurface,
+      });
+    }
+  }
 
   if (options.url) {
     if (!options.json) {
@@ -197,6 +218,9 @@ export async function runConfidence(
       defaultAdapter: 'playwright',
       adapters: ['playwright'],
       ...(options.noEgress ? { noEgress: true } : {}),
+      ...(blastRadiusResult && blastRadiusResult.affectedRoutes.length > 0
+        ? { priorityPaths: blastRadiusResult.affectedRoutes }
+        : {}),
       ...(options.authStorageState
         ? { auth: { type: 'storage-state' as const, path: options.authStorageState } }
         : {}),
@@ -208,20 +232,11 @@ export async function runConfidence(
     });
   }
 
-  if (repoPath) {
-    if (!options.json) {
-      out(`[qulib] Scoring automation maturity + API coverage for ${repoPath}…`);
-    }
-    const repo = await scanRepo(repoPath);
-    maturityResult = computeAutomationMaturity(repo);
-    const apiSurface = await discoverApiSurfaceWithRepo(repoPath, repo, { enableTier3: false });
-    apiCoverageResult = computeApiCoverage(repo, apiSurface);
-  }
-
   const confidenceInput = buildConfidenceInputFromQulib({
     analyze: analyzeResult,
     maturity: maturityResult,
     apiCoverage: apiCoverageResult,
+    blastRadius: blastRadiusResult,
     subject,
   });
 
@@ -251,6 +266,7 @@ export function registerConfidenceCommand(program: Command): void {
     )
     .option('--url <url>', 'URL of the deployed app to analyze')
     .option('--repo <path>', 'Path to the local repository to score')
+    .option('--diff <gitRef>', 'Git ref to map PR blast-radius routes & APIs (requires --repo)')
     .option('--auth-storage-state <path>', 'Path to Playwright storage-state JSON for authenticated scans')
     .option('--no-egress', 'Enforce local-only execution (blocks cloud LLM calls and external telemetry)')
     .option('--json', 'Emit the full ReleaseConfidence object as JSON to stdout', false)
@@ -267,6 +283,7 @@ export function registerConfidenceCommand(program: Command): void {
       async (options: {
         url?: string;
         repo?: string;
+        diff?: string;
         authStorageState?: string;
         egress?: boolean;
         noEgress?: boolean;
@@ -278,6 +295,7 @@ export function registerConfidenceCommand(program: Command): void {
         const rc = await runConfidence({
           url: options.url,
           repo: options.repo,
+          diff: options.diff,
           authStorageState: options.authStorageState,
           noEgress: noEgressFlag,
           json: Boolean(options.json),

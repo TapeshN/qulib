@@ -53,6 +53,10 @@ export interface ResolveJourneysResult {
  * reported in `rejectedJourneys` instead, so a caller counting
  * `scenarios.length` never mistakes a useless stub for real coverage.
  */
+export const MAX_MCP_JOURNEYS = 25;
+export const MAX_MCP_TOTAL_JOURNEY_STEPS = 500;
+export const MAX_MCP_JOURNEYS_PAYLOAD_BYTES = 512 * 1024;
+
 export function resolveJourneyScenarios(
   journeys: Array<Record<string, unknown>> | undefined
 ): ResolveJourneysResult {
@@ -60,6 +64,20 @@ export function resolveJourneyScenarios(
   const warnings: string[] = [];
   const rejectedJourneys: RejectedJourney[] = [];
   if (!journeys) return { scenarios, warnings, rejectedJourneys };
+
+  if (journeys.length > MAX_MCP_JOURNEYS) {
+    throw new Error(
+      `journeys budget exceeded: received ${journeys.length} journeys (max ${MAX_MCP_JOURNEYS} per request).`
+    );
+  }
+  const serializedBytes = Buffer.byteLength(JSON.stringify(journeys), 'utf8');
+  if (serializedBytes > MAX_MCP_JOURNEYS_PAYLOAD_BYTES) {
+    throw new Error(
+      `journeys payload budget exceeded: ${serializedBytes} bytes exceeds ${MAX_MCP_JOURNEYS_PAYLOAD_BYTES} byte limit.`
+    );
+  }
+
+  let totalConvertedSteps = 0;
 
   journeys.forEach((entry, index) => {
     if (isRecorderFlow(entry)) {
@@ -80,6 +98,12 @@ export function resolveJourneyScenarios(
         });
         return;
       }
+      totalConvertedSteps += converted.scenario.steps.length;
+      if (totalConvertedSteps > MAX_MCP_TOTAL_JOURNEY_STEPS) {
+        throw new Error(
+          `journeys total step budget exceeded (${totalConvertedSteps} > ${MAX_MCP_TOTAL_JOURNEY_STEPS} max steps across request).`
+        );
+      }
       scenarios.push(converted.scenario);
       return;
     }
@@ -99,6 +123,12 @@ export function resolveJourneyScenarios(
         reason: 'supplied NeutralScenario has zero steps — nothing to test',
       });
       return;
+    }
+    totalConvertedSteps += parsed.data.steps.length;
+    if (totalConvertedSteps > MAX_MCP_TOTAL_JOURNEY_STEPS) {
+      throw new Error(
+        `journeys total step budget exceeded (${totalConvertedSteps} > ${MAX_MCP_TOTAL_JOURNEY_STEPS} max steps across request).`
+      );
     }
     scenarios.push(parsed.data);
   });

@@ -17,11 +17,12 @@
  * "regression") become describe-title annotations (`@smoke`, `@regression`).
  * The importer marker tag `recorder-import` is never annotated.
  */
-import { readdir, readFile, mkdir, writeFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { CypressE2EAdapter } from '../../adapters/cypress-e2e-adapter.js';
 import type { NeutralScenario } from '../../schemas/gap-analysis.schema.js';
 import { importRecorderFlow } from './recorder-import.js';
+import { safeWriteFileWithinRoot } from '../../security/safe-write.js';
 
 /** Tags that become `@name` annotations on the Cypress `describe` title. */
 const REGRESSION_ANNOTATION_TAGS = new Set(['smoke', 'regression']);
@@ -235,9 +236,8 @@ export async function generateCypressSuiteFromDir(
   }
 
   const result = generateCypressSuite(entries);
-  await mkdir(absOut, { recursive: true });
   for (const spec of result.specs) {
-    await writeFile(join(absOut, spec.filename), spec.code, 'utf8');
+    await safeWriteFileWithinRoot(absOut, spec.filename, spec.code);
   }
   return result;
 }

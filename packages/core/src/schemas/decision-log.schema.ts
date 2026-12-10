@@ -5,7 +5,7 @@ export const DecisionLogEntrySchema = z.object({
   phase: z.enum(['observe', 'think', 'act', 'harness']),
   decision: z.string(),
   reason: z.string(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 
 export type DecisionLogEntry = z.infer<typeof DecisionLogEntrySchema>;

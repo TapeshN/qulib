@@ -18,6 +18,7 @@ import type { AnalyzeProgressSink } from './harness/progress-log.js';
 import type { TelemetrySink } from './telemetry/telemetry.interface.js';
 import { emitTelemetry, redactUrlForTelemetry } from './telemetry/emit.js';
 import { isNoEgressActive } from './llm/provider-registry.js';
+import { assertHttpUrl, sanitizeUrlForOutput } from './security/url-safety.js';
 
 export type AnalyzeStatus = 'complete' | 'blocked' | 'partial';
 
@@ -61,6 +62,8 @@ function logScanEnd(progress: AnalyzeProgressSink | undefined, result: AnalyzeRe
 }
 
 export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult> {
+  assertHttpUrl(options.url, 'url');
+  const safeTargetUrl = sanitizeUrlForOutput(options.url);
   const writeArtifacts = options.writeArtifacts ?? false;
   const noEgress = isNoEgressActive(options.config.noEgress);
   const effectiveTelemetry = noEgress ? undefined : options.telemetry;
@@ -87,14 +90,19 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
     hasAuth: Boolean(effectiveConfig.auth),
   });
 
-  progress?.info(`Starting scan → ${options.url} maxPagesToScan=${effectiveConfig.maxPagesToScan}`);
+  progress?.info(`Starting scan → ${safeTargetUrl} maxPagesToScan=${effectiveConfig.maxPagesToScan}`);
 
   if (effectiveConfig.auth?.type === 'storage-state') {
     progress?.info('Validating provided storage state before crawl…');
     const validation = await validateStorageState(
       options.url,
       effectiveConfig.auth.path,
-      effectiveConfig.timeoutMs
+      effectiveConfig.timeoutMs,
+      {
+        allowedRootDir: effectiveConfig.auth.allowedRootDir,
+        requireOwnerOnly: effectiveConfig.auth.requireOwnerOnly,
+        allowedOrigins: effectiveConfig.auth.allowedOrigins,
+      }
     );
 
     let targetOriginForTelemetry: string;

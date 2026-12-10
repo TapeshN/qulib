@@ -19,6 +19,8 @@
 
 import type { AnalyzeResult } from '../../analyze.js';
 import type { AutomationMaturity } from '../../schemas/automation-maturity.schema.js';
+import type { BlastRadiusResult } from '../../schemas/blast-radius.schema.js';
+import { attachEvidenceReceipt } from '../../security/provenance-receipt.js';
 import type { ApiCoverageResult } from './api-coverage.js';
 import type {
   EvidenceItem,
@@ -41,6 +43,7 @@ export function buildConfidenceInputFromQulib(args: {
   analyze?: AnalyzeResult;
   maturity?: AutomationMaturity;
   apiCoverage?: ApiCoverageResult;
+  blastRadius?: BlastRadiusResult;
   subject: ConfidenceSubject;
   policy?: ConfidenceInput['policy'];
 }): ConfidenceInput {
@@ -151,20 +154,41 @@ export function buildConfidenceInputFromQulib(args: {
       ? (r.coverageScore ?? null)
       : null;
 
+    const crawlEvidence: string[] = [
+      `coverageScore=${r.coverageScore ?? 'null'}, pagesScanned=${g.coveragePagesScanned}`,
+      ...(g.coverageWarning ? [`coverageWarning: ${g.coverageWarning}`] : []),
+    ];
+    const crawlRecs: string[] = lowCoverage
+      ? ['Increase crawl budget or supply deeper entry URLs to raise coverage above the floor.']
+      : [];
+
+    if (args.blastRadius && args.blastRadius.affectedRoutes.length > 0) {
+      const crawledPaths = new Set(r.routeInventory.routes.map((rt) => rt.path));
+      const concreteAffected = args.blastRadius.affectedRoutes.filter(
+        (p) => !p.includes('[') && !p.includes(':')
+      );
+      if (concreteAffected.length > 0) {
+        const exercised = concreteAffected.filter((p) => crawledPaths.has(p));
+        const missed = concreteAffected.filter((p) => !crawledPaths.has(p));
+        crawlEvidence.push(
+          `PR blast radius (${args.blastRadius.diffRef}): ${exercised.length}/${concreteAffected.length} affected routes exercised by crawl`
+        );
+        if (missed.length > 0) {
+          crawlRecs.push(
+            `Exercise remaining PR-affected routes in crawl or E2E tests: ${missed.slice(0, 4).join(', ')}`
+          );
+        }
+      }
+    }
+
     const crawlItem: EvidenceItem = {
       source: 'crawl-coverage',
       score: crawlScore,
       weight: W_CRAWL_COVERAGE,
       applicability: authRequired || lowCoverage ? 'unknown' : 'applicable',
       blocking: false,
-      evidence: [
-        `coverageScore=${r.coverageScore ?? 'null'}, pagesScanned=${g.coveragePagesScanned}`,
-        ...(g.coverageWarning ? [`coverageWarning: ${g.coverageWarning}`] : []),
-      ],
-      recommendations:
-        lowCoverage
-          ? ['Increase crawl budget or supply deeper entry URLs to raise coverage above the floor.']
-          : [],
+      evidence: crawlEvidence,
+      recommendations: crawlRecs,
       reason: authRequired
         ? 'Auth-required scan; coverage limited to pre-auth pages.'
         : lowCoverage
@@ -184,14 +208,24 @@ export function buildConfidenceInputFromQulib(args: {
   // ------------------------------------------------------------------
   if (args.maturity) {
     const m = args.maturity;
+    const matEvidence = [`Automation maturity: ${m.label} (score ${m.overallScore})`];
+    const matRecs = [...m.topRecommendations.slice(0, 3)];
+    if (args.blastRadius && args.blastRadius.untestedAffectedRoutes.length > 0) {
+      matEvidence.push(
+        `PR blast radius: ${args.blastRadius.untestedAffectedRoutes.length} changed route(s) lack automated test coverage (${args.blastRadius.untestedAffectedRoutes.slice(0, 3).join(', ')})`
+      );
+      matRecs.unshift(
+        `Add automated tests for changed PR route(s): ${args.blastRadius.untestedAffectedRoutes.slice(0, 3).join(', ')}`
+      );
+    }
     const maturityItem: EvidenceItem = {
       source: 'test-automation',
       score: m.overallScore,
       weight: W_TEST_AUTOMATION,
       applicability: 'applicable',
       blocking: false,
-      evidence: [`Automation maturity: ${m.label} (score ${m.overallScore})`],
-      recommendations: m.topRecommendations.slice(0, 3),
+      evidence: matEvidence,
+      recommendations: matRecs.slice(0, 4),
       collectedAt: m.computedAt,
       collector: {
         tool: 'qulib_score_automation',
@@ -232,7 +266,7 @@ export function buildConfidenceInputFromQulib(args: {
 
   return {
     subject: args.subject,
-    evidence: items,
+    evidence: items.map((item) => attachEvidenceReceipt(item, args.subject)),
     policy: args.policy,
   };
 }

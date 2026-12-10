@@ -167,14 +167,12 @@ function rethrowScaffoldError(error: unknown, framework: ScaffoldFramework): nev
 }
 
 async function writeScaffoldToDisk(files: ScaffoldFile[], outDir: string): Promise<string[]> {
-  const fs = await import('node:fs/promises');
   const path = await import('node:path');
+  const { safeWriteFileWithinRoot } = await import('../security/safe-write.js');
   const outRoot = path.resolve(process.cwd(), outDir);
   const written: string[] = [];
   for (const file of files) {
-    const dest = path.join(outRoot, file.relativePath);
-    await fs.mkdir(path.dirname(dest), { recursive: true });
-    await fs.writeFile(dest, file.contents, 'utf8');
+    const dest = await safeWriteFileWithinRoot(outRoot, file.relativePath, file.contents);
     written.push(dest);
   }
   return written;

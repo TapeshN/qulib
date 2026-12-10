@@ -1,4 +1,4 @@
-import { readFile, writeFile, mkdir, readdir, unlink } from 'node:fs/promises';
+import { readFile, readdir, unlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join, basename, extname } from 'node:path';
 import type { GapAnalysis, Gap } from '../schemas/gap-analysis.schema.js';
@@ -9,6 +9,9 @@ import {
   type BaselineDelta,
   type BaselineGap,
 } from './baseline.schema.js';
+import { attributeSemanticDrift } from '../tools/scoring/semantic-drift.js';
+import { safeWriteFileWithinRoot } from '../security/safe-write.js';
+import { sanitizeUrlForOutput } from '../security/url-safety.js';
 
 const BASELINE_DIR_NAME = '.qulib-baselines';
 
@@ -65,9 +68,9 @@ export async function saveBaseline(
   options: { baseDir?: string; label?: string } = {}
 ): Promise<BaselineSnapshot> {
   const baseDir = options.baseDir ?? defaultBaselineRoot();
-  const urlSlug = slugifyUrl(url);
+  const safeUrl = sanitizeUrlForOutput(url);
+  const urlSlug = slugifyUrl(safeUrl === '[redacted-non-url]' ? url : safeUrl);
   const dir = resolveBaselineDir(baseDir, urlSlug);
-  await mkdir(dir, { recursive: true });
 
   const now = new Date();
   // Include milliseconds (23 chars: "2024-01-01T00-00-00-000") so rapid successive saves
@@ -78,16 +81,19 @@ export async function saveBaseline(
 
   const snapshot: BaselineSnapshot = {
     id,
-    url,
+    url: safeUrl === '[redacted-non-url]' ? url : safeUrl,
     savedAt: now.toISOString(),
     releaseConfidence: analysis.releaseConfidence ?? 0,
     gapCount: analysis.gaps.length,
     gaps: toBaselineGaps(analysis.gaps),
     ...(options.label !== undefined ? { label: options.label } : {}),
+    ...(analysis.semanticSnapshots && analysis.semanticSnapshots.length > 0
+      ? { semanticSnapshots: analysis.semanticSnapshots }
+      : {}),
   };
 
   const validated = BaselineSnapshotSchema.parse(snapshot);
-  await writeFile(join(dir, filename), JSON.stringify(validated, null, 2), 'utf8');
+  await safeWriteFileWithinRoot(dir, filename, JSON.stringify(validated, null, 2));
   return validated;
 }
 
@@ -262,6 +268,11 @@ export function compareBaselines(prior: BaselineSnapshot, current: BaselineSnaps
     }
   }
 
+  const semanticDrift = attributeSemanticDrift(
+    prior.semanticSnapshots,
+    current.semanticSnapshots
+  );
+
   const confidenceDelta = current.releaseConfidence - prior.releaseConfidence;
   const direction = confidenceDelta > 0 ? 'improved' : confidenceDelta < 0 ? 'regressed' : 'unchanged';
   const summary = [
@@ -269,6 +280,12 @@ export function compareBaselines(prior: BaselineSnapshot, current: BaselineSnaps
     newGaps.length > 0 ? `${newGaps.length} new gap(s)` : '',
     resolvedGaps.length > 0 ? `${resolvedGaps.length} resolved gap(s)` : '',
     severityChanges.length > 0 ? `${severityChanges.length} severity change(s)` : '',
+    semanticDrift && semanticDrift.selectorDriftCount > 0
+      ? `${semanticDrift.selectorDriftCount} selector drift(s)`
+      : '',
+    semanticDrift && semanticDrift.structuralRemovalCount > 0
+      ? `${semanticDrift.structuralRemovalCount} structural removal(s)`
+      : '',
   ]
     .filter(Boolean)
     .join(', ');
@@ -284,6 +301,7 @@ export function compareBaselines(prior: BaselineSnapshot, current: BaselineSnaps
     newGaps,
     resolvedGaps,
     severityChanges,
+    ...(semanticDrift !== undefined ? { semanticDrift } : {}),
     summary,
   };
 

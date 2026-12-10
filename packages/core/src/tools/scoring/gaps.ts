@@ -25,6 +25,10 @@ function extractRecurringGlobalRuleKey(gap: Gap): string | null {
   if (gap.category === 'prompt-leakage') {
     return `prompt-leakage:${gap.severity}`;
   }
+  if (gap.category === 'layout-geometry') {
+    const match = gap.reason.match(/^Layout geometry \[([^\]]+)\] \(([^)]+)\)/i);
+    return `layout-geometry:${(match?.[1] ?? gap.reason).toLowerCase()}:${(match?.[2] ?? 'any').toLowerCase()}`;
+  }
   return null;
 }
 
@@ -167,6 +171,34 @@ export function analyzeGaps(
         severity,
         reason: `A11y violation ${violation.id} (${violation.impact}): ${violation.helpUrl}`,
         category: 'a11y',
+      });
+    }
+
+    for (const lv of route.layoutViolations ?? []) {
+      const severity: Gap['severity'] =
+        lv.kind === 'broken-media' || lv.kind === 'sticky-overlap'
+          ? 'high'
+          : lv.kind === 'horizontal-overflow' && lv.viewport === 'mobile-390x844'
+            ? 'high'
+            : lv.kind === 'undersized-touch-target'
+              ? 'low'
+              : 'medium';
+      addGap({
+        id: randomUUID(),
+        path: route.path,
+        severity,
+        reason: `Layout geometry [${lv.kind}] (${lv.viewport}): ${lv.detail}`,
+        category: 'layout-geometry',
+      });
+    }
+
+    for (const noop of route.noOpControls ?? []) {
+      addGap({
+        id: randomUUID(),
+        path: route.path,
+        severity: 'medium',
+        reason: `No-op interactive control (${noop.triggerKind}): clicking "${noop.label}" (${noop.selector}) produced no observable DOM, ARIA, or network state change`,
+        category: 'no-op-control',
       });
     }
   }

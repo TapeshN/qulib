@@ -24,10 +24,20 @@ describe('OllamaProvider and strict no-egress mode', () => {
     );
   });
 
-  it('blocks cloud anthropic provider when noEgress is active', () => {
+  it('blocks cloud anthropic provider when noEgress is active and enforces monotonic operator QULIB_NO_EGRESS floor', () => {
     assert.equal(isNoEgressActive(true, {}), true);
+    assert.equal(isNoEgressActive(false, {}), false);
     assert.equal(isNoEgressActive(undefined, { QULIB_NO_EGRESS: '1' }), true);
-    assert.equal(isNoEgressActive(false, { QULIB_NO_EGRESS: '1' }), false);
+    assert.equal(
+      isNoEgressActive(false, { QULIB_NO_EGRESS: '1' }),
+      true,
+      'Per-request false must NEVER disable operator QULIB_NO_EGRESS=1 floor'
+    );
+    assert.equal(
+      isNoEgressActive(false, { QULIB_NO_EGRESS: 'true' }),
+      true,
+      'Per-request false must NEVER disable operator QULIB_NO_EGRESS=true floor'
+    );
 
     assert.throws(
       () => createProvider({ llmProvider: 'anthropic', noEgress: true }),

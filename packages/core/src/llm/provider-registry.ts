@@ -9,10 +9,18 @@ export type CreateProviderInput = Pick<HarnessConfig, 'llmProvider' | 'llmModel'
   telemetrySessionId?: string;
 };
 
-export function isNoEgressActive(explicitNoEgress?: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (explicitNoEgress === true) return true;
-  if (explicitNoEgress === false) return false;
+export function isOperatorNoEgressEnforced(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.QULIB_NO_EGRESS === '1' || env.QULIB_NO_EGRESS?.toLowerCase() === 'true';
+}
+
+/**
+ * Monotonic no-egress policy resolver: an operator-enforced `QULIB_NO_EGRESS=1`
+ * environment floor can NEVER be weakened by a per-request `noEgress: false`.
+ * Callers may tighten policy (`noEgress: true`), never relax host policy.
+ */
+export function isNoEgressActive(explicitNoEgress?: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (isOperatorNoEgressEnforced(env)) return true;
+  return explicitNoEgress === true;
 }
 
 // TODO(@qulib/cost-intelligence): When OpenAI or Vertex provider types are added,

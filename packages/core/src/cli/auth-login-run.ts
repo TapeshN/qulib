@@ -2,6 +2,13 @@ import type { Page } from '@playwright/test';
 import type { AuthPath } from '../schemas/config.schema.js';
 import { BUILT_IN_OAUTH_PROVIDERS } from '../tools/auth/providers.js';
 import { waitForReturnToOrigin } from '../tools/auth/detect.js';
+import {
+  assertApprovedAuthOrigin,
+  assertHttpUrl,
+  resolveApprovedAuthOrigins,
+  sanitizeUrlForOutput,
+} from '../security/url-safety.js';
+import { filterAndSaveStorageState } from '../security/storage-state-guard.js';
 
 const builtInOAuthIds = new Set(BUILT_IN_OAUTH_PROVIDERS.map((p) => p.id));
 
@@ -38,7 +45,17 @@ export async function runAutomatedAuthLogin(params: {
   timeoutMs: number;
   successUrlContains?: string;
   baseUrlHint: string;
+  allowedAuthOrigins?: string[];
 }): Promise<void> {
+  assertHttpUrl(params.loginUrl, 'loginUrl');
+  assertHttpUrl(params.baseUrlHint, 'baseUrlHint');
+  const approvedOrigins = resolveApprovedAuthOrigins(
+    params.baseUrlHint,
+    params.loginUrl,
+    params.allowedAuthOrigins
+  );
+  assertApprovedAuthOrigin(params.loginUrl, approvedOrigins, 'pre-navigation loginUrl');
+
   const { chromium } = await import('@playwright/test');
   const browser = await chromium.launch({ headless: !params.headed });
   const context = await browser.newContext();
@@ -47,6 +64,7 @@ export async function runAutomatedAuthLogin(params: {
   try {
     await page.goto(params.loginUrl, { waitUntil: 'domcontentloaded', timeout: params.timeoutMs });
     await waitNetworkIdleBestEffort(page);
+    assertApprovedAuthOrigin(page.url(), approvedOrigins, 'post-navigation login page');
 
     if (authPathNeedsClickReveal(params.path)) {
       try {
@@ -59,6 +77,7 @@ export async function runAutomatedAuthLogin(params: {
           .click({ timeout: 2000 });
       }
       await page.locator('input[type="password"]').first().waitFor({ state: 'visible', timeout: 2000 });
+      assertApprovedAuthOrigin(page.url(), approvedOrigins, 'post-click-reveal login form');
     }
 
     if (params.path.requirements.method !== 'credentials') {
@@ -66,6 +85,7 @@ export async function runAutomatedAuthLogin(params: {
     }
 
     for (const field of params.path.requirements.fields) {
+      assertApprovedAuthOrigin(page.url(), approvedOrigins, `before filling field "${field.name}"`);
       const val = params.credentials[field.name];
       const nameJson = JSON.stringify(field.name);
       const inputByName = `input[name=${nameJson}]`;
@@ -94,6 +114,7 @@ export async function runAutomatedAuthLogin(params: {
       }
     }
 
+    assertApprovedAuthOrigin(page.url(), approvedOrigins, 'before login submit');
     const preSubmit = page.url();
     try {
       await page.locator('button[type="submit"]').first().click({ timeout: 8000 });
@@ -157,16 +178,18 @@ export async function runAutomatedAuthLogin(params: {
       );
     }
 
-    const fs = await import('node:fs/promises');
-    const pathMod = await import('node:path');
-    const outAbs = pathMod.resolve(params.outPath);
-    await fs.mkdir(pathMod.dirname(outAbs), { recursive: true });
-    await context.storageState({ path: outAbs });
+    const rawState = await context.storageState();
+    const saved = await filterAndSaveStorageState(rawState, {
+      outPath: params.outPath,
+      targetUrl: params.baseUrlHint,
+      allowedOrigins: params.allowedAuthOrigins,
+    });
+    const safeHint = sanitizeUrlForOutput(params.baseUrlHint);
 
-    console.log(`\n[qulib] Saved storage state to ${outAbs}`);
+    console.log(`\n[qulib] Saved origin-filtered owner-only (0600) storage state to ${saved.savedPath}`);
     console.log('[qulib] To use it, pass to qulib like:');
-    console.log(`        qulib analyze --url ${params.baseUrlHint} --auth-storage-state ${outAbs}`);
-    console.log(`[qulib] Or in MCP, pass auth: { type: 'storage-state', path: '${outAbs}' }`);
+    console.log(`        qulib analyze --url ${safeHint} --auth-storage-state ${saved.savedPath}`);
+    console.log(`[qulib] Or in MCP, save under ~/.qulib/sessions and pass auth: { type: 'storage-state', path: '<session-name>' }`);
   } finally {
     await browser.close();
   }

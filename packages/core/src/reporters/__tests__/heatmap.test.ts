@@ -77,7 +77,7 @@ test('golden: multi-page-mixed-severities — worst-first row order, correct gly
   assert.ok(rendered.includes('Per-page coverage heatmap'), 'rendered section must include header');
 });
 
-test('golden: single-page-all-dimensions — all 8 columns populated with correct glyphs', async () => {
+test('golden: single-page-all-dimensions — all 10 columns populated with correct glyphs', async () => {
   const fixture = await loadFixture('single-page-all-dimensions');
   const input = fixture['input'] as { gaps: Gap[] };
   const expected = fixture['expected'] as Record<string, unknown>;
@@ -96,6 +96,8 @@ test('golden: single-page-all-dimensions — all 8 columns populated with correc
   assert.strictEqual(row.cells['coverage'].glyph, expected['coverageGlyph'], 'coverage high → 🔴');
   assert.strictEqual(row.cells['untested-api-endpoint'].glyph, expected['apiGlyph'], 'api-endpoint critical → 🚨');
   assert.strictEqual(row.cells['auth-surface'].glyph, expected['authGlyph'], 'auth-surface medium → 🟠');
+  assert.strictEqual(row.cells['layout-geometry'].glyph, expected['layoutGlyph'], 'layout-geometry high → 🔴');
+  assert.strictEqual(row.cells['no-op-control'].glyph, expected['interactiveGlyph'], 'no-op-control medium → 🟠');
 
   const rendered = renderHeatmapSection(heatmap);
   for (const label of Object.values(DIMENSION_LABELS)) {

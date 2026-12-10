@@ -1,8 +1,9 @@
-import { readFile, writeFile, mkdir } from 'fs/promises';
+import { readFile, mkdir } from 'fs/promises';
 import { existsSync } from 'fs';
 import { join, resolve, isAbsolute } from 'path';
 import { ZodError } from 'zod';
 import type { ZodSchema } from 'zod';
+import { safeWriteFileWithinRoot } from '../security/safe-write.js';
 
 export function resolveScanStateBaseDir(outputDir?: string): string {
   if (outputDir === undefined || outputDir === '') {
@@ -78,7 +79,6 @@ export class StateManager {
       throw new Error(`Failed to validate state data for ${filename}: ${message}`);
     }
 
-    await mkdir(this.stateDir, { recursive: true });
-    await writeFile(filepath, JSON.stringify(validatedData, null, 2), 'utf8');
+    await safeWriteFileWithinRoot(this.stateDir, filename, JSON.stringify(validatedData, null, 2));
   }
 }

@@ -95,6 +95,34 @@
       "summary": "Resilient selector fallback chains and real HTTP/history assertions across auth, a11y, nav, seed, forms, rbac, and api-health for Cypress and Playwright.",
       "tools": ["qulib_scaffold_tests"],
       "shippedIn": "0.15.0"
+    },
+    {
+      "id": "dual-viewport-layout-geometry",
+      "title": "Dual-viewport rendered layout and geometry invariants (1440x900 + 390x844)",
+      "summary": "Detects horizontal document overflow, sticky/fixed header control occlusion, 0x0 broken images, controls escaping painted card containers, and undersized mobile touch targets.",
+      "tools": ["qulib_analyze_app", "qulib_score_confidence"],
+      "shippedIn": "0.15.0"
+    },
+    {
+      "id": "stateful-ui-and-noop-explorer",
+      "title": "Mutation-safe stateful UI exploration and no-op control detection",
+      "summary": "Exercises safe tabs, disclosures, and dialogs under a destructive-verb and readOnlyMode network firewall to uncover hidden 5xx/a11y regressions and dead no-op interactive controls.",
+      "tools": ["qulib_analyze_app", "qulib_score_confidence"],
+      "shippedIn": "0.15.0"
+    },
+    {
+      "id": "git-diff-blast-radius",
+      "title": "Git-diff reverse-import blast-radius PR mapper and crawl prioritizer",
+      "summary": "Maps a git diff through TypeScript/JavaScript reverse imports and path aliases to exact affected UI routes, API endpoints, and untested changed routes, prioritizing PR-affected URLs in the crawl queue.",
+      "tools": ["qulib_map_blast_radius", "qulib_score_confidence"],
+      "shippedIn": "0.15.0"
+    },
+    {
+      "id": "semantic-drift-attribution",
+      "title": "Accessibility-tree semantic vs. selector-drift attribution",
+      "summary": "Separates selector drift (with self-healing selector patch hints) and copy drift from true structural removals across baseline comparisons and analyze-diff runs.",
+      "tools": ["qulib_diff"],
+      "shippedIn": "0.15.0"
     }
   ],
   "planned": [

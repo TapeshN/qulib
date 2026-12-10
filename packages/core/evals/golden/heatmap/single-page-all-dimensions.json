@@ -1,7 +1,7 @@
 {
   "id": "single-page-all-dimensions",
   "suite": "heatmap",
-  "description": "One page (/dashboard) has a gap in every tracked dimension. Verifies all 8 columns render and the correct worst-severity glyphs appear.",
+  "description": "One page (/dashboard) has a gap in every tracked dimension. Verifies all 10 columns render and the correct worst-severity glyphs appear.",
   "tags": ["no-llm", "deterministic", "heatmap", "all-dimensions"],
   "input": {
     "gaps": [
@@ -60,13 +60,27 @@
         "severity": "high",
         "category": "prompt-leakage",
         "reason": "System instruction exposed in an inline script block"
+      },
+      {
+        "id": "g9",
+        "path": "/dashboard",
+        "severity": "high",
+        "category": "layout-geometry",
+        "reason": "Horizontal overflow at mobile-390x844 viewport"
+      },
+      {
+        "id": "g10",
+        "path": "/dashboard",
+        "severity": "medium",
+        "category": "no-op-control",
+        "reason": "Filter button clicked with zero DOM, ARIA, route, or network state change"
       }
     ]
   },
   "expected": {
     "rowCount": 1,
     "firstRowPath": "/dashboard",
-    "dimensionCount": 8,
+    "dimensionCount": 10,
     "untestedGlyph": "🚨",
     "a11yGlyph": "🔴",
     "consoleGlyph": "🟠",
@@ -74,6 +88,8 @@
     "coverageGlyph": "🔴",
     "apiGlyph": "🚨",
     "authGlyph": "🟠",
+    "layoutGlyph": "🔴",
+    "interactiveGlyph": "🟠",
     "markdownContainsAllDimensionLabels": true
   }
 }

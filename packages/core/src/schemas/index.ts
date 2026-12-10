@@ -34,6 +34,18 @@ export {
   RouteSchema,
   A11yViolationSchema,
   BrokenLinkSchema,
+  LayoutViolationKindSchema,
+  LayoutViewportSchema,
+  LayoutViolationSchema,
+  NoOpControlSchema,
+  SemanticElementNodeSchema,
+  RouteSemanticSnapshotSchema,
+  type LayoutViolationKind,
+  type LayoutViewport,
+  type LayoutViolation,
+  type NoOpControl,
+  type SemanticElementNode,
+  type RouteSemanticSnapshot,
   type RouteInventory,
   type Route,
 } from './route-inventory.schema.js';
@@ -212,3 +224,9 @@ export {
   type RequirementVerdict,
   type SpecConformanceResult,
 } from './spec-conformance.schema.js';
+export {
+  BlastRadiusApiItemSchema,
+  BlastRadiusResultSchema,
+  type BlastRadiusApiItem,
+  type BlastRadiusResult,
+} from './blast-radius.schema.js';

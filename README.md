@@ -19,9 +19,11 @@ On npm: **`@qulib/core`** (engine + CLI `qulib`) and **`@qulib/mcp`** (MCP serve
 
 ## What Qulib does
 
-- Crawls deployed apps (anonymous or authenticated via Playwright)
-- Runs **axe-core** accessibility checks (WCAG 2 A/AA)
-- Detects broken links, console errors, navigation failures
+- Crawls deployed apps (anonymous or authenticated via Playwright) with **SPA hydration settle** and **silent HTTP 5xx XHR/fetch capture**
+- Audits **dual-viewport (`1440×900` + `390×844`) rendered layout geometry**: horizontal overflow, fixed/sticky bar button occlusion, `0×0` broken images, card-container escapes, and micro touch targets
+- Exercises **bounded mutation-safe UI states** (tabs, disclosures, dialogs) under a destructive-verb + `readOnlyMode` network firewall, and flags **dead no-op controls**
+- Maps **`git diff` PR blast radius** (`qulib blast-radius` / `--diff <ref>` / `qulib_map_blast_radius`) through reverse imports to prioritize affected routes & flag untested changed pages
+- Runs **axe-core** accessibility checks (WCAG 2 A/AA) and captures **semantic accessibility-tree snapshots** to distinguish **selector/copy drift** (with self-healing selector hints) from **true structural regressions**
 - Computes **release confidence** (0–100) with a **coverage floor** when too few pages were scanned
 - Emits **JSON** and **Markdown** reports (or **ephemeral** JSON on stdout)
 - **Auth-aware:** optional `detect-auth`, `explore-auth`, form-login, and storage-state flows
@@ -79,10 +81,12 @@ Returns a verdict (`ship` / `caution` / `hold` / `block`) with a 0–100 score, 
 }
 ```
 
-Add `--repo` to also score test-automation maturity and API coverage:
+Add `--repo` (and optional `--diff origin/main` on pull requests) to also score test-automation maturity, API coverage, and prioritize crawling PR-affected routes:
 
 ```bash
-npx @qulib/core confidence --url https://example.com --repo .
+npx @qulib/core confidence --url https://example.com --repo . --diff origin/main
+# Standalone static PR blast-radius check (<200ms, no browser needed):
+npx @qulib/core blast-radius --repo . --diff origin/main
 ```
 
 **Gate a release in CI** — turn the verdict into a pass/fail exit code:

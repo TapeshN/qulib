@@ -54,6 +54,8 @@ import { registerScoreDecisionsCommand } from './score-decisions-run.js';
 import { registerScoreBugReportCommand } from './score-bug-report-run.js';
 import { registerGenerateCypressCommand } from './generate-cypress-run.js';
 import { registerJourneyHealthCommand } from './journey-health-run.js';
+import { registerBlastRadiusCommand } from './blast-radius-run.js';
+import { computeBlastRadius } from '../tools/repo/blast-radius.js';
 
 const program = new Command();
 const AnalyzeUrlSchema = z.string().url();
@@ -208,6 +210,7 @@ async function runAnalyze(options: {
   llmProvider?: 'anthropic' | 'ollama';
   llmModel?: string;
   llmBaseUrl?: string;
+  diff?: string;
 }): Promise<void> {
   if (options.ephemeral && options.agentSummary) {
     throw new Error('Use either --agent-summary or --ephemeral, not both — pick one stdout output mode.');
@@ -219,12 +222,22 @@ async function runAnalyze(options: {
   const configFileExplicit = options.configFile !== undefined;
   const baseConfig = await loadConfigFile(options.configFile ?? 'qulib.config.ts', configFileExplicit);
   const authMerged = mergeAuthFromCli(baseConfig, options);
+  let priorityPaths: string[] | undefined;
+  if (options.repo && options.diff) {
+    const br = await computeBlastRadius(resolve(process.cwd(), options.repo), {
+      diffRef: options.diff,
+    });
+    if (br.affectedRoutes.length > 0) {
+      priorityPaths = br.affectedRoutes;
+    }
+  }
   const config: HarnessConfig = {
     ...authMerged,
     ...(options.noEgress ? { noEgress: true } : {}),
     ...(options.llmProvider ? { llmProvider: options.llmProvider } : {}),
     ...(options.llmModel ? { llmModel: options.llmModel } : {}),
     ...(options.llmBaseUrl ? { llmBaseUrl: options.llmBaseUrl } : {}),
+    ...(priorityPaths ? { priorityPaths } : {}),
   };
   const ephemeral = options.ephemeral ?? false;
   const agentSummary = options.agentSummary ?? false;
@@ -291,6 +304,7 @@ registerScoreDecisionsCommand(program);
 registerScoreBugReportCommand(program);
 registerGenerateCypressCommand(program);
 registerJourneyHealthCommand(program);
+registerBlastRadiusCommand(program);
 
 program
   .command('clean')
@@ -357,6 +371,7 @@ program
   .option('--llm-provider <provider>', 'LLM provider for scenario generation (anthropic | ollama)')
   .option('--llm-model <model>', 'Override LLM model identifier (e.g. qwen3.5:9b)')
   .option('--llm-base-url <url>', 'Loopback base URL for local Ollama provider (default http://127.0.0.1:11434)')
+  .option('--diff <gitRef>', 'Prioritize crawling routes affected by a git diff ref (requires --repo)')
   .action(async (options) => {
     const authFormLogin = Boolean(options.authFormLogin);
     const loginUrl = options.loginUrl as string | undefined;
@@ -457,44 +472,79 @@ authCmd
   .requiredOption('--base-url <url>', 'The base URL of the app to log into')
   .option('--out <path>', 'Output file path for the storage state JSON', './qulib-storage-state.json')
   .option('--timeout <ms>', 'Maximum time to wait for the user to finish logging in (default 5 min)', '300000')
+  .option('--allowed-origins <origins>', 'Optional comma-separated extra origins to retain in storage state')
   .action(async (options) => {
+    const { assertHttpUrl, sanitizeUrlForOutput } = await import('../security/url-safety.js');
+    const { filterAndSaveStorageState } = await import('../security/storage-state-guard.js');
+    const targetParsed = assertHttpUrl(options.baseUrl, '--base-url');
+    const extraOrigins =
+      typeof options.allowedOrigins === 'string' && options.allowedOrigins.trim().length > 0
+        ? options.allowedOrigins
+            .split(',')
+            .map((s: string) => s.trim())
+            .filter(Boolean)
+        : undefined;
+    const approvedOriginSet = new Set<string>([targetParsed.origin]);
+    if (extraOrigins) {
+      for (const extra of extraOrigins) {
+        approvedOriginSet.add(assertHttpUrl(extra, '--allowed-origins').origin);
+      }
+    }
+
     const { chromium } = await import('@playwright/test');
     const browser = await chromium.launch({ headless: false });
     const context = await browser.newContext();
     const page = await context.newPage();
 
     const timeoutMs = parseInt(options.timeout, 10);
-    console.log(`\n[qulib] Opening ${options.baseUrl}`);
+    const safeBase = sanitizeUrlForOutput(options.baseUrl);
+    console.log(`\n[qulib] Opening ${safeBase}`);
     console.log('[qulib] Log in normally in the browser window that just opened.');
     console.log('[qulib] After you reach a logged-in state, return to this terminal and press ENTER.');
     console.log(`[qulib] You have ${timeoutMs / 1000}s before timeout.\n`);
 
-    await page.goto(options.baseUrl);
+    try {
+      await page.goto(options.baseUrl);
 
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error('Timed out waiting for user')),
-        timeoutMs
-      );
-      process.stdin.once('data', () => {
-        clearTimeout(timer);
-        resolve();
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error('Timed out waiting for user')),
+          timeoutMs
+        );
+        process.stdin.once('data', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        process.stdin.resume();
       });
-      process.stdin.resume();
-    });
 
-    const fs = await import('node:fs/promises');
-    const pathMod = await import('node:path');
-    const outPath = pathMod.resolve(options.out);
-    await fs.mkdir(pathMod.dirname(outPath), { recursive: true });
-    await context.storageState({ path: outPath });
+      let finalOrigin = '<unknown>';
+      try {
+        finalOrigin = new URL(page.url()).origin;
+      } catch {
+        /* stays <unknown> */
+      }
+      if (!approvedOriginSet.has(finalOrigin)) {
+        throw new Error(
+          `Refusing to export storage state: browser ended on unapproved origin "${finalOrigin}" ` +
+            `(approved: ${[...approvedOriginSet].join(', ')}). Complete login back to ${targetParsed.origin} or pass --allowed-origins.`
+        );
+      }
 
-    console.log(`\n[qulib] Saved storage state to ${outPath}`);
-    console.log('[qulib] To use it, pass to qulib like:');
-    console.log(`        qulib analyze --url ${options.baseUrl} --auth-storage-state ${outPath}`);
-    console.log(`[qulib] Or in MCP, pass auth: { type: 'storage-state', path: '${outPath}' }`);
+      const rawState = await context.storageState();
+      const saved = await filterAndSaveStorageState(rawState, {
+        outPath: options.out,
+        targetUrl: options.baseUrl,
+        allowedOrigins: extraOrigins,
+      });
 
-    await browser.close();
+      console.log(`\n[qulib] Saved origin-filtered owner-only (0600) storage state to ${saved.savedPath}`);
+      console.log('[qulib] To use it, pass to qulib like:');
+      console.log(`        qulib analyze --url ${safeBase} --auth-storage-state ${saved.savedPath}`);
+      console.log(`[qulib] Or in MCP, save under ~/.qulib/sessions and pass auth: { type: 'storage-state', path: '<session-name>' }`);
+    } finally {
+      await browser.close();
+    }
     process.exit(0);
   });
 

@@ -37,8 +37,12 @@ import type { Command } from 'commander';
 import type { GapAnalysis } from '../schemas/gap-analysis.schema.js';
 import { GapAnalysisSchema } from '../schemas/gap-analysis.schema.js';
 import { compareBaselines } from '../baseline/baseline.js';
-import type { BaselineDelta, BaselineDeltaItem } from '../baseline/baseline.schema.js';
-import type { BaselineSnapshot } from '../baseline/baseline.schema.js';
+import type {
+  BaselineDelta,
+  BaselineDeltaItem,
+  BaselineSnapshot,
+  SemanticDriftSummary,
+} from '../baseline/baseline.schema.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -71,6 +75,8 @@ export interface AnalyzeDiffResult {
   removed: BaselineDeltaItem[];
   /** Same finding (path + category) with a changed severity between the two reports. */
   changed: BaselineDeltaItem[];
+  /** Optional accessibility-tree attribution separating selector/copy drift from structural removals. */
+  semanticDrift?: SemanticDriftSummary;
   /** One-line human summary. */
   summary: string;
 }
@@ -107,6 +113,9 @@ function toTransientSnapshot(analysis: GapAnalysis, id: string): BaselineSnapsho
       category: g.category,
       reason: g.reason,
     })),
+    ...(analysis.semanticSnapshots && analysis.semanticSnapshots.length > 0
+      ? { semanticSnapshots: analysis.semanticSnapshots }
+      : {}),
   };
 }
 
@@ -153,6 +162,12 @@ export function analyzeRunDiff(
     delta.newGaps.length > 0 ? `${delta.newGaps.length} added finding(s)` : '',
     delta.resolvedGaps.length > 0 ? `${delta.resolvedGaps.length} removed finding(s)` : '',
     delta.severityChanges.length > 0 ? `${delta.severityChanges.length} severity change(s)` : '',
+    delta.semanticDrift && delta.semanticDrift.selectorDriftCount > 0
+      ? `${delta.semanticDrift.selectorDriftCount} selector drift(s)`
+      : '',
+    delta.semanticDrift && delta.semanticDrift.structuralRemovalCount > 0
+      ? `${delta.semanticDrift.structuralRemovalCount} structural removal(s)`
+      : '',
   ].filter(Boolean);
 
   return {
@@ -167,6 +182,7 @@ export function analyzeRunDiff(
     added: delta.newGaps,
     removed: delta.resolvedGaps,
     changed: delta.severityChanges,
+    ...(delta.semanticDrift !== undefined ? { semanticDrift: delta.semanticDrift } : {}),
     summary: summaryParts.join(', '),
   };
 }
@@ -324,6 +340,20 @@ export function formatAnalyzeDiffMarkdown(result: AnalyzeDiffResult): string {
   lines.push('');
   lines.push(renderDeltaTable(result.changed));
   lines.push('');
+
+  if (result.semanticDrift && result.semanticDrift.items.length > 0) {
+    lines.push(
+      `### Semantic & Selector Drift Attribution (${result.semanticDrift.items.length})`
+    );
+    lines.push('');
+    for (const item of result.semanticDrift.items) {
+      const patchHint = item.suggestedSelectorPatch
+        ? ` — self-heal: \`${item.suggestedSelectorPatch.fromSelector}\` → \`${item.suggestedSelectorPatch.toSelector}\` (or \`${item.suggestedSelectorPatch.fallbackRoleSelector}\`)`
+        : '';
+      lines.push(`- **[${item.kind}]** ${item.summary}${patchHint}`);
+    }
+    lines.push('');
+  }
 
   lines.push(`---`);
   lines.push(`_${result.summary}_`);

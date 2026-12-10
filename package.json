@@ -19,6 +19,7 @@
     "test": "npm run test --workspaces --if-present",
     "test:integration": "npm run test:integration -w @qulib/core",
     "smoke": "npm run smoke -w @qulib/core",
-    "clean": "npm run clean -w @qulib/core --if-present"
+    "clean": "npm run clean -w @qulib/core --if-present",
+    "ci:local": "bash tools/ci/local.sh"
   }
 }

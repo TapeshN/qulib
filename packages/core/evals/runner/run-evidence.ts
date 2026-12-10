@@ -71,14 +71,14 @@ const InputSchema = z
   .object({
     collector: CollectorKind,
     collectedAt: z.string().datetime().optional(),
-    run: z.record(z.unknown()).optional(),
-    pr: z.record(z.unknown()).optional(),
+    run: z.record(z.string(), z.unknown()).optional(),
+    pr: z.record(z.string(), z.unknown()).optional(),
     fusion: z
       .object({
-        run: z.record(z.unknown()),
-        pr: z.record(z.unknown()),
-        automation: z.record(z.unknown()).optional(),
-        policy: z.record(z.unknown()).optional(),
+        run: z.record(z.string(), z.unknown()),
+        pr: z.record(z.string(), z.unknown()),
+        automation: z.record(z.string(), z.unknown()).optional(),
+        policy: z.record(z.string(), z.unknown()).optional(),
       })
       .optional(),
   })

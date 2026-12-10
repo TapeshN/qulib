@@ -1,10 +1,8 @@
-import { writeFile, mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
 import type { GapAnalysis } from '../schemas/gap-analysis.schema.js';
 import { buildPageHeatmap, renderHeatmapSection } from './heatmap.js';
+import { safeWriteFileWithinRoot } from '../security/safe-write.js';
 
 export async function writeMarkdownReport(analysis: GapAnalysis, outputDir: string): Promise<void> {
-  await mkdir(outputDir, { recursive: true });
 
   const rc = analysis.releaseConfidence;
   const recommendation =
@@ -69,7 +67,6 @@ ${scenarioBlocks || '_No scenarios generated._'}
 See \`.scan-state/decision-log.json\` for the full audit trail.
 `;
 
-  const filePath = join(outputDir, 'report.md');
-  await writeFile(filePath, md, 'utf-8');
+  const filePath = await safeWriteFileWithinRoot(outputDir, 'report.md', md);
   console.log(`[qulib] Markdown report written to ${filePath}`);
 }

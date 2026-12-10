@@ -20,27 +20,12 @@
  * or a file pattern does not clearly indicate a route, the file is skipped.
  */
 
-import { readFile } from 'node:fs/promises';
-import { relative, join, basename } from 'node:path';
-import glob from 'fast-glob';
+import { relative, basename } from 'node:path';
 import type { RepoAnalysis } from '../../schemas/repo-analysis.schema.js';
+import { RepoScanBudgetTracker, type RepoScanBudgetOptions } from './bounded-fs.js';
 
 const IGNORE_PATTERNS = ['**/node_modules/**', '**/.next/**', '**/dist/**', '**/build/**'];
-
-/**
- * Shared fast-glob options for every discovery tier. `suppressErrors: true` makes the
- * recursive walk skip subtrees it cannot read (EACCES/EPERM) or that disappear mid-scan
- * (ENOENT) instead of throwing. Real repos — and shared dirs like /tmp on CI runners
- * (e.g. the root-owned, unreadable /tmp/snap-private-tmp on Ubuntu) — routinely contain
- * directories the scanner cannot enter; discovery must degrade gracefully, never crash.
- * `cwd` is supplied per-call.
- */
-const GLOB_OPTIONS = {
-  onlyFiles: true,
-  absolute: true,
-  ignore: IGNORE_PATTERNS,
-  suppressErrors: true,
-};
+const MAX_API_ENDPOINTS = 2000;
 
 function toPosix(p: string): string {
   return p.split('\\').join('/');
@@ -112,10 +97,13 @@ function isOpenApiDocument(raw: unknown): raw is OpenApiDocument {
   );
 }
 
-async function discoverFromOpenApi(repoPath: string): Promise<{ endpoints: DiscoveredEndpoint[]; specsFound: number }> {
+async function discoverFromOpenApi(
+  repoPath: string,
+  tracker: RepoScanBudgetTracker
+): Promise<{ endpoints: DiscoveredEndpoint[]; specsFound: number }> {
   const endpoints: DiscoveredEndpoint[] = [];
 
-  const specFiles = await glob(
+  const specFiles = await tracker.boundedGlob(
     [
       '**/openapi.yaml',
       '**/openapi.yml',
@@ -126,17 +114,19 @@ async function discoverFromOpenApi(repoPath: string): Promise<{ endpoints: Disco
       '**/api-docs.yaml',
       '**/api-docs.json',
     ],
-    { cwd: repoPath, ...GLOB_OPTIONS }
+    { ignore: IGNORE_PATTERNS }
   );
 
   let specsFound = 0;
 
   for (const file of specFiles) {
+    if (endpoints.length >= MAX_API_ENDPOINTS || tracker.isDeadlineExceeded()) break;
     const rel = toPosix(relative(repoPath, file));
 
     let raw: unknown;
     try {
-      const content = await readFile(file, 'utf8');
+      const content = await tracker.readBoundedTextFile(file);
+      if (content === null) continue;
       if (file.endsWith('.json')) {
         raw = JSON.parse(content) as unknown;
       } else {
@@ -186,27 +176,39 @@ async function discoverFromOpenApi(repoPath: string): Promise<{ endpoints: Disco
 // Tier 2 — Framework route files
 // ---------------------------------------------------------------------------
 
-async function discoverNextAppRouterEndpoints(repoPath: string): Promise<DiscoveredEndpoint[]> {
+async function discoverNextAppRouterEndpoints(
+  repoPath: string,
+  tracker: RepoScanBudgetTracker
+): Promise<DiscoveredEndpoint[]> {
   const endpoints: DiscoveredEndpoint[] = [];
 
-  const routeFiles = await glob(['app/**/route.ts', 'app/**/route.tsx', 'src/app/**/route.ts', 'src/app/**/route.tsx'], {
-    cwd: repoPath,
-    ...GLOB_OPTIONS,
-  });
+  const routeFiles = await tracker.boundedGlob(
+    [
+      'app/**/route.ts',
+      'app/**/route.tsx',
+      'src/app/**/route.ts',
+      'src/app/**/route.tsx',
+      'apps/*/app/**/route.ts',
+      'apps/*/app/**/route.tsx',
+      'apps/*/src/app/**/route.ts',
+      'apps/*/src/app/**/route.tsx',
+    ],
+    { ignore: IGNORE_PATTERNS }
+  );
 
   for (const file of routeFiles) {
+    if (endpoints.length >= MAX_API_ENDPOINTS || tracker.isDeadlineExceeded()) break;
     const rel = toPosix(relative(repoPath, file));
-    let content: string;
-    try {
-      content = await readFile(file, 'utf8');
-    } catch {
-      continue;
-    }
+    const content = await tracker.readBoundedTextFile(file);
+    if (content === null) continue;
 
-    // Extract the route path from the file location
+    // Extract the route path from the file location (strip monorepo prefix + Next.js route groups)
     const routeSegment = rel
-      .replace(/^(src\/)?app\//, '')
-      .replace(/\/route\.tsx?$/, '');
+      .replace(/^(?:apps\/[^/]+\/)?(?:src\/)?app\//, '')
+      .replace(/\/route\.tsx?$/, '')
+      .split('/')
+      .filter((seg) => seg && !(seg.startsWith('(') && seg.endsWith(')')))
+      .join('/');
     // Normalize Next.js dynamic segments: [id] -> [id] (keep as-is, it's the real path)
     const routePath = `/${routeSegment}`.replace(/\/+/g, '/').replace(/\/$/, '') || '/';
 
@@ -240,15 +242,19 @@ async function discoverNextAppRouterEndpoints(repoPath: string): Promise<Discove
   return endpoints;
 }
 
-async function discoverNextPagesApiEndpoints(repoPath: string): Promise<DiscoveredEndpoint[]> {
+async function discoverNextPagesApiEndpoints(
+  repoPath: string,
+  tracker: RepoScanBudgetTracker
+): Promise<DiscoveredEndpoint[]> {
   const endpoints: DiscoveredEndpoint[] = [];
 
-  const apiFiles = await glob(['pages/api/**/*.ts', 'pages/api/**/*.tsx', 'src/pages/api/**/*.ts'], {
-    cwd: repoPath,
-    ...GLOB_OPTIONS,
-  });
+  const apiFiles = await tracker.boundedGlob(
+    ['pages/api/**/*.ts', 'pages/api/**/*.tsx', 'src/pages/api/**/*.ts'],
+    { ignore: IGNORE_PATTERNS }
+  );
 
   for (const file of apiFiles) {
+    if (endpoints.length >= MAX_API_ENDPOINTS || tracker.isDeadlineExceeded()) break;
     const rel = toPosix(relative(repoPath, file));
     const name = basename(rel);
     if (name.startsWith('_')) continue;
@@ -260,12 +266,8 @@ async function discoverNextPagesApiEndpoints(repoPath: string): Promise<Discover
       ? '/api'
       : `/api/${routeSegment.replace(/\/index$/, '')}`.replace(/\/+/g, '/');
 
-    let content: string;
-    try {
-      content = await readFile(file, 'utf8');
-    } catch {
-      continue;
-    }
+    const content = await tracker.readBoundedTextFile(file);
+    if (content === null) continue;
 
     // Pages API routes export a default handler that typically checks req.method internally.
     // We can't know the HTTP methods without executing the code, so we emit 'unknown'.
@@ -303,9 +305,14 @@ async function discoverNextPagesApiEndpoints(repoPath: string): Promise<Discover
 
 function discoverExpressEndpoints(repo: RepoAnalysis): DiscoveredEndpoint[] {
   // Re-use existing RepoAnalysis.routes which already extracted Express router calls.
-  // Filter to only include routes that came from src/ files (Express pattern).
+  // Exclude frontend UI page files under src/app, src/pages, or src/routes.
   return repo.routes
-    .filter((r) => r.method !== 'GET' || r.file.startsWith('src/'))
+    .filter(
+      (r) =>
+        (r.method !== 'GET' || r.file.startsWith('src/')) &&
+        !/(?:^|\/)page\.(?:tsx|ts|jsx|js)$|\+page\.svelte$|\.astro$/.test(r.file) &&
+        !/^(?:apps\/[^/]+\/)?src\/(?:app|pages|routes)\//.test(r.file)
+    )
     .map((r) => ({
       method: normalizeMethod(r.method),
       path: r.path,
@@ -315,22 +322,22 @@ function discoverExpressEndpoints(repo: RepoAnalysis): DiscoveredEndpoint[] {
     }));
 }
 
-async function discoverFastifyEndpoints(repoPath: string): Promise<DiscoveredEndpoint[]> {
+async function discoverFastifyEndpoints(
+  repoPath: string,
+  tracker: RepoScanBudgetTracker
+): Promise<DiscoveredEndpoint[]> {
   const endpoints: DiscoveredEndpoint[] = [];
 
-  const files = await glob(['src/**/*.ts', 'src/**/*.js', 'routes/**/*.ts', 'routes/**/*.js'], {
-    cwd: repoPath,
-    ...GLOB_OPTIONS,
-  });
+  const files = await tracker.boundedGlob(
+    ['src/**/*.ts', 'src/**/*.js', 'routes/**/*.ts', 'routes/**/*.js'],
+    { ignore: IGNORE_PATTERNS }
+  );
 
   for (const file of files) {
+    if (endpoints.length >= MAX_API_ENDPOINTS || tracker.isDeadlineExceeded()) break;
     const rel = toPosix(relative(repoPath, file));
-    let content: string;
-    try {
-      content = await readFile(file, 'utf8');
-    } catch {
-      continue;
-    }
+    const content = await tracker.readBoundedTextFile(file);
+    if (content === null) continue;
 
     // Fastify: fastify.get('/path', ...) or fastify.route({ method: 'GET', url: '/path' })
     const fastifyCallRe = /(?:fastify|app|server)\.(get|post|put|delete|patch)\s*\(\s*['"`]([^'"`]+)['"`]/gi;
@@ -374,22 +381,22 @@ async function discoverFastifyEndpoints(repoPath: string): Promise<DiscoveredEnd
 // Tier 3 — Heuristic (opt-in): tRPC
 // ---------------------------------------------------------------------------
 
-async function discoverTrpcEndpoints(repoPath: string): Promise<DiscoveredEndpoint[]> {
+async function discoverTrpcEndpoints(
+  repoPath: string,
+  tracker: RepoScanBudgetTracker
+): Promise<DiscoveredEndpoint[]> {
   const endpoints: DiscoveredEndpoint[] = [];
 
-  const trpcFiles = await glob(
+  const trpcFiles = await tracker.boundedGlob(
     ['src/**/*.ts', 'server/**/*.ts', 'lib/**/*.ts', 'app/**/*.ts'],
-    { cwd: repoPath, ...GLOB_OPTIONS }
+    { ignore: IGNORE_PATTERNS }
   );
 
   for (const file of trpcFiles) {
+    if (endpoints.length >= MAX_API_ENDPOINTS || tracker.isDeadlineExceeded()) break;
     const rel = toPosix(relative(repoPath, file));
-    let content: string;
-    try {
-      content = await readFile(file, 'utf8');
-    } catch {
-      continue;
-    }
+    const content = await tracker.readBoundedTextFile(file);
+    if (content === null) continue;
 
     // Only look at files that import from @trpc
     if (!content.includes('@trpc/server') && !content.includes('@trpc/next')) continue;
@@ -464,35 +471,35 @@ function deduplicateEndpoints(endpoints: DiscoveredEndpoint[]): DiscoveredEndpoi
 
 export async function discoverApiSurface(
   repoPath: string,
-  options: DiscoverApiSurfaceOptions = {}
+  options: DiscoverApiSurfaceOptions & { budgets?: RepoScanBudgetOptions } = {}
 ): Promise<ApiSurface> {
   const tier3Enabled = options.enableTier3 === true;
+  const tracker = new RepoScanBudgetTracker(repoPath, options.budgets);
 
-  // Run tiers in parallel for speed
+  // Run tiers in parallel against shared work budget tracker
   const [
     tier1Result,
     nextAppEndpoints,
     nextPagesEndpoints,
     fastifyEndpoints,
   ] = await Promise.all([
-    discoverFromOpenApi(repoPath),
-    discoverNextAppRouterEndpoints(repoPath),
-    discoverNextPagesApiEndpoints(repoPath),
-    discoverFastifyEndpoints(repoPath),
+    discoverFromOpenApi(repoPath, tracker),
+    discoverNextAppRouterEndpoints(repoPath, tracker),
+    discoverNextPagesApiEndpoints(repoPath, tracker),
+    discoverFastifyEndpoints(repoPath, tracker),
   ]);
 
-  // Express uses existing RepoAnalysis — callers may pass a pre-scanned repo via a
-  // separate helper. Here we expose the raw discovery functions; the integration
-  // layer in computeApiCoverage passes the repo. For standalone usage we return
-  // only file-based discoveries.
   const tier1 = tier1Result.endpoints;
   const tier2 = [...nextAppEndpoints, ...nextPagesEndpoints, ...fastifyEndpoints];
 
   const tier3: DiscoveredEndpoint[] = tier3Enabled
-    ? await discoverTrpcEndpoints(repoPath)
+    ? await discoverTrpcEndpoints(repoPath, tracker)
     : [];
 
-  const allEndpoints = deduplicateEndpoints([...tier1, ...tier2, ...tier3]);
+  const allEndpoints = deduplicateEndpoints([...tier1, ...tier2, ...tier3]).slice(
+    0,
+    MAX_API_ENDPOINTS
+  );
 
   return {
     discoveredAt: new Date().toISOString(),

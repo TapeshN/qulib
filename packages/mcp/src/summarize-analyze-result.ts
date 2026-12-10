@@ -1,4 +1,63 @@
-import type { AnalyzeResult } from '@qulib/core';
+import {
+  redactSecretsInText,
+  sanitizeHeadersForRetention,
+  sanitizeUrlForOutput,
+  type AnalyzeResult,
+} from '@qulib/core';
+
+function sanitizeRouteForMcpExport(
+  route: AnalyzeResult['routeInventory']['routes'][number]
+): AnalyzeResult['routeInventory']['routes'][number] {
+  const safeHeaders = sanitizeHeadersForRetention(route.headers);
+  const headersUnchanged =
+    route.headers === undefined ||
+    (safeHeaders !== undefined &&
+      Object.keys(route.headers).length === Object.keys(safeHeaders).length &&
+      Object.entries(route.headers).every(([k, v]) => safeHeaders[k] === v));
+  if (route.bodySnippet === undefined && headersUnchanged) {
+    return route;
+  }
+  const { bodySnippet: _omittedBody, headers: _omittedHeaders, ...rest } = route;
+  return {
+    ...rest,
+    consoleErrors: rest.consoleErrors.map((e) => redactSecretsInText(e)),
+    ...(safeHeaders ? { headers: safeHeaders } : {}),
+  };
+}
+
+function sanitizeFullAnalyzeResultForMcp(result: AnalyzeResult): AnalyzeResult {
+  const safeBaseUrl = sanitizeUrlForOutput(result.routeInventory.baseUrl);
+  const nextRoutes = result.routeInventory.routes.map(sanitizeRouteForMcpExport);
+  const routesChanged = nextRoutes.some((r, idx) => r !== result.routeInventory.routes[idx]);
+  const nextPublicPages = result.publicSurface
+    ? result.publicSurface.pages.map(sanitizeRouteForMcpExport)
+    : undefined;
+  const publicChanged =
+    result.publicSurface !== null &&
+    nextPublicPages !== undefined &&
+    nextPublicPages.some((p, idx) => p !== result.publicSurface!.pages[idx]);
+
+  if (safeBaseUrl === result.routeInventory.baseUrl && !routesChanged && !publicChanged) {
+    return result;
+  }
+
+  return {
+    ...result,
+    routeInventory: {
+      ...result.routeInventory,
+      baseUrl: safeBaseUrl,
+      routes: nextRoutes,
+    },
+    ...(result.publicSurface && nextPublicPages
+      ? {
+          publicSurface: {
+            ...result.publicSurface,
+            pages: nextPublicPages,
+          },
+        }
+      : {}),
+  };
+}
 
 const severityOrder = { critical: 0, high: 1, medium: 2, low: 3 } as const;
 
@@ -21,7 +80,7 @@ function nextDeterministicChecks(gaps: AnalyzeResult['gaps'], conversion: string
 
 export function summarizeAnalyzeResult(result: AnalyzeResult, includeFullReport: boolean) {
   if (includeFullReport) {
-    return result;
+    return sanitizeFullAnalyzeResultForMcp(result);
   }
   const g = result.gapAnalysis;
   const ci = g.costIntelligence;
@@ -102,7 +161,7 @@ export function summarizeAnalyzeResult(result: AnalyzeResult, includeFullReport:
     },
     routeInventorySummary: {
       scannedAt: result.routeInventory.scannedAt,
-      baseUrl: result.routeInventory.baseUrl,
+      baseUrl: sanitizeUrlForOutput(result.routeInventory.baseUrl),
       routeCount: result.routeInventory.routes.length,
       pagesSkipped: result.routeInventory.pagesSkipped,
       budgetExceeded: result.routeInventory.budgetExceeded,
