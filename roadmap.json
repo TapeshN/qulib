@@ -3,8 +3,8 @@
   "lastUpdated": "2026-12-10",
   "positioning": "Release confidence for deployed web apps — the one question: should this ship?",
   "version": {
-    "current": "0.15.1",
-    "published": "0.15.1",
+    "current": "0.15.2",
+    "published": "0.15.2",
     "target": "1.0.0"
   },
   "direction": {
