@@ -127,7 +127,7 @@ function buildPlaywrightProjectConfig(url: string): ProjectConfig {
     },
     packageJson: {
       devDependencies: {
-        '@playwright/test': '^1.44.0',
+        '@playwright/test': '^1.65.2',
         typescript: '^5.4.0',
       },
       scripts: {

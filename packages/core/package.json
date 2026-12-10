@@ -67,7 +67,7 @@
   },
   "dependencies": {
     "@axe-core/playwright": "^4.9.0",
-    "@playwright/test": "^1.44.0",
+    "@playwright/test": "^1.65.2",
     "commander": "^12.1.0",
     "fast-glob": "^3.3.2",
     "js-yaml": "^5.4.2",
