@@ -24,7 +24,7 @@ const SeveritySchema = z.enum(['critical', 'high', 'medium', 'low']);
 const InputSchema = z.object({
   path: z.string().min(1),
   bodySnippet: z.string().optional(),
-  headers: z.record(z.string()).optional(),
+  headers: z.record(z.string(), z.string()).optional(),
 });
 
 const ExpectedSchema = z.object({

@@ -1,7 +1,7 @@
 {
   "id": "cypress-recipe-auth",
   "suite": "scaffold",
-  "description": "Cypress-e2e scaffold of the auth recipe scenarios. Asserts that the proven NQ-2/CaseLoom login selectors land verbatim, recipe comment is injected, and no hallucinated selector appears.",
+  "description": "Cypress-e2e scaffold of the auth recipe scenarios. Asserts that the default auth login selectors land verbatim, recipe comment is injected, and no hallucinated selector appears.",
   "tags": ["no-llm", "deterministic", "cypress-e2e", "auth", "recipe"],
   "input": {
     "url": "https://app.example.test",

@@ -6,7 +6,7 @@
  * judge prompts modeled on lib/server/judge.ts.
  */
 
-import { createProvider } from '../../llm/provider-registry.js';
+import { createProvider, isNoEgressActive } from '../../llm/provider-registry.js';
 import type { LlmProvider } from '../../llm/provider.interface.js';
 import {
   BugReportScoreResultSchema,
@@ -329,7 +329,7 @@ export function parseBugReportJudgeResponse(raw: string): Omit<BugReportScoreRes
 }
 
 function judgeConfigured(forceDeterministic?: boolean): boolean {
-  if (forceDeterministic) return false;
+  if (forceDeterministic || isNoEgressActive()) return false;
   const key = process.env.ANTHROPIC_API_KEY?.trim();
   return Boolean(key);
 }

@@ -10,13 +10,13 @@
  *   --out <file.json>       Optional path to write the artifact (also printed)
  *   --json                  Always true for the artifact; kept for CLI consistency
  */
-import { resolve } from 'node:path';
-import { existsSync, statSync } from 'node:fs';
-import { readFile, mkdir, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
+import { existsSync, lstatSync } from 'node:fs';
 import type { Command } from 'commander';
 import { computeJourneyHealthScore } from '../tools/scoring/journey-health-score.js';
 import type { JourneyHealthScore } from '../schemas/journey-health.schema.js';
+import { readBoundedRegularFile } from '../security/bounded-read.js';
+import { safeWriteFileWithinRoot } from '../security/safe-write.js';
 
 /** Maximum Cypress results fixture size (10 MiB) — trust-boundary size cap. */
 const MAX_RESULTS_FILE_BYTES = 10 * 1024 * 1024;
@@ -34,9 +34,9 @@ function resolveResultsFile(option: string, cwd: string = process.cwd()): string
   if (!existsSync(abs)) {
     throw new Error(`--results path does not exist: ${abs}`);
   }
-  const st = statSync(abs);
-  if (!st.isFile()) {
-    throw new Error(`--results path is not a file: ${abs}`);
+  const st = lstatSync(abs);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`--results path is not a regular file: ${abs}`);
   }
   if (st.size > MAX_RESULTS_FILE_BYTES) {
     throw new Error(
@@ -53,7 +53,10 @@ export async function runJourneyHealth(
   const resultsPath = resolveResultsFile(options.results);
   let text: string;
   try {
-    text = await readFile(resultsPath, 'utf8');
+    text = await readBoundedRegularFile(resultsPath, {
+      maxBytes: MAX_RESULTS_FILE_BYTES,
+      label: '--results file',
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(`Failed to read --results file: ${msg}`);
@@ -72,8 +75,7 @@ export async function runJourneyHealth(
 
   if (options.out && options.out.trim()) {
     const outPath = resolve(process.cwd(), options.out.trim());
-    await mkdir(dirname(outPath), { recursive: true });
-    await writeFile(outPath, serialized, 'utf8');
+    await safeWriteFileWithinRoot(dirname(outPath), basename(outPath), serialized);
   }
 
   out(serialized.trimEnd());

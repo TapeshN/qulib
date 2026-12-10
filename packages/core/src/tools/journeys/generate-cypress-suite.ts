@@ -17,11 +17,15 @@
  * "regression") become describe-title annotations (`@smoke`, `@regression`).
  * The importer marker tag `recorder-import` is never annotated.
  */
-import { readdir, readFile, mkdir, writeFile } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { CypressE2EAdapter } from '../../adapters/cypress-e2e-adapter.js';
 import type { NeutralScenario } from '../../schemas/gap-analysis.schema.js';
 import { importRecorderFlow } from './recorder-import.js';
+import { readBoundedRegularFile } from '../../security/bounded-read.js';
+import { safeWriteFileWithinRoot } from '../../security/safe-write.js';
+
+const MAX_JOURNEY_JSON_BYTES = 2 * 1024 * 1024;
 
 /** Tags that become `@name` annotations on the Cypress `describe` title. */
 const REGRESSION_ANNOTATION_TAGS = new Set(['smoke', 'regression']);
@@ -219,7 +223,11 @@ export async function generateCypressSuiteFromDir(
     const path = join(absIn, name);
     let text: string;
     try {
-      text = await readFile(path, 'utf8');
+      text = await readBoundedRegularFile(path, {
+        maxBytes: MAX_JOURNEY_JSON_BYTES,
+        allowedRoots: [absIn],
+        label: 'journey JSON file',
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`Failed to read journey file ${path}: ${msg}`);
@@ -235,9 +243,8 @@ export async function generateCypressSuiteFromDir(
   }
 
   const result = generateCypressSuite(entries);
-  await mkdir(absOut, { recursive: true });
   for (const spec of result.specs) {
-    await writeFile(join(absOut, spec.filename), spec.code, 'utf8');
+    await safeWriteFileWithinRoot(absOut, spec.filename, spec.code);
   }
   return result;
 }

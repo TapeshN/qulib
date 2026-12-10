@@ -34,7 +34,7 @@ const ApplicabilitySchema = z.enum(['applicable', 'not_applicable', 'unknown']);
 const ExpectedSchema = z.object({
   level: z.number().int().min(1).max(5),
   overallScore: z.object({ min: z.number().min(0).max(100), max: z.number().min(0).max(100) }),
-  applicability: z.record(ApplicabilitySchema).optional(),
+  applicability: z.record(z.string(), ApplicabilitySchema).optional(),
   minTopRecs: z.number().int().min(0).optional(),
 });
 

@@ -1,8 +1,95 @@
 import { chromium, type Browser } from '@playwright/test';
+import { existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const MS_PLAYWRIGHT_SUBPATHS = [
+  ['chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'],
+  ['chrome-mac', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'],
+  ['chrome-mac-arm64', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'],
+  ['chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'],
+  ['chrome-linux', 'chrome'],
+  ['chrome-win', 'chrome.exe'],
+];
+
+const SYSTEM_CHROMIUM_FALLBACKS = [
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+];
+
+function findMsPlaywrightCachedChromium(): string | null {
+  const roots = [
+    process.env.PLAYWRIGHT_BROWSERS_PATH,
+    join(homedir(), 'Library', 'Caches', 'ms-playwright'),
+    join(homedir(), '.cache', 'ms-playwright'),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(root)
+        .filter((name) => /^chromium-\d+$/.test(name))
+        .sort((a, b) => {
+          const revA = parseInt(a.replace('chromium-', ''), 10);
+          const revB = parseInt(b.replace('chromium-', ''), 10);
+          return revB - revA;
+        });
+    } catch {
+      continue;
+    }
+
+    for (const dir of entries) {
+      for (const rel of MS_PLAYWRIGHT_SUBPATHS) {
+        const candidate = join(root, dir, ...rel);
+        if (existsSync(candidate)) {
+          return candidate;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+export function resolveChromiumExecutablePath(): string | null {
+  const envOverride = process.env.QULIB_CHROMIUM_EXECUTABLE_PATH?.trim();
+  if (envOverride && existsSync(envOverride)) {
+    return envOverride;
+  }
+
+  try {
+    const exact = chromium.executablePath();
+    if (exact && existsSync(exact)) {
+      return exact;
+    }
+  } catch {
+    // Ignore and continue fallback discovery.
+  }
+
+  const cached = findMsPlaywrightCachedChromium();
+  if (cached) return cached;
+
+  for (const sysPath of SYSTEM_CHROMIUM_FALLBACKS) {
+    if (existsSync(sysPath)) {
+      return sysPath;
+    }
+  }
+
+  return null;
+}
 
 export async function launchBrowser(): Promise<Browser> {
+  const executablePath = resolveChromiumExecutablePath();
   try {
-    return await chromium.launch({ headless: true });
+    return await chromium.launch({
+      headless: true,
+      ...(executablePath ? { executablePath } : {}),
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (message.includes("Executable doesn't exist") || message.includes('chromium')) {

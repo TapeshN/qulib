@@ -1,11 +1,13 @@
 import { z } from 'zod';
+import { HttpUrlSchema } from '../security/url-safety.js';
 
 export type ExplorerType = 'playwright' | 'cypress';
 export type AdapterType = 'playwright' | 'cypress-e2e' | 'cypress-component' | 'api' | 'accessibility';
 
 const FormLoginAuthSchema = z.object({
   type: z.literal('form-login'),
-  loginUrl: z.string(),
+  loginUrl: HttpUrlSchema,
+  allowedAuthOrigins: z.array(HttpUrlSchema).max(20).optional(),
   credentials: z.object({
     username: z.string(),
     password: z.string(),
@@ -23,7 +25,11 @@ const FormLoginAuthSchema = z.object({
 
 const StorageStateAuthSchema = z.object({
   type: z.literal('storage-state'),
-  path: z.string(),
+  path: z.string().min(1),
+  allowedRootDir: z.string().optional(),
+  requireOwnerOnly: z.boolean().optional(),
+  allowedOrigins: z.array(HttpUrlSchema).max(20).optional(),
+  strictAllEntriesApproved: z.boolean().optional(),
 });
 
 export const AuthConfigSchema = z.discriminatedUnion('type', [FormLoginAuthSchema, StorageStateAuthSchema]);
@@ -69,8 +75,43 @@ export const HarnessConfigSchema = z.object({
     ),
   defaultAdapter: z.enum(['playwright', 'cypress-e2e', 'cypress-component', 'api', 'accessibility']).default('playwright'),
   adapters: z.array(z.enum(['playwright', 'cypress-e2e', 'cypress-component', 'api', 'accessibility'])).default(['playwright']),
-  llmProvider: z.enum(['anthropic']).optional(),
+  llmProvider: z.enum(['anthropic', 'ollama']).optional(),
   llmModel: z.string().optional(),
+  llmBaseUrl: z.string().url().optional(),
+  noEgress: z
+    .boolean()
+    .optional()
+    .describe('When true, forbids cloud LLM egress and non-loopback LLM endpoints; enforces local-only execution.'),
+  checkLayoutGeometry: z
+    .boolean()
+    .optional()
+    .describe('When true (default), measures dual-viewport 1440x900 + 390x844 rendered layout geometry invariants.'),
+  exploreStatefulUi: z
+    .boolean()
+    .optional()
+    .describe('When true (default), exercises bounded mutation-safe tabs, disclosures, and dialogs plus no-op control checks.'),
+  maxInteractionsPerPage: z
+    .number()
+    .int()
+    .min(0)
+    .max(15)
+    .optional()
+    .describe('Maximum safe in-page UI interactions per crawled route (default 5).'),
+  priorityPaths: z
+    .array(z.string())
+    .optional()
+    .describe('Route paths prioritized at the front of the crawl queue (e.g. from git diff blast-radius mapping).'),
+  retainRawAuthenticatedBody: z
+    .boolean()
+    .optional()
+    .describe('Privileged opt-in (default false): retain truncated HTML bodySnippet on authenticated crawls.'),
+  networkPolicy: z
+    .object({
+      allowPrivateTargets: z.boolean().optional(),
+      allowedTargetOrigins: z.array(HttpUrlSchema).max(50).optional(),
+    })
+    .optional()
+    .describe('Browser destination & SSRF network policy enforced before navigation and across all hops.'),
   outputDir: z.string().optional(),
   scoringWeights: z
     .object({

@@ -1,41 +1,13 @@
 /**
- * nav recipe — navigation, deep-linking, back/forward, 404 handling.
- *
- * Lifted from the PROVEN NQ-2 Playwright navigation suite and CaseLoom Cypress
- * navigation specs. Real selector and navigation patterns, re-derived from
- * first principles.
- *
- * NQ-2 Playwright nav reference patterns:
- *   - page.goto('/about')
- *   - expect(page).toHaveURL(/\/about/)
- *   - await page.goBack()
- *   - expect(page).toHaveURL('/')
- *   - page.goto('/nonexistent-route-that-404s')
- *   - expect(page.locator('[data-testid=not-found]')).toBeVisible()  OR
- *   - expect(page.getByText('404')).toBeVisible()
- *
- * CaseLoom Cypress nav reference patterns:
- *   - cy.visit('/about')
- *   - cy.url().should('include', '/about')
- *   - cy.go('back')
- *   - cy.url().should('eq', Cypress.config('baseUrl') + '/')
+ * nav recipe — deep-linking, real browser-back history traversal, and 404 resilience.
  */
 import type { NeutralScenario } from '../schemas/gap-analysis.schema.js';
 import type { RecipeConfig } from '../schemas/recipe.schema.js';
 
 const DEFAULT_ROUTES = ['/', '/about', '/404'];
 
-/**
- * Generate NeutralScenarios for the nav recipe.
- *
- * Returns 3 scenarios:
- *   1. Deep-link routes — direct navigation lands on the correct page
- *   2. Browser-back — back button returns to the previous route
- *   3. 404 handling — unknown routes show a user-friendly not-found page
- */
 export function buildNavScenarios(config: RecipeConfig = {}): NeutralScenario[] {
   const routes = config.navRoutes ?? DEFAULT_ROUTES;
-  // Pick up to 3 routes (root + 1 deep + 404 fallback); guard against an empty list.
   const root = routes[0] ?? '/';
   const deep = routes[1] ?? '/about';
 
@@ -54,25 +26,25 @@ export function buildNavScenarios(config: RecipeConfig = {}): NeutralScenario[] 
         },
         {
           action: 'assert-visible',
-          target: 'main',
+          target: 'main, [role="main"], body',
           description: 'Main content region is visible — page loaded',
         },
         {
           action: 'assert-visible',
-          target: 'h1',
-          description: 'Page has a heading — correct content loaded, not an error page',
+          target: 'h1, h2, [role="heading"]',
+          description: 'Page has a primary heading — content rendered cleanly',
         },
       ],
       tags: ['nav', 'smoke', 'recipe-nav'],
       recommendations: [
         {
           adapter: 'playwright',
-          reason: 'Proven NQ-2 nav pattern — page.goto + toHaveURL + heading assertion',
+          reason: 'Field-proven nav pattern — page.goto + landmark/heading assertion',
           confidence: 'high',
         },
         {
           adapter: 'cypress-e2e',
-          reason: 'Proven CaseLoom nav pattern — cy.visit + cy.url().should',
+          reason: 'Field-proven nav pattern — cy.visit + landmark/heading assertion',
           confidence: 'high',
         },
       ],
@@ -82,7 +54,7 @@ export function buildNavScenarios(config: RecipeConfig = {}): NeutralScenario[] 
       id: 'recipe-nav-browser-back',
       title: 'Browser back button returns to the previous route',
       description:
-        'After navigating from the root to a deep route, pressing browser-back returns the user to the root — history stack is correctly maintained',
+        'After navigating from the root to a deep route, invoking browser-back returns the user to the root pathname — history stack is maintained',
       targetPath: deep,
       steps: [
         {
@@ -97,26 +69,27 @@ export function buildNavScenarios(config: RecipeConfig = {}): NeutralScenario[] 
         },
         {
           action: 'assert-visible',
-          target: 'h1',
-          description: 'Deep-route page loaded successfully',
+          target: 'h1, h2, [role="heading"]',
+          description: 'Deep-route heading rendered',
         },
         {
           action: 'wait',
-          value: '300',
-          description: 'Let the navigation history settle',
+          target: 'history:back',
+          value: root,
+          description: `Trigger browser back and assert pathname returns to ${root}`,
         },
       ],
       tags: ['nav', 'history', 'recipe-nav'],
       recommendations: [
         {
           adapter: 'playwright',
-          reason: 'page.goBack() proves history is intact — proven NQ-2 pattern',
-          confidence: 'medium',
+          reason: 'page.goBack() + URL assertion verifies real SPA/SSR history state',
+          confidence: 'high',
         },
         {
           adapter: 'cypress-e2e',
-          reason: 'cy.go("back") — proven CaseLoom history pattern',
-          confidence: 'medium',
+          reason: 'cy.go("back") + cy.location("pathname") verifies real history state',
+          confidence: 'high',
         },
       ],
       sourceGapIds: ['recipe-nav'],
@@ -125,7 +98,7 @@ export function buildNavScenarios(config: RecipeConfig = {}): NeutralScenario[] 
       id: 'recipe-nav-404-handling',
       title: 'Unknown routes show a user-friendly 404 page',
       description:
-        'Navigating to a non-existent route renders a helpful not-found page rather than a blank screen or an unhandled JS error',
+        'Navigating to a non-existent route renders a structured not-found page rather than a blank screen or uncaught crash',
       targetPath: '/this-route-definitely-does-not-exist-qulib-404-probe',
       steps: [
         {
@@ -135,21 +108,21 @@ export function buildNavScenarios(config: RecipeConfig = {}): NeutralScenario[] 
         },
         {
           action: 'assert-visible',
-          target: 'h1',
+          target: 'h1, h2, main, [role="main"]',
           description:
-            'A heading is visible — the app renders a page (not-found or otherwise) rather than a blank error',
+            'A heading or main landmark is visible — the app renders a structured fallback rather than a blank crash',
         },
       ],
       tags: ['nav', 'error-handling', 'recipe-nav'],
       recommendations: [
         {
           adapter: 'playwright',
-          reason: 'page.getByText("404") / not-found selector — proven NQ-2 error-handling pattern',
+          reason: 'Verifies non-blank 404 boundary rendering',
           confidence: 'medium',
         },
         {
           adapter: 'cypress-e2e',
-          reason: 'cy.get fallback chain on error/not-found markers',
+          reason: 'Verifies non-blank 404 boundary rendering',
           confidence: 'medium',
         },
       ],

@@ -1,10 +1,22 @@
 import { resolve } from 'node:path';
-import { readFile, stat } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import type { Page } from '@playwright/test';
 import type { AuthPath, DetectedAuth } from '../../schemas/config.schema.js';
 import type { AnalyzeProgressSink } from '../../harness/progress-log.js';
 import { launchBrowser } from '../explorers/browser.js';
 import { BUILT_IN_OAUTH_PROVIDERS } from './providers.js';
+import { readBoundedRegularFile } from '../../security/bounded-read.js';
+import { assertHttpUrl, sanitizeUrlForOutput } from '../../security/url-safety.js';
+import {
+  assertAllowedBrowserTargetUrl,
+  installContextSecurityFirewall,
+  type BrowserNetworkPolicy,
+} from '../../security/network-policy.js';
+import {
+  loadAuthorizedStorageState,
+  resolveAuthorizedStorageStatePath,
+  type ValidateStorageStateFileOptions,
+} from '../../security/storage-state-guard.js';
 
 export type StorageStateInvalidReason =
   | 'missing-file'
@@ -368,26 +380,34 @@ interface ParsedStorageState {
   origins?: Array<{ origin?: string; localStorage?: unknown[] }>;
 }
 
+const MAX_STORAGE_STATE_FILE_BYTES = 2 * 1024 * 1024;
+
 export async function preflightStorageStateFile(
   storagePath: string
 ): Promise<StorageStateValidationResult | null> {
-  let exists = false;
+  let st;
   try {
-    const s = await stat(storagePath);
-    exists = s.isFile();
+    st = await lstat(storagePath);
   } catch {
-    exists = false;
-  }
-  if (!exists) {
     return {
       valid: false,
       reasonCode: 'missing-file',
       reason: 'storage state file does not exist',
     };
   }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return {
+      valid: false,
+      reasonCode: 'unreadable-file',
+      reason: 'storage state path must be a regular non-symlink file',
+    };
+  }
   let raw: string;
   try {
-    raw = await readFile(storagePath, 'utf8');
+    raw = await readBoundedRegularFile(storagePath, {
+      maxBytes: MAX_STORAGE_STATE_FILE_BYTES,
+      label: 'storage state file',
+    });
   } catch {
     return {
       valid: false,
@@ -444,30 +464,72 @@ export async function waitForReturnToOrigin(
 export async function validateStorageState(
   url: string,
   storagePath: string,
-  timeoutMs = 10000
+  timeoutMs = 10000,
+  securityOptions: ValidateStorageStateFileOptions & {
+    networkPolicy?: BrowserNetworkPolicy;
+    readOnlyMode?: boolean;
+  } = {}
 ): Promise<StorageStateValidationResult> {
   let expectedOrigin: string;
   try {
-    expectedOrigin = new URL(url).origin;
-  } catch {
+    expectedOrigin = (await assertAllowedBrowserTargetUrl(url, securityOptions.networkPolicy, 'target URL')).origin;
+  } catch (err) {
     return {
       valid: false,
       reasonCode: 'unknown',
-      reason: 'target URL could not be parsed for origin matching',
+      reason: err instanceof Error ? err.message : 'target URL must be a permitted http:// or https:// URL',
     };
   }
 
-  const storageAbs = resolve(process.cwd(), storagePath);
+  let storageAbs: string;
+  try {
+    storageAbs = await resolveAuthorizedStorageStatePath(storagePath, {
+      ...securityOptions,
+      targetUrl: undefined, // run preflight shape checks first so existing reasonCodes remain exact
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const missing = /does not exist/i.test(msg);
+    return {
+      valid: false,
+      reasonCode: missing ? 'missing-file' : 'unreadable-file',
+      reason: msg,
+    };
+  }
 
   const preflight = await preflightStorageStateFile(storageAbs);
   if (preflight !== null) {
     return preflight;
   }
 
+  let filteredState: Awaited<ReturnType<typeof loadAuthorizedStorageState>>['state'];
+  try {
+    const loaded = await loadAuthorizedStorageState(storageAbs, {
+      requireOwnerOnly: securityOptions.requireOwnerOnly,
+      targetUrl: url,
+      allowedOrigins: securityOptions.allowedOrigins,
+      strictAllEntriesApproved: securityOptions.strictAllEntriesApproved ?? true,
+    });
+    filteredState = loaded.state;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      valid: false,
+      reasonCode: 'wrong-origin',
+      reason: msg,
+    };
+  }
+
   let hadUnauthorizedHttp = false;
   const browser = await launchBrowser();
   try {
-    const context = await browser.newContext({ storageState: storageAbs });
+    const context = await browser.newContext({
+      storageState: (filteredState ?? storageAbs) as never,
+    });
+    await installContextSecurityFirewall(context, {
+      readOnlyMode: securityOptions.readOnlyMode ?? true,
+      networkPolicy: securityOptions.networkPolicy,
+    });
     const page = await context.newPage();
     page.on('response', (res) => {
       const s = res.status();
@@ -507,24 +569,28 @@ export async function validateStorageState(
 export async function detectAuth(
   url: string,
   timeoutMs = 15000,
-  progress?: AnalyzeProgressSink
+  progress?: AnalyzeProgressSink,
+  networkPolicy?: BrowserNetworkPolicy
 ): Promise<DetectedAuth> {
+  const entryParsed = await assertAllowedBrowserTargetUrl(url, networkPolicy, 'url');
+  const safeEntryUrl = sanitizeUrlForOutput(url);
   const browser = await launchBrowser();
   try {
     const context = await browser.newContext();
+    await installContextSecurityFirewall(context, { readOnlyMode: true, networkPolicy });
     const page = await context.newPage();
 
-    progress?.info(`detect_auth URL=${url}`);
+    progress?.info(`detect_auth URL=${safeEntryUrl}`);
 
     await page.goto(url, { timeout: timeoutMs, waitUntil: 'domcontentloaded' });
     await waitNetworkIdleBestEffort(page);
 
     if (debugAuth()) {
-      const html = await page.content();
-      progress?.debug(`detect_auth HTML byteLength=${Buffer.byteLength(html, 'utf8')}`);
+      const htmlLen = await page.evaluate('document.documentElement ? document.documentElement.outerHTML.length : 0');
+      progress?.debug(`detect_auth HTML charLength=${String(htmlLen)}`);
     }
 
-    let loginUrl = url;
+    let loginUrl = sanitizeUrlForOutput(page.url() || safeEntryUrl);
     const looksLikeLoginPage =
       /login|sign[- ]?in|auth/i.test(page.url()) ||
       (await page.locator('input[type="password"]:visible').count()) > 0;
@@ -537,9 +603,21 @@ export async function detectAuth(
         const href = await loginLink.getAttribute('href');
         progress?.debug(`detect_auth selector loginLink href matched=${Boolean(href)}`);
         if (href) {
-          loginUrl = new URL(href, url).toString();
-          await page.goto(loginUrl, { timeout: timeoutMs, waitUntil: 'domcontentloaded' });
-          await waitNetworkIdleBestEffort(page);
+          try {
+            const candidate = new URL(href, url);
+            if (
+              (candidate.protocol === 'http:' || candidate.protocol === 'https:') &&
+              candidate.origin === entryParsed.origin
+            ) {
+              await page.goto(candidate.toString(), { timeout: timeoutMs, waitUntil: 'domcontentloaded' });
+              await waitNetworkIdleBestEffort(page);
+              if (new URL(page.url()).origin === entryParsed.origin) {
+                loginUrl = sanitizeUrlForOutput(page.url());
+              }
+            }
+          } catch {
+            // Ignore malformed or cross-origin sign-in link during passive detection
+          }
         }
       }
     }

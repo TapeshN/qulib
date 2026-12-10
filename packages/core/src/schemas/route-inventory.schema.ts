@@ -13,6 +13,46 @@ export const BrokenLinkSchema = z.object({
   reason: z.string().optional(),
 });
 
+export const LayoutViolationKindSchema = z.enum([
+  'horizontal-overflow',
+  'broken-media',
+  'sticky-overlap',
+  'clipped-control',
+  'control-escapes-container',
+  'undersized-touch-target',
+]);
+
+export const LayoutViewportSchema = z.enum(['desktop-1440x900', 'mobile-390x844']);
+
+export const LayoutViolationSchema = z.object({
+  kind: LayoutViolationKindSchema,
+  viewport: LayoutViewportSchema,
+  selector: z.string(),
+  detail: z.string(),
+  overflowPx: z.number().optional(),
+});
+
+export const NoOpControlSchema = z.object({
+  selector: z.string(),
+  label: z.string(),
+  triggerKind: z.enum(['tab', 'disclosure', 'dialog', 'details']),
+});
+
+export const SemanticElementNodeSchema = z.object({
+  role: z.string(),
+  name: z.string(),
+  tag: z.string(),
+  landmark: z.string(),
+  testId: z.string().optional(),
+  elemId: z.string().optional(),
+  hrefPath: z.string().optional(),
+});
+
+export const RouteSemanticSnapshotSchema = z.object({
+  path: z.string(),
+  elements: z.array(SemanticElementNodeSchema),
+});
+
 export const RouteSchema = z.object({
   path: z.string(),
   pageTitle: z.string(),
@@ -25,8 +65,16 @@ export const RouteSchema = z.object({
   statusCode: z.number().int().optional(),
   /** Optional: response headers from the page fetch (populated by explorers that capture them). */
   headers: z.record(z.string(), z.string()).optional(),
-  /** Optional: first ~4000 chars of the raw HTML body (populated by explorers that capture it). */
+  /** Optional: first ~8000 chars of the raw HTML body (populated by explorers that capture it). */
   bodySnippet: z.string().max(8000).optional(),
+  /** Optional: dual-viewport (1440x900 + 390x844) rendered layout & geometry violations. */
+  layoutViolations: z.array(LayoutViolationSchema).optional(),
+  /** Optional: number of safe in-page UI state transitions (tabs/disclosures/dialogs) exercised. */
+  interactionsExercised: z.number().int().min(0).optional(),
+  /** Optional: visible interactive controls that produced zero DOM, ARIA, or network change when clicked. */
+  noOpControls: z.array(NoOpControlSchema).optional(),
+  /** Optional: bounded accessibility-tree semantic element fingerprints for drift attribution. */
+  semanticElements: z.array(SemanticElementNodeSchema).optional(),
 });
 
 export const RouteInventorySchema = z.object({
@@ -37,5 +85,11 @@ export const RouteInventorySchema = z.object({
   budgetExceeded: z.boolean(),
 });
 
+export type LayoutViolationKind = z.infer<typeof LayoutViolationKindSchema>;
+export type LayoutViewport = z.infer<typeof LayoutViewportSchema>;
+export type LayoutViolation = z.infer<typeof LayoutViolationSchema>;
+export type NoOpControl = z.infer<typeof NoOpControlSchema>;
+export type SemanticElementNode = z.infer<typeof SemanticElementNodeSchema>;
+export type RouteSemanticSnapshot = z.infer<typeof RouteSemanticSnapshotSchema>;
 export type RouteInventory = z.infer<typeof RouteInventorySchema>;
 export type Route = z.infer<typeof RouteSchema>;

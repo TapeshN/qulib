@@ -109,18 +109,22 @@ test('human report shows overall, level, and an applicable dimension as N/100', 
 test('not_applicable and unknown dimensions render honestly, never as a bare 0/100', async () => {
   const { maturity, out } = await score({ repo: BARE_REPO });
 
+  const breadth = maturity.dimensions.find((d) => d.dimension === 'test-coverage-breadth')!;
   const hygiene = maturity.dimensions.find((d) => d.dimension === 'test-id-hygiene')!;
   const auth = maturity.dimensions.find((d) => d.dimension === 'auth-test-coverage')!;
   const comp = maturity.dimensions.find((d) => d.dimension === 'component-test-ratio')!;
+  assert.equal(breadth.applicability, 'unknown');
   assert.equal(hygiene.applicability, 'unknown');
   assert.equal(auth.applicability, 'not_applicable');
   assert.equal(comp.applicability, 'not_applicable');
 
   // The unknown/not-applicable lines must say so and be excluded from overall,
-  // and must NOT print "test-id-hygiene ...: 0/100" (the dishonest rendering).
+  // and must NOT print "test-id-hygiene ...: 0/100" or award a fake 100/100 breadth.
+  assert.match(out, /test-coverage-breadth \[w=28%\]: unknown \(excluded from overall\)/);
   assert.match(out, /test-id-hygiene \[w=18%\]: unknown \(excluded from overall\)/);
   assert.match(out, /auth-test-coverage \[w=10%\]: n\/a \(excluded from overall\)/);
   assert.match(out, /component-test-ratio \[w=8%\]: n\/a \(excluded from overall\)/);
+  assert.doesNotMatch(out, /test-coverage-breadth \[w=28%\]: 100\/100/);
   assert.doesNotMatch(out, /test-id-hygiene \[w=18%\]: 0\/100/);
   assert.doesNotMatch(out, /auth-test-coverage \[w=10%\]: 0\/100/);
 
@@ -129,11 +133,10 @@ test('not_applicable and unknown dimensions render honestly, never as a bare 0/1
   assert.match(out, /ci-integration \[w=14%\]: 0\/100/);
 });
 
-test('bare repo overall normalizes over applicable dimensions only (not dragged to 0)', async () => {
+test('bare repo with zero routes, zero tests, and zero CI honestly scores 0 (L1), not fake L3', async () => {
   const { maturity } = await score({ repo: BARE_REPO });
-  // Applicable dims: breadth(100,.28) + framework(0,.22) + ci(0,.14) → 28/0.64 ≈ 44.
-  // If N/A dims were counted at 0 the score would be far lower; assert the honest 44.
-  assert.equal(maturity.overallScore, 44);
+  assert.equal(maturity.overallScore, 0);
+  assert.equal(maturity.level, 1);
 });
 
 // --- formatHumanReport is a pure function over a maturity object ----------------

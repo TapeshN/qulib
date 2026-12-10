@@ -40,7 +40,7 @@ import { detectAuth } from '../tools/auth/detect.js';
 import { exploreAuth } from '../tools/auth/explore.js';
 import {
   assertExactlyOneCredentialSource,
-  parseCredentialsJsonString,
+  loadOwnerOnlyCredentialsFile,
   resolveAuthLoginConfig,
 } from './auth-login-resolve.js';
 import { runAutomatedAuthLogin } from './auth-login-run.js';
@@ -54,6 +54,8 @@ import { registerScoreDecisionsCommand } from './score-decisions-run.js';
 import { registerScoreBugReportCommand } from './score-bug-report-run.js';
 import { registerGenerateCypressCommand } from './generate-cypress-run.js';
 import { registerJourneyHealthCommand } from './journey-health-run.js';
+import { registerBlastRadiusCommand } from './blast-radius-run.js';
+import { computeBlastRadius } from '../tools/repo/blast-radius.js';
 
 const program = new Command();
 const AnalyzeUrlSchema = z.string().url();
@@ -140,33 +142,57 @@ function redactConfigForLog(config: HarnessConfig): Record<string, unknown> {
   return base;
 }
 
-function mergeAuthFromCli(
+async function mergeAuthFromCli(
   config: HarnessConfig,
   options: {
     authStorageState?: string;
+    allowedOrigins?: string[];
     authFormLogin?: boolean;
     loginUrl?: string;
     username?: string;
-    password?: string;
+    authCredentialsFile?: string;
     usernameSelector?: string;
     passwordSelector?: string;
     submitSelector?: string;
   }
-): HarnessConfig {
+): Promise<HarnessConfig> {
   if (options.authStorageState && options.authFormLogin) {
     throw new Error('Use either --auth-storage-state or --auth-form-login, not both.');
   }
   if (options.authStorageState) {
     return {
       ...config,
-      auth: { type: 'storage-state', path: options.authStorageState },
+      auth: {
+        type: 'storage-state',
+        path: options.authStorageState,
+        ...(options.allowedOrigins && options.allowedOrigins.length > 0
+          ? { allowedOrigins: options.allowedOrigins }
+          : {}),
+      },
     };
   }
   if (options.authFormLogin) {
+    const credFile = options.authCredentialsFile ?? process.env.QULIB_AUTH_CREDENTIALS_FILE;
+    let resolvedUsername = options.username ?? process.env.QULIB_AUTH_USERNAME;
+    let resolvedPassword = process.env.QULIB_AUTH_PASSWORD;
+
+    if (credFile && credFile.trim()) {
+      const credsFromFile = await loadOwnerOnlyCredentialsFile(credFile);
+      resolvedUsername = resolvedUsername ?? credsFromFile.username ?? credsFromFile.email;
+      resolvedPassword = credsFromFile.password ?? resolvedPassword;
+    }
+
+    if (!resolvedPassword) {
+      throw new Error(
+        'Form login requires credentials supplied outside process argv: pass --auth-credentials-file <owner-only-0600-json-path> ' +
+          '(or set QULIB_AUTH_CREDENTIALS_FILE / QULIB_AUTH_PASSWORD).'
+      );
+    }
+
     const parsed = FormLoginCliSchema.parse({
       loginUrl: options.loginUrl,
-      username: options.username,
-      password: options.password,
+      username: resolvedUsername,
+      password: resolvedPassword,
       usernameSelector: options.usernameSelector,
       passwordSelector: options.passwordSelector,
       submitSelector: options.submitSelector,
@@ -197,13 +223,20 @@ async function runAnalyze(options: {
   agentSummary?: boolean;
   skipAuthDetection?: boolean;
   authStorageState?: string;
+  allowedOrigins?: string[];
   authFormLogin?: boolean;
   loginUrl?: string;
   username?: string;
-  password?: string;
+  authCredentialsFile?: string;
   usernameSelector?: string;
   passwordSelector?: string;
   submitSelector?: string;
+  readOnly?: boolean;
+  noEgress?: boolean;
+  llmProvider?: 'anthropic' | 'ollama';
+  llmModel?: string;
+  llmBaseUrl?: string;
+  diff?: string;
 }): Promise<void> {
   if (options.ephemeral && options.agentSummary) {
     throw new Error('Use either --agent-summary or --ephemeral, not both — pick one stdout output mode.');
@@ -214,7 +247,25 @@ async function runAnalyze(options: {
   // no longer sets a default on the flag so we can distinguish the two cases).
   const configFileExplicit = options.configFile !== undefined;
   const baseConfig = await loadConfigFile(options.configFile ?? 'qulib.config.ts', configFileExplicit);
-  const config = mergeAuthFromCli(baseConfig, options);
+  const authMerged = await mergeAuthFromCli(baseConfig, options);
+  let priorityPaths: string[] | undefined;
+  if (options.repo && options.diff) {
+    const br = await computeBlastRadius(resolve(process.cwd(), options.repo), {
+      diffRef: options.diff,
+    });
+    if (br.affectedRoutes.length > 0) {
+      priorityPaths = br.affectedRoutes;
+    }
+  }
+  const config: HarnessConfig = {
+    ...authMerged,
+    ...(options.readOnly === false ? { readOnlyMode: false } : {}),
+    ...(options.noEgress ? { noEgress: true } : {}),
+    ...(options.llmProvider ? { llmProvider: options.llmProvider } : {}),
+    ...(options.llmModel ? { llmModel: options.llmModel } : {}),
+    ...(options.llmBaseUrl ? { llmBaseUrl: options.llmBaseUrl } : {}),
+    ...(priorityPaths ? { priorityPaths } : {}),
+  };
   const ephemeral = options.ephemeral ?? false;
   const agentSummary = options.agentSummary ?? false;
   const writeArtifacts = !ephemeral && !agentSummary;
@@ -280,6 +331,7 @@ registerScoreDecisionsCommand(program);
 registerScoreBugReportCommand(program);
 registerGenerateCypressCommand(program);
 registerJourneyHealthCommand(program);
+registerBlastRadiusCommand(program);
 
 program
   .command('clean')
@@ -335,13 +387,26 @@ program
     '--auth-storage-state <path>',
     'Path to a storage state JSON file (use after `qulib auth init`)'
   )
-  .option('--auth-form-login', 'Use form-login; requires --login-url, credentials, and selectors', false)
+  .option(
+    '--allowed-origins <origins>',
+    'Comma-separated additional approved HTTP(S) origins permitted inside --auth-storage-state (e.g. https://sso.example.com)'
+  )
+  .option('--auth-form-login', 'Use form-login; requires --login-url, --auth-credentials-file, and selectors', false)
   .option('--login-url <url>', 'Form login page URL (required with --auth-form-login)')
-  .option('--username <user>', 'Form login username')
-  .option('--password <secret>', 'Form login password')
+  .option('--username <user>', 'Optional form login username override (when not inside --auth-credentials-file)')
+  .option(
+    '--auth-credentials-file <path>',
+    'Path to owner-only (chmod 600) JSON file {"username":"...","password":"..."} (keeps secrets out of shell history and process argv)'
+  )
   .option('--username-selector <sel>', 'Selector for username field')
   .option('--password-selector <sel>', 'Selector for password field')
   .option('--submit-selector <sel>', 'Selector for submit control')
+  .option('--no-read-only', 'Allow non-GET/HEAD/OPTIONS requests during exploration (for trusted GraphQL/POST-hydrated SPAs)')
+  .option('--no-egress', 'Enforce local-only execution (blocks cloud LLM calls and non-loopback LLM endpoints)')
+  .option('--llm-provider <provider>', 'LLM provider for scenario generation (anthropic | ollama)')
+  .option('--llm-model <model>', 'Override LLM model identifier (e.g. qwen3.5:9b)')
+  .option('--llm-base-url <url>', 'Loopback base URL for local Ollama provider (default http://127.0.0.1:11434)')
+  .option('--diff <gitRef>', 'Prioritize crawling routes affected by a git diff ref (requires --repo)')
   .action(async (options) => {
     const authFormLogin = Boolean(options.authFormLogin);
     const loginUrl = options.loginUrl as string | undefined;
@@ -351,6 +416,14 @@ program
     if (authFormLogin && loginUrl === undefined) {
       throw new Error('--auth-form-login requires --login-url');
     }
+    if (options.llmProvider && options.llmProvider !== 'anthropic' && options.llmProvider !== 'ollama') {
+      throw new Error(`--llm-provider must be 'anthropic' or 'ollama' (got "${String(options.llmProvider)}")`);
+    }
+    // Note: Commander parses `--no-egress` as `options.egress === false` unless registered separately.
+    const noEgressFlag = options.egress === false || options.noEgress === true;
+    const allowedOrigins = typeof options.allowedOrigins === 'string'
+      ? options.allowedOrigins.split(',').map((s: string) => s.trim()).filter(Boolean)
+      : undefined;
     await runAnalyze({
       url: options.url,
       repo: options.repo,
@@ -359,13 +432,20 @@ program
       agentSummary: options.agentSummary,
       skipAuthDetection: Boolean(options.skipAuthDetection),
       authStorageState: options.authStorageState,
+      allowedOrigins,
       authFormLogin,
       loginUrl,
       username: options.username,
-      password: options.password,
+      authCredentialsFile: options.authCredentialsFile,
       usernameSelector: options.usernameSelector,
       passwordSelector: options.passwordSelector,
       submitSelector: options.submitSelector,
+      readOnly: options.readOnly as boolean | undefined,
+      noEgress: noEgressFlag,
+      llmProvider: options.llmProvider as 'anthropic' | 'ollama' | undefined,
+      llmModel: options.llmModel as string | undefined,
+      llmBaseUrl: options.llmBaseUrl as string | undefined,
+      diff: options.diff as string | undefined,
     });
   });
 
@@ -433,44 +513,79 @@ authCmd
   .requiredOption('--base-url <url>', 'The base URL of the app to log into')
   .option('--out <path>', 'Output file path for the storage state JSON', './qulib-storage-state.json')
   .option('--timeout <ms>', 'Maximum time to wait for the user to finish logging in (default 5 min)', '300000')
+  .option('--allowed-origins <origins>', 'Optional comma-separated extra origins to retain in storage state')
   .action(async (options) => {
+    const { assertHttpUrl, sanitizeUrlForOutput } = await import('../security/url-safety.js');
+    const { filterAndSaveStorageState } = await import('../security/storage-state-guard.js');
+    const targetParsed = assertHttpUrl(options.baseUrl, '--base-url');
+    const extraOrigins =
+      typeof options.allowedOrigins === 'string' && options.allowedOrigins.trim().length > 0
+        ? options.allowedOrigins
+            .split(',')
+            .map((s: string) => s.trim())
+            .filter(Boolean)
+        : undefined;
+    const approvedOriginSet = new Set<string>([targetParsed.origin]);
+    if (extraOrigins) {
+      for (const extra of extraOrigins) {
+        approvedOriginSet.add(assertHttpUrl(extra, '--allowed-origins').origin);
+      }
+    }
+
     const { chromium } = await import('@playwright/test');
     const browser = await chromium.launch({ headless: false });
     const context = await browser.newContext();
     const page = await context.newPage();
 
     const timeoutMs = parseInt(options.timeout, 10);
-    console.log(`\n[qulib] Opening ${options.baseUrl}`);
+    const safeBase = sanitizeUrlForOutput(options.baseUrl);
+    console.log(`\n[qulib] Opening ${safeBase}`);
     console.log('[qulib] Log in normally in the browser window that just opened.');
     console.log('[qulib] After you reach a logged-in state, return to this terminal and press ENTER.');
     console.log(`[qulib] You have ${timeoutMs / 1000}s before timeout.\n`);
 
-    await page.goto(options.baseUrl);
+    try {
+      await page.goto(options.baseUrl);
 
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error('Timed out waiting for user')),
-        timeoutMs
-      );
-      process.stdin.once('data', () => {
-        clearTimeout(timer);
-        resolve();
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error('Timed out waiting for user')),
+          timeoutMs
+        );
+        process.stdin.once('data', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        process.stdin.resume();
       });
-      process.stdin.resume();
-    });
 
-    const fs = await import('node:fs/promises');
-    const pathMod = await import('node:path');
-    const outPath = pathMod.resolve(options.out);
-    await fs.mkdir(pathMod.dirname(outPath), { recursive: true });
-    await context.storageState({ path: outPath });
+      let finalOrigin = '<unknown>';
+      try {
+        finalOrigin = new URL(page.url()).origin;
+      } catch {
+        /* stays <unknown> */
+      }
+      if (!approvedOriginSet.has(finalOrigin)) {
+        throw new Error(
+          `Refusing to export storage state: browser ended on unapproved origin "${finalOrigin}" ` +
+            `(approved: ${[...approvedOriginSet].join(', ')}). Complete login back to ${targetParsed.origin} or pass --allowed-origins.`
+        );
+      }
 
-    console.log(`\n[qulib] Saved storage state to ${outPath}`);
-    console.log('[qulib] To use it, pass to qulib like:');
-    console.log(`        qulib analyze --url ${options.baseUrl} --auth-storage-state ${outPath}`);
-    console.log(`[qulib] Or in MCP, pass auth: { type: 'storage-state', path: '${outPath}' }`);
+      const rawState = await context.storageState();
+      const saved = await filterAndSaveStorageState(rawState, {
+        outPath: options.out,
+        targetUrl: options.baseUrl,
+        allowedOrigins: extraOrigins,
+      });
 
-    await browser.close();
+      console.log(`\n[qulib] Saved origin-filtered owner-only (0600) storage state to ${saved.savedPath}`);
+      console.log('[qulib] To use it, pass to qulib like:');
+      console.log(`        qulib analyze --url ${safeBase} --auth-storage-state ${saved.savedPath}`);
+      console.log(`[qulib] Or in MCP, save under ~/.qulib/sessions and pass auth: { type: 'storage-state', path: '<session-name>' }`);
+    } finally {
+      await browser.close();
+    }
     process.exit(0);
   });
 
@@ -482,10 +597,9 @@ authCmd
   .requiredOption('--base-url <url>', 'The base URL of the app to log into')
   .option('--auth-path <id>', 'Specific authOption id to use (e.g. "nq-login") when multiple form-login paths exist')
   .option(
-    '--credentials <json>',
-    'JSON object mapping field name → value, e.g. \'{"username":"a","password":"b","hidden.datasource":"NYC"}\''
+    '--credentials-file <path>',
+    'Path to an owner-only (chmod 600) JSON file with the credentials object (or set QULIB_AUTH_CREDENTIALS_FILE)'
   )
-  .option('--credentials-file <path>', 'Path to a JSON file with the credentials object (keeps secrets out of shell history)')
   .option('--out <path>', 'Output file path for the storage state JSON', './qulib-storage-state.json')
   .option(
     '--success-url-contains <substring>',
@@ -497,23 +611,15 @@ authCmd
     async (options: {
       baseUrl: string;
       authPath?: string;
-      credentials?: string;
       credentialsFile?: string;
       out: string;
       successUrlContains?: string;
       timeout: string;
       headed?: boolean;
     }) => {
-      assertExactlyOneCredentialSource(options.credentials, options.credentialsFile);
-      const fs = await import('node:fs/promises');
-      let credentials: Record<string, string>;
-      if (options.credentialsFile && options.credentialsFile.trim()) {
-        const p = resolve(options.credentialsFile.trim());
-        const raw = await fs.readFile(p, 'utf8');
-        credentials = parseCredentialsJsonString(raw);
-      } else {
-        credentials = parseCredentialsJsonString(options.credentials!.trim());
-      }
+      const effectiveCredFile = options.credentialsFile ?? process.env.QULIB_AUTH_CREDENTIALS_FILE;
+      assertExactlyOneCredentialSource(undefined, effectiveCredFile);
+      const credentials = await loadOwnerOnlyCredentialsFile(effectiveCredFile!);
 
       const timeoutMs = parseInt(options.timeout, 10);
       const detection = await detectAuth(options.baseUrl, timeoutMs);

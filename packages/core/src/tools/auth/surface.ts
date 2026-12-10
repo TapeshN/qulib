@@ -3,6 +3,12 @@ import { randomUUID } from 'node:crypto';
 import type { DetectedAuth } from '../../schemas/config.schema.js';
 import type { Gap } from '../../schemas/gap-analysis.schema.js';
 import { launchBrowser } from '../explorers/browser.js';
+import { redactSecretsInText } from '../../security/url-safety.js';
+import {
+  assertAllowedBrowserTargetUrl,
+  installContextSecurityFirewall,
+  type BrowserNetworkPolicy,
+} from '../../security/network-policy.js';
 
 async function waitNetworkIdleBestEffort(page: Page): Promise<void> {
   try {
@@ -15,16 +21,26 @@ async function waitNetworkIdleBestEffort(page: Page): Promise<void> {
 export async function analyzeAuthSurfaceGaps(
   url: string,
   detection: DetectedAuth,
-  timeoutMs: number
+  timeoutMs: number,
+  options?: {
+    readOnlyMode?: boolean;
+    networkPolicy?: BrowserNetworkPolicy;
+  }
 ): Promise<Gap[]> {
   if (!detection.hasAuth) {
     return [];
   }
 
+  await assertAllowedBrowserTargetUrl(url, options?.networkPolicy, 'auth surface URL');
+
   const gaps: Gap[] = [];
   const browser = await launchBrowser();
   try {
     const context = await browser.newContext();
+    await installContextSecurityFirewall(context, {
+      readOnlyMode: options?.readOnlyMode ?? true,
+      networkPolicy: options?.networkPolicy,
+    });
     const page = await context.newPage();
     const resp = await page.goto(url, { timeout: timeoutMs, waitUntil: 'domcontentloaded' }).catch(() => null);
     if (!resp || !resp.ok()) {
@@ -96,13 +112,14 @@ export async function analyzeAuthSurfaceGaps(
       const aria = await el.getAttribute('aria-label');
       const keyboardable = tag === 'button' || tag === 'a' || role === 'button';
       const labeled = Boolean(aria && aria.trim().length > 0) || text.length > 0;
+      const safeLabel = redactSecretsInText(text.slice(0, 60));
       if (!keyboardable || tabIndex === '-1') {
         gaps.push({
           id: randomUUID(),
           path: '/',
           severity: 'high',
           category: 'auth-surface',
-          reason: `OAuth control "${text.slice(0, 60)}" may not be keyboard-accessible.`,
+          reason: `OAuth control "${safeLabel}" may not be keyboard-accessible.`,
           description: 'SSO entry points should be real buttons or links with focus support.',
           recommendation: 'Use <button> or <a href> with visible label; avoid tabindex=-1 on the only sign-in path.',
         });
@@ -112,7 +129,7 @@ export async function analyzeAuthSurfaceGaps(
           path: '/',
           severity: 'medium',
           category: 'auth-surface',
-          reason: `OAuth control "${text.slice(0, 60)}" lacks aria-label and has weak visible text.`,
+          reason: `OAuth control "${safeLabel}" lacks aria-label and has weak visible text.`,
           description: 'Assistive technologies need a clear accessible name for IdP buttons.',
           recommendation: 'Add aria-label or visible text that names the provider and action.',
         });
@@ -129,7 +146,7 @@ export async function analyzeAuthSurfaceGaps(
 
     if (detection.type === 'oauth' && hasOAuthUi && !hasPassword && !hasEmailLink) {
       if (hasFormLoginFallback) {
-        const labels = formLoginFallbacks.map((o) => o.label).join(', ');
+        const labels = redactSecretsInText(formLoginFallbacks.map((o) => o.label).join(', '));
         gaps.push({
           id: randomUUID(),
           path: '/',

@@ -51,6 +51,7 @@ interface ScaffoldRunOptions {
   out: string;
   json: boolean;
   recipes?: RecipeId[];
+  readOnly?: boolean;
   /**
    * When true, fail the command (non-zero exit) if any generated spec does not
    * parse/compile. The dry-run validation always runs; this flag controls
@@ -167,14 +168,12 @@ function rethrowScaffoldError(error: unknown, framework: ScaffoldFramework): nev
 }
 
 async function writeScaffoldToDisk(files: ScaffoldFile[], outDir: string): Promise<string[]> {
-  const fs = await import('node:fs/promises');
   const path = await import('node:path');
+  const { safeWriteFileWithinRoot } = await import('../security/safe-write.js');
   const outRoot = path.resolve(process.cwd(), outDir);
   const written: string[] = [];
   for (const file of files) {
-    const dest = path.join(outRoot, file.relativePath);
-    await fs.mkdir(path.dirname(dest), { recursive: true });
-    await fs.writeFile(dest, file.contents, 'utf8');
+    const dest = await safeWriteFileWithinRoot(outRoot, file.relativePath, file.contents);
     written.push(dest);
   }
   return written;
@@ -197,6 +196,7 @@ export async function runScaffold(options: ScaffoldRunOptions): Promise<void> {
       framework,
       ...(options.maxPages !== undefined && { maxPagesToScan: options.maxPages }),
       ...(options.recipes && options.recipes.length > 0 && { recipes: options.recipes }),
+      ...(options.readOnly === false && { readOnlyMode: false }),
     });
   } catch (error) {
     rethrowScaffoldError(error, framework);
@@ -290,13 +290,14 @@ export function registerScaffoldCommand(program: Command): void {
     .option('--json', 'Do not write to disk — print the full scaffold result as JSON on stdout (use for MCP/CI)', false)
     .option(
       '--recipes <ids>',
-      'Comma-separated recipe ids to append proven test patterns: auth,a11y,nav,seed (e.g. --recipes auth,a11y)'
+      'Comma-separated recipe ids to append proven test patterns: auth,a11y,nav,seed,forms,rbac,api-health (e.g. --recipes auth,a11y,rbac)'
     )
     .option(
       '--validate-specs',
       'Fail (non-zero exit) if any generated spec does not parse/compile. Validation always runs; this makes a failure fatal.',
       false
     )
+    .option('--no-read-only', 'Allow non-GET/HEAD/OPTIONS requests during exploration (for trusted GraphQL/POST-hydrated SPAs)')
     .action(
       async (options: {
         url: string;
@@ -306,6 +307,7 @@ export function registerScaffoldCommand(program: Command): void {
         json?: boolean;
         recipes?: string;
         validateSpecs?: boolean;
+        readOnly?: boolean;
       }) => {
         const parsedFramework = FrameworkSchema.safeParse(options.framework);
         if (!parsedFramework.success) {
@@ -329,7 +331,9 @@ export function registerScaffoldCommand(program: Command): void {
           const parsed = ids.map((id) => RecipeIdSchema.safeParse(id));
           const invalid = parsed.map((p, i) => (!p.success ? ids[i] : null)).filter(Boolean);
           if (invalid.length > 0) {
-            throw new Error(`Invalid --recipes value(s): ${invalid.join(', ')}. Supported: auth, a11y, nav, seed.`);
+            throw new Error(
+              `Invalid --recipes value(s): ${invalid.join(', ')}. Supported: auth, a11y, nav, seed, forms, rbac, api-health.`
+            );
           }
           recipes = parsed.map((p) => (p.success ? p.data : null)).filter(Boolean) as RecipeId[];
         }
@@ -342,6 +346,7 @@ export function registerScaffoldCommand(program: Command): void {
           json: Boolean(options.json),
           recipes,
           validateSpecs: Boolean(options.validateSpecs),
+          readOnly: options.readOnly,
         });
       }
     );

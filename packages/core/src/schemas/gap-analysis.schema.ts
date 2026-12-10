@@ -1,12 +1,24 @@
 import { z } from 'zod';
 import { CostIntelligenceSchema } from './cost-intelligence.schema.js';
+import { RouteSemanticSnapshotSchema } from './route-inventory.schema.js';
 
 export const GapSchema = z.object({
   id: z.string(),
   path: z.string(),
   severity: z.enum(['critical', 'high', 'medium', 'low']),
   reason: z.string(),
-  category: z.enum(['untested-route', 'a11y', 'console-error', 'broken-link', 'auth-surface', 'coverage', 'untested-api-endpoint', 'prompt-leakage']),
+  category: z.enum([
+    'untested-route',
+    'a11y',
+    'console-error',
+    'broken-link',
+    'auth-surface',
+    'coverage',
+    'untested-api-endpoint',
+    'prompt-leakage',
+    'layout-geometry',
+    'no-op-control',
+  ]),
   description: z.string().optional(),
   recommendation: z.string().optional(),
 });
@@ -71,6 +83,7 @@ export const GapAnalysisSchema = z.object({
   scenarios: z.array(NeutralScenarioSchema),
   generatedTests: z.array(GeneratedTestSchema),
   costIntelligence: CostIntelligenceSchema.optional(),
+  semanticSnapshots: z.array(RouteSemanticSnapshotSchema).optional(),
 });
 
 export type GapAnalysis = z.infer<typeof GapAnalysisSchema>;

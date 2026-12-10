@@ -19,6 +19,8 @@
 
 import type { AnalyzeResult } from '../../analyze.js';
 import type { AutomationMaturity } from '../../schemas/automation-maturity.schema.js';
+import type { BlastRadiusResult } from '../../schemas/blast-radius.schema.js';
+import { attachEvidenceReceipt } from '../../security/provenance-receipt.js';
 import type { ApiCoverageResult } from './api-coverage.js';
 import type {
   EvidenceItem,
@@ -41,6 +43,7 @@ export function buildConfidenceInputFromQulib(args: {
   analyze?: AnalyzeResult;
   maturity?: AutomationMaturity;
   apiCoverage?: ApiCoverageResult;
+  blastRadius?: BlastRadiusResult;
   subject: ConfidenceSubject;
   policy?: ConfidenceInput['policy'];
 }): ConfidenceInput {
@@ -54,9 +57,14 @@ export function buildConfidenceInputFromQulib(args: {
     const r = args.analyze;
     const g = r.gapAnalysis;
 
-    // Determine if auth-required (honest: never silently pass).
+    // Determine if auth-required or if zero HTTP documents actually loaded (honest: never silently pass).
     const authRequired = g.mode === 'auth-required' || g.coverageWarning === 'auth-required';
-    const isBlocked = r.status === 'blocked';
+    const allNavigationsFailed =
+      !authRequired &&
+      ((r.routeInventory.routes.length > 0 &&
+        r.routeInventory.routes.every((rt) => rt.statusCode === undefined)) ||
+        (r.routeInventory.routes.length === 0 && g.coveragePagesScanned === 0));
+    const isBlocked = r.status === 'blocked' || allNavigationsFailed;
 
     // --- live-app-quality ---
     const appRecs: string[] = [];
@@ -72,7 +80,9 @@ export function buildConfidenceInputFromQulib(args: {
     }
 
     const appEvidence: string[] = [];
-    if (isBlocked) {
+    if (allNavigationsFailed) {
+      appEvidence.push('All page navigations failed; zero HTTP documents could be evaluated.');
+    } else if (isBlocked) {
       appEvidence.push('Scan was blocked before producing a meaningful evaluation.');
     } else if (authRequired) {
       appEvidence.push('Auth wall prevented scanning the protected surface.');
@@ -95,6 +105,8 @@ export function buildConfidenceInputFromQulib(args: {
       recommendations: appRecs,
       reason: authRequired
         ? 'Auth wall prevented scanning — confidence score would be dishonest without the protected surface.'
+        : allNavigationsFailed
+        ? 'All page navigations failed; zero HTTP documents could be evaluated.'
         : isBlocked
         ? 'Scan was blocked; no evaluable surface.'
         : undefined,
@@ -120,7 +132,7 @@ export function buildConfidenceInputFromQulib(args: {
       source: 'accessibility',
       score: a11yScore,
       weight: W_ACCESSIBILITY,
-      applicability: authRequired ? 'unknown' : 'applicable',
+      applicability: isBlocked || authRequired ? 'unknown' : 'applicable',
       blocking: false,
       evidence:
         isBlocked || authRequired
@@ -147,28 +159,56 @@ export function buildConfidenceInputFromQulib(args: {
 
     // --- crawl-coverage ---
     const lowCoverage = g.coverageWarning === 'low-coverage';
-    const crawlScore = !isBlocked && !authRequired
+    const degradedCoverage =
+      lowCoverage ||
+      g.coverageWarning === 'navigation-failures' ||
+      g.coverageWarning === 'budget-exceeded' ||
+      g.coverageBudgetExceeded === true;
+    const crawlScore = !isBlocked && !authRequired && !degradedCoverage
       ? (r.coverageScore ?? null)
       : null;
+
+    const crawlEvidence: string[] = [
+      `coverageScore=${r.coverageScore ?? 'null'}, pagesScanned=${g.coveragePagesScanned}`,
+      ...(g.coverageWarning ? [`coverageWarning: ${g.coverageWarning}`] : []),
+    ];
+    const crawlRecs: string[] = degradedCoverage
+      ? ['Increase crawl budget, fix navigation errors, or supply deeper entry URLs to raise coverage above the floor.']
+      : [];
+
+    if (args.blastRadius && args.blastRadius.affectedRoutes.length > 0) {
+      const crawledPaths = new Set(r.routeInventory.routes.map((rt) => rt.path));
+      const concreteAffected = args.blastRadius.affectedRoutes.filter(
+        (p) => !p.includes('[') && !p.includes(':')
+      );
+      if (concreteAffected.length > 0) {
+        const exercised = concreteAffected.filter((p) => crawledPaths.has(p));
+        const missed = concreteAffected.filter((p) => !crawledPaths.has(p));
+        crawlEvidence.push(
+          `PR blast radius (${args.blastRadius.diffRef}): ${exercised.length}/${concreteAffected.length} affected routes exercised by crawl`
+        );
+        if (missed.length > 0) {
+          crawlRecs.push(
+            `Exercise remaining PR-affected routes in crawl or E2E tests: ${missed.slice(0, 4).join(', ')}`
+          );
+        }
+      }
+    }
 
     const crawlItem: EvidenceItem = {
       source: 'crawl-coverage',
       score: crawlScore,
       weight: W_CRAWL_COVERAGE,
-      applicability: authRequired || lowCoverage ? 'unknown' : 'applicable',
+      applicability: isBlocked || authRequired || degradedCoverage ? 'unknown' : 'applicable',
       blocking: false,
-      evidence: [
-        `coverageScore=${r.coverageScore ?? 'null'}, pagesScanned=${g.coveragePagesScanned}`,
-        ...(g.coverageWarning ? [`coverageWarning: ${g.coverageWarning}`] : []),
-      ],
-      recommendations:
-        lowCoverage
-          ? ['Increase crawl budget or supply deeper entry URLs to raise coverage above the floor.']
-          : [],
+      evidence: crawlEvidence,
+      recommendations: crawlRecs,
       reason: authRequired
         ? 'Auth-required scan; coverage limited to pre-auth pages.'
-        : lowCoverage
-        ? 'Coverage was below the confidence floor; treating as unknown signal.'
+        : isBlocked
+        ? 'Scan blocked or all navigations failed; no crawl coverage signal.'
+        : degradedCoverage
+        ? `Coverage degraded (${g.coverageWarning ?? 'budget-exceeded'}); treating as unknown signal.`
         : undefined,
       collectedAt: g.analyzedAt,
       collector: {
@@ -184,14 +224,34 @@ export function buildConfidenceInputFromQulib(args: {
   // ------------------------------------------------------------------
   if (args.maturity) {
     const m = args.maturity;
+    const matTruncated = m.truncated === true;
+    const matEvidence = [
+      `Automation maturity: ${m.label} (score ${m.overallScore})`,
+      ...(m.scanWarnings ?? []),
+    ];
+    const matRecs = [...m.topRecommendations.slice(0, 3)];
+    if (args.blastRadius && args.blastRadius.untestedAffectedRoutes.length > 0) {
+      matEvidence.push(
+        `PR blast radius: ${args.blastRadius.untestedAffectedRoutes.length} changed route(s) lack automated test coverage (${args.blastRadius.untestedAffectedRoutes.slice(0, 3).join(', ')})`
+      );
+      matRecs.unshift(
+        `Add automated tests for changed PR route(s): ${args.blastRadius.untestedAffectedRoutes.slice(0, 3).join(', ')}`
+      );
+    }
     const maturityItem: EvidenceItem = {
       source: 'test-automation',
-      score: m.overallScore,
+      score: matTruncated ? null : m.overallScore,
       weight: W_TEST_AUTOMATION,
-      applicability: 'applicable',
+      applicability: matTruncated ? 'unknown' : 'applicable',
       blocking: false,
-      evidence: [`Automation maturity: ${m.label} (score ${m.overallScore})`],
-      recommendations: m.topRecommendations.slice(0, 3),
+      evidence: matEvidence,
+      recommendations: matRecs.slice(0, 4),
+      ...(matTruncated
+        ? {
+            reason:
+              'Repository inventory hit scan/size/time budget limits; refusing to treat truncated inventory as complete test-automation evidence.',
+          }
+        : {}),
       collectedAt: m.computedAt,
       collector: {
         tool: 'qulib_score_automation',
@@ -214,7 +274,7 @@ export function buildConfidenceInputFromQulib(args: {
 
     const apiItem: EvidenceItem = {
       source: 'api-coverage',
-      score: d.score,
+      score: apiApplicability === 'unknown' ? null : d.score,
       weight: W_API_COVERAGE,
       applicability: apiApplicability,
       blocking: false,
@@ -232,7 +292,7 @@ export function buildConfidenceInputFromQulib(args: {
 
   return {
     subject: args.subject,
-    evidence: items,
+    evidence: items.map((item) => attachEvidenceReceipt(item, args.subject)),
     policy: args.policy,
   };
 }

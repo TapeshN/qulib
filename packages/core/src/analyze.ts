@@ -17,6 +17,9 @@ import { finalizeGapAnalysisFromDraft, type GapAnalysisDraft } from './phases/th
 import type { AnalyzeProgressSink } from './harness/progress-log.js';
 import type { TelemetrySink } from './telemetry/telemetry.interface.js';
 import { emitTelemetry, redactUrlForTelemetry } from './telemetry/emit.js';
+import { isNoEgressActive } from './llm/provider-registry.js';
+import { sanitizeUrlForOutput } from './security/url-safety.js';
+import { assertAllowedBrowserTargetUrl } from './security/network-policy.js';
 
 export type AnalyzeStatus = 'complete' | 'blocked' | 'partial';
 
@@ -60,7 +63,17 @@ function logScanEnd(progress: AnalyzeProgressSink | undefined, result: AnalyzeRe
 }
 
 export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult> {
+  await assertAllowedBrowserTargetUrl(options.url, options.config.networkPolicy, 'url');
+  const safeTargetUrl = sanitizeUrlForOutput(options.url);
   const writeArtifacts = options.writeArtifacts ?? false;
+  const noEgress = isNoEgressActive(options.config.noEgress);
+  const effectiveTelemetry = noEgress ? undefined : options.telemetry;
+  const effectiveConfig: HarnessConfig =
+    noEgress && options.config.llmProvider !== 'ollama'
+      ? { ...options.config, noEgress: true, enableLlmScenarios: false }
+      : noEgress
+        ? { ...options.config, noEgress: true }
+        : options.config;
   const decisionLog: DecisionLogEntry[] = [];
   const progress = options.progressLog;
   const sessionId = randomUUID();
@@ -68,24 +81,32 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
     writeArtifacts,
     decisionMemory: decisionLog,
     telemetrySessionId: sessionId,
-    ...(options.telemetry !== undefined && { telemetry: options.telemetry }),
+    ...(effectiveTelemetry !== undefined && { telemetry: effectiveTelemetry }),
     ...(progress !== undefined && { progressLog: progress }),
   };
 
-  emitTelemetry(options.telemetry, 'scan.started', sessionId, {
+  emitTelemetry(effectiveTelemetry, 'scan.started', sessionId, {
     url: redactUrlForTelemetry(options.url),
-    maxPagesToScan: options.config.maxPagesToScan,
-    hasAuth: Boolean(options.config.auth),
+    maxPagesToScan: effectiveConfig.maxPagesToScan,
+    hasAuth: Boolean(effectiveConfig.auth),
   });
 
-  progress?.info(`Starting scan → ${options.url} maxPagesToScan=${options.config.maxPagesToScan}`);
+  progress?.info(`Starting scan → ${safeTargetUrl} maxPagesToScan=${effectiveConfig.maxPagesToScan}`);
 
-  if (options.config.auth?.type === 'storage-state') {
+  if (effectiveConfig.auth?.type === 'storage-state') {
     progress?.info('Validating provided storage state before crawl…');
     const validation = await validateStorageState(
       options.url,
-      options.config.auth.path,
-      options.config.timeoutMs
+      effectiveConfig.auth.path,
+      effectiveConfig.timeoutMs,
+      {
+        allowedRootDir: effectiveConfig.auth.allowedRootDir,
+        requireOwnerOnly: effectiveConfig.auth.requireOwnerOnly,
+        allowedOrigins: effectiveConfig.auth.allowedOrigins,
+        strictAllEntriesApproved: effectiveConfig.auth.strictAllEntriesApproved ?? true,
+        networkPolicy: effectiveConfig.networkPolicy,
+        readOnlyMode: effectiveConfig.readOnlyMode,
+      }
     );
 
     let targetOriginForTelemetry: string;
@@ -94,7 +115,7 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
     } catch {
       targetOriginForTelemetry = '[unparseable-target-url]';
     }
-    emitTelemetry(options.telemetry, 'auth.storage-state.validated', sessionId, {
+    emitTelemetry(effectiveTelemetry, 'auth.storage-state.validated', sessionId, {
       targetOrigin: targetOriginForTelemetry,
       valid: validation.valid,
       reasonCode: validation.reasonCode,
@@ -145,20 +166,20 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
 
       const gapAnalysis = await finalizeGapAnalysisFromDraft(
         draft,
-        options.config,
+        effectiveConfig,
         artifacts,
         costContext
       );
 
       const emptyAuthRoutes = RouteInventorySchema.parse({
         scannedAt: new Date().toISOString(),
-        baseUrl: options.url,
+        baseUrl: safeTargetUrl,
         routes: [],
         pagesSkipped: 0,
         budgetExceeded: false,
       });
 
-      await act(gapAnalysis, options.config, artifacts);
+      await act(gapAnalysis, effectiveConfig, artifacts);
 
       const blockedResult: AnalyzeResult = {
         status: 'blocked',
@@ -172,7 +193,7 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
         publicSurface: null,
       };
       logScanEnd(progress, blockedResult);
-      emitTelemetry(options.telemetry, 'scan.blocked', sessionId, {
+      emitTelemetry(effectiveTelemetry, 'scan.blocked', sessionId, {
         status: blockedResult.status,
         coverageScore: blockedResult.coverageScore,
         releaseConfidence: blockedResult.releaseConfidence,
@@ -185,20 +206,25 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
 
   let detectedAuth: DetectedAuth | undefined;
   let authWall = false;
-  if (!options.config.auth && !options.skipAuthDetection) {
-    detectedAuth = await detectAuth(options.url, options.config.timeoutMs, progress);
+  if (!effectiveConfig.auth && !options.skipAuthDetection) {
+    detectedAuth = await detectAuth(
+      options.url,
+      effectiveConfig.timeoutMs,
+      progress,
+      effectiveConfig.networkPolicy
+    );
     authWall = Boolean(detectedAuth.hasAuth);
     if (detectedAuth.hasAuth) {
-      emitTelemetry(options.telemetry, 'auth.detected', sessionId, {
+      emitTelemetry(effectiveTelemetry, 'auth.detected', sessionId, {
         authType: detectedAuth.type,
         hasAuth: true,
       });
     }
   }
 
-  const observed = await observe(options.url, options.repoPath, options.config, artifacts);
+  const observed = await observe(options.url, options.repoPath, effectiveConfig, artifacts);
 
-  if (authWall && !options.config.auth && detectedAuth) {
+  if (authWall && !effectiveConfig.auth && detectedAuth) {
     decisionLog.push({
       timestamp: new Date().toISOString(),
       phase: 'observe',
@@ -215,7 +241,7 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
     }
 
     const mode = observed.repo ? 'url-repo' : 'url-only';
-    const publicAnalysis = analyzeGaps(observed.routes, observed.repo, mode, options.config);
+    const publicAnalysis = analyzeGaps(observed.routes, observed.repo, mode, effectiveConfig);
     const publicSurface = PublicSurfaceSchema.parse(
       buildPublicSurface(observed.routes.routes, publicAnalysis.gaps)
     );
@@ -224,11 +250,15 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
     const authSurfaceGaps = await analyzeAuthSurfaceGaps(
       options.url,
       detectedAuth,
-      options.config.timeoutMs
+      effectiveConfig.timeoutMs,
+      {
+        readOnlyMode: effectiveConfig.readOnlyMode,
+        networkPolicy: effectiveConfig.networkPolicy,
+      }
     );
     const authBlockGap = buildAuthBlockGap(options.url);
     const qualityInputGaps = [...publicAnalysis.gaps, ...authSurfaceGaps];
-    const qualityScore = computeQualityScoreFromGaps(qualityInputGaps, options.config.scoringWeights);
+    const qualityScore = computeQualityScoreFromGaps(qualityInputGaps, effectiveConfig.scoringWeights);
     const draftRelease = status === 'blocked' ? null : qualityScore;
 
     const draft: GapAnalysisDraft = {
@@ -250,20 +280,20 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
 
     const gapAnalysis = await finalizeGapAnalysisFromDraft(
       draft,
-      options.config,
+      effectiveConfig,
       artifacts,
       costContext
     );
 
     const emptyAuthRoutes = RouteInventorySchema.parse({
       scannedAt: new Date().toISOString(),
-      baseUrl: options.url,
+      baseUrl: safeTargetUrl,
       routes: [],
       pagesSkipped: 0,
       budgetExceeded: false,
     });
 
-    await act(gapAnalysis, options.config, artifacts);
+    await act(gapAnalysis, effectiveConfig, artifacts);
 
     const result: AnalyzeResult = {
       status,
@@ -279,7 +309,7 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
     };
     logScanEnd(progress, result);
     emitTelemetry(
-      options.telemetry,
+      effectiveTelemetry,
       status === 'blocked' ? 'scan.blocked' : 'scan.completed',
       sessionId,
       {
@@ -292,18 +322,22 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
     return result;
   }
 
-  const analysis = await think(observed, options.config, artifacts);
-  await act(analysis, options.config, artifacts);
+  const analysis = await think(observed, effectiveConfig, artifacts);
+  await act(analysis, effectiveConfig, artifacts);
 
   const publicSurface = PublicSurfaceSchema.parse(
     buildPublicSurface(observed.routes.routes, analysis.gaps)
   );
   progress?.info(`Public surface crawl: ${publicSurface.pages.length} page(s) reachable pre-auth`);
 
+  const allNavFailed =
+    observed.routes.routes.length === 0 ||
+    observed.routes.routes.every((rt) => rt.statusCode === undefined);
+
   const result: AnalyzeResult = {
-    status: 'complete',
-    coverageScore: computeCoverageScore(observed.routes),
-    releaseConfidence: analysis.releaseConfidence,
+    status: allNavFailed ? 'blocked' : 'complete',
+    coverageScore: allNavFailed ? 0 : computeCoverageScore(observed.routes),
+    releaseConfidence: allNavFailed ? null : analysis.releaseConfidence,
     gaps: analysis.gaps,
     gapAnalysis: analysis,
     routeInventory: observed.routes,
@@ -313,7 +347,7 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
     publicSurface,
   };
   logScanEnd(progress, result);
-  emitTelemetry(options.telemetry, 'scan.completed', sessionId, {
+  emitTelemetry(effectiveTelemetry, allNavFailed ? 'scan.blocked' : 'scan.completed', sessionId, {
     status: result.status,
     coverageScore: result.coverageScore,
     releaseConfidence: result.releaseConfidence,

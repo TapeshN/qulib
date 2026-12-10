@@ -28,6 +28,18 @@ import {
   ProvenancePolicySchema,
   ProvenanceScoreSchema,
 } from '../../schemas/provenance.schema.js';
+import type { ConfidenceSubject } from '../../schemas/confidence.schema.js';
+import { verifyEvidenceReceipt } from '../../security/provenance-receipt.js';
+
+export interface ComputeProvenanceOptions {
+  /**
+   * When true (enforced on standalone MCP `qulib_score_provenance`), `high` (`witnessed`)
+   * grade is granted ONLY if `item.collector.receipt` passes HMAC-SHA256 verification
+   * against `(subject, tenant, collector, score, weight, collectedAt, evidence)`.
+   * Unreceipted or tampered caller metadata is downgraded to `low` (`claimed`).
+   */
+  requireReceipts?: boolean;
+}
 
 /** Numeric w_i ladder for provenance grades. */
 export const GRADE_WEIGHTS: Record<ProvenanceGrade, number> = {
@@ -193,9 +205,17 @@ function buildGradeRationale(
 function gradeSingleItem(
   item: EvidenceItem,
   policy: ProvenancePolicy,
-  referenceTime: string
+  referenceTime: string,
+  subject: ConfidenceSubject,
+  requireReceipts: boolean
 ): GradedEvidence {
-  const grade = gradeEvidenceItem(item);
+  const receiptValid = verifyEvidenceReceipt(item, subject);
+  let grade = receiptValid ? ('high' as const) : gradeEvidenceItem(item);
+  let downgradedSelfAttested = false;
+  if (requireReceipts && grade === 'high' && !receiptValid) {
+    grade = 'low';
+    downgradedSelfAttested = true;
+  }
   const ageSeconds = computeAgeSeconds(item.collectedAt, referenceTime);
   const freshnessFactor = computeFreshnessFactor(ageSeconds, policy);
   const stateClass = classifyState(grade, freshnessFactor);
@@ -212,7 +232,9 @@ function gradeSingleItem(
     ageSeconds,
     collectorTool: item.collector?.tool ?? '',
     inputRef: item.collector?.inputRef,
-    rationale: buildGradeRationale(item, grade, stateClass, freshnessFactor),
+    rationale: downgradedSelfAttested
+      ? `'${item.source}' self-attested without verifiable server execution receipt (collector=${item.collector?.tool ?? 'none'}) — downgraded to claimed.`
+      : buildGradeRationale(item, grade, stateClass, freshnessFactor),
   };
 }
 
@@ -353,12 +375,16 @@ function buildHonestyNotes(
  */
 export function computeProvenanceScore(
   input: ProvenanceInput,
-  referenceTime?: string
+  referenceTime?: string,
+  options?: ComputeProvenanceOptions
 ): ProvenanceScore {
   const policy = resolvePolicy(input.policy);
   const now = referenceTime ?? new Date().toISOString();
+  const requireReceipts = options?.requireReceipts === true;
 
-  const gradedEvidence = input.evidence.map((item) => gradeSingleItem(item, policy, now));
+  const gradedEvidence = input.evidence.map((item) =>
+    gradeSingleItem(item, policy, now, input.subject, requireReceipts)
+  );
   const { wsr, witnessedMass, claimedMass, staleMass } = computeWsrTotals(gradedEvidence);
 
   const shipGate =

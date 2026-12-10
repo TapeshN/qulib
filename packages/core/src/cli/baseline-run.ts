@@ -25,7 +25,6 @@
  * score-automation / scaffold / confidence convention).
  */
 import { resolve } from 'node:path';
-import { readFile } from 'node:fs/promises';
 import type { Command } from 'commander';
 import { z } from 'zod';
 import {
@@ -38,6 +37,7 @@ import type { BaselineSnapshot, BaselineDelta } from '../baseline/baseline.schem
 import { GapAnalysisSchema, type GapAnalysis } from '../schemas/gap-analysis.schema.js';
 import { analyzeApp } from '../analyze.js';
 import type { HarnessConfig } from '../schemas/config.schema.js';
+import { readBoundedRegularFile } from '../security/bounded-read.js';
 
 const UrlSchema = z.string().url();
 
@@ -74,7 +74,10 @@ export async function loadGapAnalysisFromReport(
   const abs = resolve(cwd, reportPath);
   let raw: string;
   try {
-    raw = await readFile(abs, 'utf8');
+    raw = await readBoundedRegularFile(abs, {
+      maxBytes: 10 * 1024 * 1024,
+      label: '--from-report file',
+    });
   } catch {
     throw new Error(`--from-report path could not be read: ${abs}`);
   }

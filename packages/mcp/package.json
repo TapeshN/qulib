@@ -1,8 +1,8 @@
 {
   "name": "@qulib/mcp",
-  "version": "0.14.1",
+  "version": "0.15.0",
   "mcpName": "io.github.tapeshn/qulib",
-  "description": "MCP server for Qulib \u2014 AI-callable release confidence. Seven tools: fused verdict, live-app scan, automation maturity, API coverage, test scaffold, and auth tools.",
+  "description": "MCP server for Qulib \u2014 AI-callable release confidence. Thirteen canonical tools: fused verdict, provenance grading, PR blast radius, live-app scan, automation maturity, API coverage, test scaffold, run diff, spec conformance, prompt-leakage check, decision scoring, and auth discovery.",
   "license": "MIT",
   "author": "Tapesh Nagarwal",
   "homepage": "https://github.com/TapeshN/qulib#readme",
@@ -28,15 +28,15 @@
     "README.md"
   ],
   "scripts": {
-    "build": "npm --prefix ../.. run build -w @qulib/core && tsc && chmod +x dist/index.js",
+    "build": "npm --prefix ../.. run build -w @qulib/core && rm -rf dist && tsc && chmod +x dist/index.js",
     "prepublishOnly": "npm run build",
     "dev": "tsx src/index.ts",
-    "test": "node --import tsx/esm --test src/__tests__/summarize-analyze-result.test.ts src/__tests__/analyze-app-mcp-payload.test.ts src/__tests__/score-confidence-mcp.test.ts src/__tests__/score-provenance-mcp.test.ts src/__tests__/naming-aliases.test.ts src/__tests__/diff.test.ts src/__tests__/rate-limit.test.ts src/__tests__/entitlements.test.ts src/__tests__/journey-input.test.ts"
+    "test": "node scripts/run-unit-tests.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0",
-    "@qulib/core": "0.14.0",
-    "zod": "^3.23.0"
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "@qulib/core": "0.15.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

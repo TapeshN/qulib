@@ -30,6 +30,13 @@ export async function think(
     detectPromptLeakage(route)
   );
 
+  const semanticSnapshots = observed.routes.routes
+    .filter((route) => route.semanticElements && route.semanticElements.length > 0)
+    .map((route) => ({
+      path: route.path,
+      elements: route.semanticElements!,
+    }));
+
   const draft = {
     analyzedAt: gapBlock.analyzedAt,
     mode: gapBlock.mode,
@@ -38,6 +45,7 @@ export async function think(
     coverageBudgetExceeded: gapBlock.coverageBudgetExceeded,
     coverageWarning: gapBlock.coverageWarning,
     gaps: [...gapBlock.gaps, ...promptLeakageGaps],
+    ...(semanticSnapshots.length > 0 ? { semanticSnapshots } : {}),
   };
 
   const partialAnalysis = GapAnalysisSchema.parse({

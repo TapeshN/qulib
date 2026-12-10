@@ -9,8 +9,9 @@
 // Today: all tools are equally trusted. Future: read-only tools (detect_auth, explore_auth)
 // vs. write-capable tools (analyze_app with writeArtifacts) should carry different trust levels.
 
+import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { isAbsolute, normalize, resolve } from 'node:path';
+import { isAbsolute, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -34,9 +35,24 @@ import {
   detectPromptLeakage,
   scoreBugReport,
   scoreDecisions,
+  loadDecisionForks,
   validateSpecConformance,
+  computeBlastRadius,
+  HttpUrlSchema,
+  isLoopbackUrl,
+  sanitizeUrlForOutput,
+  defaultMcpStorageStateRoot,
+  isOperatorNoEgressEnforced,
+  buildMcpBrowserNetworkPolicy,
+  parseAllowedFilesystemRootsEnv,
 } from '@qulib/core';
-import type { AnalyzeDiffResult, HarnessConfig, AnalyzeProgressSink, TelemetrySink } from '@qulib/core';
+import type {
+  AnalyzeDiffResult,
+  BlastRadiusResult,
+  HarnessConfig,
+  AnalyzeProgressSink,
+  TelemetrySink,
+} from '@qulib/core';
 import { RecipeIdSchema } from '@qulib/core';
 import { z } from 'zod';
 import { buildAnalyzeAppMcpPayload } from './analyze-app-mcp-payload.js';
@@ -45,6 +61,7 @@ import { log } from './logger.js';
 import { safeErrorDetail, toolError } from './tool-error.js';
 import { getJudgeRateLimiter, sessionKey } from './rate-limit.js';
 import {
+  TAP_TIER_ENV,
   buildEntitlementNotice,
   entitlementBlockedPayload,
   resolveEntitlementContext,
@@ -90,24 +107,40 @@ const mcpProgressLog: AnalyzeProgressSink = {
 // (LLM tool input vs internal harness contract), but the translation must stay 1:1.
 const FormLoginMcpAuthSchema = z.object({
   type: z.literal('form-login'),
-  loginUrl: z.string().url(),
-  username: z.string(),
-  password: z.string(),
-  usernameSelector: z.string(),
-  passwordSelector: z.string(),
-  submitSelector: z.string(),
-  successUrlContains: z.string().optional(),
+  loginUrl: HttpUrlSchema,
+  allowedAuthOrigins: z
+    .array(HttpUrlSchema)
+    .max(20)
+    .optional()
+    .describe('Explicitly approved separate identity-provider origins allowed to receive form credentials.'),
+  username: z.string().max(512),
+  password: z.string().max(1024),
+  usernameSelector: z.string().max(512),
+  passwordSelector: z.string().max(512),
+  submitSelector: z.string().max(512),
+  successUrlContains: z.string().max(512).optional(),
 });
 
 const StorageStateMcpAuthSchema = z.object({
   type: z.literal('storage-state'),
-  path: z.string().min(1),
+  path: z
+    .string()
+    .min(1)
+    .max(512)
+    .describe(
+      'Session handle or relative filename inside the authorized MCP session root (~/.qulib/sessions or QULIB_MCP_STORAGE_STATE_DIR).'
+    ),
+  allowedOrigins: z.array(HttpUrlSchema).max(20).optional(),
+});
+
+const LoopbackHttpUrlSchema = HttpUrlSchema.refine((u) => isLoopbackUrl(u), {
+  message: 'llmBaseUrl must be a loopback HTTP(S) URL (127.0.0.1, localhost, or ::1)',
 });
 
 const AnalyzeInputSchema = z.object({
-  url: z.string().url(),
+  url: HttpUrlSchema,
   maxPagesToScan: z.number().int().min(1).max(50).optional(),
-  timeoutMs: z.number().int().positive().optional(),
+  timeoutMs: z.number().int().positive().max(120000).optional(),
   auth: z.discriminatedUnion('type', [FormLoginMcpAuthSchema, StorageStateMcpAuthSchema]).optional(),
   includeFullReport: z.boolean().optional(),
   agentSummary: z
@@ -116,10 +149,20 @@ const AnalyzeInputSchema = z.object({
     .describe(
       'When true, return only the versioned agent-summary JSON ({ schemaVersion: 1, gate, coverageStatus, topRisks, recommendedNextChecks, honestyNotes, costSummary, deterministicFollowUps }). Use this for CI gates and orchestrators that need a single small payload to decide pass/warn/fail. Overrides includeFullReport.'
     ),
-  llmTokenBudget: z.number().int().positive().optional(),
-  llmMaxOutputTokensPerCall: z.number().int().positive().optional(),
+  llmTokenBudget: z.number().int().positive().max(32768).optional(),
+  llmMaxOutputTokensPerCall: z.number().int().positive().max(32768).optional(),
   testGenerationLimit: z.number().int().positive().max(50).optional(),
   enableLlmScenarios: z.boolean().optional(),
+  readOnlyMode: z
+    .boolean()
+    .optional()
+    .describe(
+      'Abort non-GET/HEAD/OPTIONS browser requests during exploration (default true). Setting false requires host operator QULIB_MCP_ALLOW_MUTATIONS=1.'
+    ),
+  noEgress: z.boolean().optional().describe('Enforce local-only execution (blocks cloud LLM calls and non-loopback endpoints; monotonic with host QULIB_NO_EGRESS).'),
+  llmProvider: z.enum(['anthropic', 'ollama']).optional().describe('LLM provider for scenario generation (anthropic | ollama).'),
+  llmModel: z.string().max(256).optional().describe('Optional LLM model override (e.g. qwen3.5:9b).'),
+  llmBaseUrl: LoopbackHttpUrlSchema.optional().describe('Optional loopback base URL for local Ollama.'),
 });
 
 const ScoreAutomationInputSchema = z.object({
@@ -130,6 +173,37 @@ const ScoreAutomationInputSchema = z.object({
     .describe('When true, includes all dimension detail. Default false returns top recommendations only.'),
 });
 
+function assertWithinConfiguredMcpRoots(absPath: string, label: string): void {
+  const allowedRoots = parseAllowedFilesystemRootsEnv();
+  if (!allowedRoots || allowedRoots.length === 0) return;
+
+  let canonicalTarget: string;
+  try {
+    canonicalTarget = realpathSync(absPath);
+  } catch {
+    canonicalTarget = resolve(absPath);
+  }
+
+  for (const root of allowedRoots) {
+    if (resolve(root) === '/') {
+      throw new Error('QULIB_MCP_ALLOWED_ROOTS must not contain filesystem root "/"');
+    }
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = realpathSync(root);
+    } catch {
+      continue;
+    }
+    if (canonicalRoot === '/') {
+      throw new Error('QULIB_MCP_ALLOWED_ROOTS must not resolve to filesystem root "/"');
+    }
+    if (canonicalTarget === canonicalRoot || canonicalTarget.startsWith(canonicalRoot + sep)) {
+      return;
+    }
+  }
+  throw new Error(`${label} must reside within configured QULIB_MCP_ALLOWED_ROOTS`);
+}
+
 function validateAbsoluteRepoPath(repoPath: string): string {
   const norm = normalize(repoPath.trim());
   if (!norm || norm === '.' || norm.includes('..')) {
@@ -138,7 +212,22 @@ function validateAbsoluteRepoPath(repoPath: string): string {
   if (!isAbsolute(norm)) {
     throw new Error('repoPath must be an absolute path on the MCP host');
   }
-  return resolve(norm);
+  const abs = resolve(norm);
+  assertWithinConfiguredMcpRoots(abs, 'repoPath');
+  return abs;
+}
+
+function willInvokeCloudLlm(opts: {
+  enabled: boolean;
+  noEgress?: boolean;
+  llmProvider?: string;
+  requireApiKey?: boolean;
+}): boolean {
+  if (!opts.enabled) return false;
+  if (isOperatorNoEgressEnforced() || opts.noEgress === true) return false;
+  if (opts.llmProvider === 'ollama') return false;
+  if (opts.requireApiKey !== false && !process.env.ANTHROPIC_API_KEY?.trim()) return false;
+  return true;
 }
 
 const mcpServer = new McpServer(
@@ -155,23 +244,22 @@ const mcpServer = new McpServer(
   }
 );
 
-if (!process.env.ANTHROPIC_API_KEY) {
+if (!process.env.ANTHROPIC_API_KEY && process.env.QULIB_NO_EGRESS !== '1' && !process.env.QULIB_OLLAMA_MODEL) {
   process.stderr.write(
     '[qulib] WARN  ANTHROPIC_API_KEY is not set.\n' +
-      '              LLM scenario generation will be skipped — only template scenarios will run.\n' +
-      '              Add your key to the env block in your MCP host config.\n' +
+      '              Cloud LLM scenario generation will be skipped — pass llmProvider="ollama" for local inference or run deterministic template checks.\n' +
       '              See: https://github.com/TapeshN/qulib#setup\n'
   );
 }
 
 const ExploreAuthToolInputSchema = z.object({
-  url: z.string().url().describe('Full URL of the deployed app or login page'),
-  timeoutMs: z.number().int().positive().optional().describe('Navigation timeout in milliseconds (default 20000)'),
+  url: HttpUrlSchema.describe('Full HTTP(S) URL of the deployed app or login page'),
+  timeoutMs: z.number().int().positive().max(120000).optional().describe('Navigation timeout in milliseconds (default 20000, max 120000)'),
 });
 
 const DetectAuthToolInputSchema = z.object({
-  url: z.string().url().describe('Full URL of the deployed app or login page'),
-  timeoutMs: z.number().int().positive().optional().describe('Page load timeout in milliseconds (default 15000)'),
+  url: HttpUrlSchema.describe('Full HTTP(S) URL of the deployed app or login page'),
+  timeoutMs: z.number().int().positive().max(120000).optional().describe('Page load timeout in milliseconds (default 15000, max 120000)'),
 });
 
 async function handleExploreAuth({
@@ -182,8 +270,8 @@ async function handleExploreAuth({
   timeoutMs?: number;
 }): Promise<{ content: [{ type: 'text'; text: string }] }> {
   try {
-    log.info(`explore_auth url=${url} timeoutMs=${timeoutMs ?? 20000}`);
-    const result = await exploreAuth(url, timeoutMs, mcpProgressLog);
+    log.info(`explore_auth url=${sanitizeUrlForOutput(url)} timeoutMs=${timeoutMs ?? 20000}`);
+    const result = await exploreAuth(url, timeoutMs, mcpProgressLog, buildMcpBrowserNetworkPolicy());
     log.info(`explore_auth done authRequired=${result.authRequired} paths=${result.authPaths.length}`);
     return {
       content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
@@ -224,8 +312,8 @@ async function handleDetectAuth({
   timeoutMs?: number;
 }): Promise<{ content: [{ type: 'text'; text: string }] }> {
   try {
-    log.info(`detect_auth url=${url} timeoutMs=${timeoutMs ?? 15000}`);
-    const result = await detectAuth(url, timeoutMs, mcpProgressLog);
+    log.info(`detect_auth url=${sanitizeUrlForOutput(url)} timeoutMs=${timeoutMs ?? 15000}`);
+    const result = await detectAuth(url, timeoutMs, mcpProgressLog, buildMcpBrowserNetworkPolicy());
     const providerSummary =
       result.oauthButtons.length > 0
         ? result.oauthButtons.map((b) => b.provider).join(', ')
@@ -264,21 +352,51 @@ mcpServer.registerTool(
   handleDetectAuth
 );
 
-type AnalyzeInput = {
-  url: string;
-  maxPagesToScan?: number;
-  timeoutMs?: number;
-  auth?: { type: 'form-login'; loginUrl: string; username: string; password: string; usernameSelector: string; passwordSelector: string; submitSelector: string; successUrlContains?: string } | { type: 'storage-state'; path: string };
-  includeFullReport?: boolean;
-  agentSummary?: boolean;
-  llmTokenBudget?: number;
-  llmMaxOutputTokensPerCall?: number;
-  testGenerationLimit?: number;
-  enableLlmScenarios?: boolean;
-};
+type AnalyzeInput = z.infer<typeof AnalyzeInputSchema>;
 
-async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type: 'text'; text: string }] }> {
+export async function handleAnalyzeApp(
+  input: AnalyzeInput,
+  extra?: { sessionId?: string }
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  let releaseConcurrency: (() => void) | null = null;
   try {
+    if (input.noEgress === false && isOperatorNoEgressEnforced()) {
+      return toolError(
+        'QULIB_POLICY_VIOLATION',
+        'Host operator policy QULIB_NO_EGRESS is active; per-request noEgress=false is not permitted.',
+        undefined
+      );
+    }
+    if (
+      input.readOnlyMode === false &&
+      process.env.QULIB_MCP_ALLOW_MUTATIONS !== '1' &&
+      process.env.QULIB_MCP_ALLOW_NON_READONLY !== '1'
+    ) {
+      return toolError(
+        'QULIB_POLICY_VIOLATION',
+        'MCP browser exploration enforces readOnlyMode=true by default; host operator must set QULIB_MCP_ALLOW_MUTATIONS=1 to permit readOnlyMode=false.',
+        undefined
+      );
+    }
+
+    if (
+      willInvokeCloudLlm({
+        enabled: input.enableLlmScenarios !== false,
+        noEgress: input.noEgress,
+        llmProvider: input.llmProvider,
+      })
+    ) {
+      const limited = enforceJudgeRateLimit('qulib_analyze_app', extra, 1);
+      if (limited) return limited;
+      releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
+      if (!releaseConcurrency) {
+        return toolError(
+          'QULIB_RATE_LIMITED',
+          'Maximum concurrent cloud LLM operations reached. Retry shortly.'
+        );
+      }
+    }
+
     const successIndicator =
       input.auth?.type === 'form-login' &&
       input.auth.successUrlContains !== undefined &&
@@ -291,6 +409,7 @@ async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type
         ? {
             type: 'form-login' as const,
             loginUrl: input.auth.loginUrl,
+            ...(input.auth.allowedAuthOrigins && { allowedAuthOrigins: input.auth.allowedAuthOrigins }),
             credentials: { username: input.auth.username, password: input.auth.password },
             selectors: {
               username: input.auth.usernameSelector,
@@ -300,7 +419,14 @@ async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type
             successIndicator,
           }
         : input.auth?.type === 'storage-state'
-          ? { type: 'storage-state' as const, path: input.auth.path }
+          ? {
+              type: 'storage-state' as const,
+              path: input.auth.path,
+              allowedRootDir: defaultMcpStorageStateRoot(),
+              requireOwnerOnly: true,
+              strictAllEntriesApproved: true,
+              ...(input.auth.allowedOrigins && { allowedOrigins: input.auth.allowedOrigins }),
+            }
           : undefined;
 
     const harnessConfig: HarnessConfig = {
@@ -313,13 +439,18 @@ async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type
       llmMaxOutputTokensPerCall: input.llmMaxOutputTokensPerCall,
       testGenerationLimit: input.testGenerationLimit ?? 5,
       enableLlmScenarios: input.enableLlmScenarios !== false,
-      readOnlyMode: true,
+      readOnlyMode: input.readOnlyMode ?? true,
       requireHumanReview: false,
       failOnConsoleError: false,
       explorer: 'playwright',
       defaultAdapter: 'playwright',
       adapters: ['playwright'],
+      networkPolicy: buildMcpBrowserNetworkPolicy(),
       ...(authConfig && { auth: authConfig }),
+      ...(input.noEgress !== undefined && { noEgress: input.noEgress }),
+      ...(input.llmProvider && { llmProvider: input.llmProvider }),
+      ...(input.llmModel && { llmModel: input.llmModel }),
+      ...(input.llmBaseUrl && { llmBaseUrl: input.llmBaseUrl }),
     };
 
     const result = await analyzeApp({
@@ -347,6 +478,8 @@ async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type
     const msg = err instanceof Error ? err.message : String(err);
     log.error(`analyze_app failed: ${msg}`);
     return toolError('QULIB_SCAN_FAILED', msg, safeErrorDetail(err));
+  } finally {
+    releaseConcurrency?.();
   }
 }
 
@@ -398,6 +531,8 @@ mcpServer.registerTool(
               topRecommendations: maturity.topRecommendations,
               repoPath: maturity.repoPath,
               computedAt: maturity.computedAt,
+              ...(maturity.truncated ? { truncated: maturity.truncated, omittedCount: maturity.omittedCount } : {}),
+              ...(maturity.scanWarnings ? { scanWarnings: maturity.scanWarnings } : {}),
             };
       return {
         content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
@@ -414,7 +549,7 @@ mcpServer.registerTool(
 );
 
 const ScaffoldTestsInputSchema = z.object({
-  url: z.string().url().describe('URL of the deployed web app to scaffold tests for'),
+  url: HttpUrlSchema.describe('HTTP(S) URL of the deployed web app to scaffold tests for'),
   framework: z
     .enum(['cypress-e2e', 'playwright'])
     .optional()
@@ -431,16 +566,20 @@ const ScaffoldTestsInputSchema = z.object({
     .optional()
     .describe(
       'Optional list of reusable test-pattern recipes to append to the scaffold. ' +
-        'Each recipe adds proven NQ-2/CaseLoom-derived scenarios: ' +
-        '"auth" = login/logout/protected-route flows; ' +
-        '"a11y" = heading/landmark/title accessibility checks; ' +
+        'Each recipe adds field-proven E2E scenarios: ' +
+        '"auth" = login/empty-submit/invalid-credentials/protected-route flows; ' +
+        '"a11y" = heading/landmark/title/unlabeled-image accessibility checks; ' +
         '"nav" = deep-link/browser-back/404 handling; ' +
-        '"seed" = data-seeding/state-reset helpers. ' +
+        '"seed" = POST data-seeding/state-reset helpers; ' +
+        '"forms" = special-character escaping and keyboard Enter submission; ' +
+        '"rbac" = anonymous admin UI and protected API 401/403/404 boundary guards; ' +
+        '"api-health" = liveness probe and unknown-route non-5xx resilience. ' +
         'Recipe scenarios are APPENDED to crawl-derived scenarios — they never replace them. ' +
         'Example: ["auth", "a11y"] adds 6 ready-to-run test scenarios.'
     ),
   journeys: z
-    .array(z.record(z.unknown()))
+    .array(z.record(z.string(), z.unknown()))
+    .max(25)
     .optional()
     .describe(
       'Optional list of pre-recorded user journeys to scaffold tests from INSTEAD of crawling the URL. ' +
@@ -455,13 +594,16 @@ const ScaffoldTestsInputSchema = z.object({
     ),
 });
 
-export async function handleScaffoldTests({
-  url,
-  framework,
-  maxPagesToScan,
-  recipes,
-  journeys,
-}: z.infer<typeof ScaffoldTestsInputSchema>): Promise<{ content: [{ type: 'text'; text: string }] }> {
+export async function handleScaffoldTests(
+  {
+    url,
+    framework,
+    maxPagesToScan,
+    recipes,
+    journeys,
+  }: z.infer<typeof ScaffoldTestsInputSchema>,
+  extra?: { sessionId?: string }
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
   const entitlementCtx = resolveEntitlementContext();
   if (!tierAllows(entitlementCtx.tier, 'scaffold_tests')) {
     const notice = buildEntitlementNotice(entitlementCtx, 'scaffold_tests');
@@ -482,15 +624,29 @@ export async function handleScaffoldTests({
     }
   }
 
+  let releaseConcurrency: (() => void) | null = null;
+  if (!journeyScenarios && willInvokeCloudLlm({ enabled: true })) {
+    const limited = enforceJudgeRateLimit('qulib_scaffold_tests', extra, 1);
+    if (limited) return limited;
+    releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
+    if (!releaseConcurrency) {
+      return toolError(
+        'QULIB_RATE_LIMITED',
+        'Maximum concurrent cloud LLM operations reached. Retry shortly.'
+      );
+    }
+  }
+
   try {
     const recipesLog = recipes && recipes.length > 0 ? ` recipes=[${recipes.join(',')}]` : '';
     const journeysLog = journeyScenarios ? ` journeys=${journeyScenarios.scenarios.length}` : '';
-    log.info(`qulib_scaffold_tests url=${url} framework=${framework ?? 'cypress-e2e'} maxPagesToScan=${maxPagesToScan ?? 10}${recipesLog}${journeysLog}`);
+    log.info(`qulib_scaffold_tests url=${sanitizeUrlForOutput(url)} framework=${framework ?? 'cypress-e2e'} maxPagesToScan=${maxPagesToScan ?? 10}${recipesLog}${journeysLog}`);
     const result = await scaffoldTests(url, {
       framework: framework ?? 'cypress-e2e',
       maxPagesToScan: maxPagesToScan ?? 10,
       progressLog: mcpProgressLog,
       telemetry: telemetrySink,
+      networkPolicy: buildMcpBrowserNetworkPolicy(),
       ...(recipes && recipes.length > 0 && { recipes }),
       ...(journeyScenarios && { scenarios: journeyScenarios.scenarios }),
     });
@@ -523,6 +679,8 @@ export async function handleScaffoldTests({
     const msg = err instanceof Error ? err.message : String(err);
     log.error(`qulib_scaffold_tests failed: ${msg}`);
     return toolError('QULIB_SCAFFOLD_FAILED', msg, safeErrorDetail(err));
+  } finally {
+    releaseConcurrency?.();
   }
 }
 
@@ -530,7 +688,7 @@ mcpServer.registerTool(
   'qulib_scaffold_tests',
   {
     description:
-      'Generate a ready-to-run test scaffold for a deployed web app. Crawls the URL, identifies quality gaps and user flows, then produces framework-specific test files plus the project config and package.json deps. Returns generatedTests (array of {filename, code, outputPath}) and projectConfig so an agent can write the files directly to a repo without any manual test-writing. Supported frameworks: cypress-e2e (default) and playwright — both fully implemented (real generated specs, project config, and dry-run TypeScript compile validation). Optionally pass recipes (e.g. ["auth","a11y"]) to append proven NQ-2/CaseLoom-derived test patterns for common flows — auth adds login/logout/protected-route tests, a11y adds heading/landmark/title checks, nav adds deep-link/404 tests, seed adds state-reset helpers. Optionally pass journeys — pre-recorded user flows (Chrome DevTools Recorder JSON exports, or already-shaped qulib scenarios) — to scaffold from those instead of crawling; format is auto-detected per entry.',
+      'Generate a ready-to-run test scaffold for a deployed web app. Crawls the URL, identifies quality gaps and user flows, then produces framework-specific test files plus the project config and package.json deps. Returns generatedTests (array of {filename, code, outputPath}) and projectConfig so an agent can write the files directly to a repo without any manual test-writing. Supported frameworks: cypress-e2e (default) and playwright — both fully implemented (real generated specs, project config, and dry-run TypeScript compile validation). Optionally pass recipes (e.g. ["auth","a11y"]) to append field-proven E2E test patterns for common flows — auth adds login/logout/protected-route tests, a11y adds heading/landmark/title checks, nav adds deep-link/404 tests, seed adds state-reset helpers. Optionally pass journeys — pre-recorded user flows (Chrome DevTools Recorder JSON exports, or already-shaped qulib scenarios) — to scaffold from those instead of crawling; format is auto-detected per entry.',
     inputSchema: ScaffoldTestsInputSchema,
   },
   handleScaffoldTests
@@ -578,6 +736,19 @@ mcpServer.registerTool(
         dimension: coverageResult.dimension,
         untestedHighSeverityCount: coverageResult.untestedHighSeverityCount,
         untestedMediumSeverityCount: coverageResult.untestedMediumSeverityCount,
+        ...(apiSurfaceResult.truncated || repo.truncated
+          ? {
+              truncated: true,
+              omittedCount: (apiSurfaceResult.omittedCount ?? 0) + (repo.omittedCount ?? 0),
+            }
+          : {}),
+        ...(apiSurfaceResult.scanWarnings || repo.scanWarnings
+          ? {
+              scanWarnings: [
+                ...new Set([...(apiSurfaceResult.scanWarnings ?? []), ...(repo.scanWarnings ?? [])]),
+              ],
+            }
+          : {}),
       };
 
       if (includeEndpointDetail === true) {
@@ -610,7 +781,7 @@ mcpServer.registerTool(
 // ---------------------------------------------------------------------------
 
 const ScoreConfidenceInputSchema = z.object({
-  url: z.string().url().optional().describe('URL of the deployed app to analyze (runs analyze_app if provided)'),
+  url: HttpUrlSchema.optional().describe('HTTP(S) URL of the deployed app to analyze (runs analyze_app if provided)'),
   repoPath: z
     .string()
     .optional()
@@ -652,6 +823,10 @@ const ScoreConfidenceInputSchema = z.object({
     })
     .optional()
     .describe('Provenance rubric policy overrides (WSR ship threshold, TTL decay)'),
+  diffRef: z
+    .string()
+    .optional()
+    .describe('Optional git diff ref (e.g. "origin/main" or "HEAD~1") to prioritize crawling PR-affected routes and verify blast-radius test coverage when repoPath is set'),
 });
 
 mcpServer.registerTool(
@@ -665,9 +840,10 @@ mcpServer.registerTool(
       'Returns the Release Confidence view. Pass includeViews.replay for the full provenance trace; includeViews.provenance for WSR grading.',
     inputSchema: ScoreConfidenceInputSchema,
   },
-  async ({ url, repoPath, includeViews, subject, changeTypes, provenancePolicy }) => {
+  async ({ url, repoPath, includeViews, subject, changeTypes, provenancePolicy, diffRef }) => {
     try {
-      const subjectRef = subject?.ref ?? url ?? repoPath ?? 'unknown';
+      const safeUrlRef = url ? sanitizeUrlForOutput(url) : undefined;
+      const subjectRef = subject?.ref ?? safeUrlRef ?? repoPath ?? 'unknown';
       const subjectKind = subject?.kind ?? (url && repoPath ? 'release' : url ? 'app' : 'repo');
       const tenantId = subject?.tenantId ?? 'default';
       const confidenceSubject = { kind: subjectKind, ref: subjectRef, tenantId };
@@ -676,9 +852,26 @@ mcpServer.registerTool(
       let analyzeResult: Awaited<ReturnType<typeof analyzeApp>> | undefined;
       let maturityResult: Awaited<ReturnType<typeof computeAutomationMaturity>> | undefined;
       let apiCoverageResult: Awaited<ReturnType<typeof computeApiCoverage>> | undefined;
+      let blastRadiusResult: BlastRadiusResult | undefined;
+
+      if (repoPath) {
+        const abs = validateAbsoluteRepoPath(repoPath);
+        log.info(`qulib_score_confidence: running qulib_score_automation + qulib_score_api repoPath=${abs}`);
+        const repo = await scanRepo(abs);
+        maturityResult = computeAutomationMaturity(repo);
+        const apiSurface = await discoverApiSurfaceWithRepo(abs, repo, { enableTier3: false });
+        apiCoverageResult = computeApiCoverage(repo, apiSurface);
+        if (diffRef) {
+          blastRadiusResult = await computeBlastRadius(abs, {
+            diffRef,
+            repoAnalysis: repo,
+            apiSurface,
+          });
+        }
+      }
 
       if (url) {
-        log.info(`qulib_score_confidence: running analyze_app url=${url}`);
+        log.info(`qulib_score_confidence: running analyze_app url=${sanitizeUrlForOutput(url)}`);
         const harnessConfig: HarnessConfig = {
           maxPagesToScan: 10,
           maxDepth: 3,
@@ -694,6 +887,10 @@ mcpServer.registerTool(
           explorer: 'playwright',
           defaultAdapter: 'playwright',
           adapters: ['playwright'],
+          networkPolicy: buildMcpBrowserNetworkPolicy(),
+          ...(blastRadiusResult && blastRadiusResult.affectedRoutes.length > 0
+            ? { priorityPaths: blastRadiusResult.affectedRoutes }
+            : {}),
         };
         analyzeResult = await analyzeApp({
           url,
@@ -704,20 +901,12 @@ mcpServer.registerTool(
         });
       }
 
-      if (repoPath) {
-        const abs = validateAbsoluteRepoPath(repoPath);
-        log.info(`qulib_score_confidence: running qulib_score_automation + qulib_score_api repoPath=${abs}`);
-        const repo = await scanRepo(abs);
-        maturityResult = computeAutomationMaturity(repo);
-        const apiSurface = await discoverApiSurfaceWithRepo(abs, repo, { enableTier3: false });
-        apiCoverageResult = computeApiCoverage(repo, apiSurface);
-      }
-
       // Build the evidence bundle from qulib's own collectors.
       const confidenceInput = buildConfidenceInputFromQulib({
         analyze: analyzeResult,
         maturity: maturityResult,
         apiCoverage: apiCoverageResult,
+        blastRadius: blastRadiusResult,
         subject: confidenceSubject,
       });
 
@@ -740,7 +929,8 @@ mcpServer.registerTool(
             policy: provenancePolicy as Parameters<typeof computeProvenanceScore>[0]['policy'],
             changeTypes,
           },
-          rc.computedAt
+          rc.computedAt,
+          { requireReceipts: true }
         );
       }
 
@@ -795,9 +985,10 @@ const ScoreProvenanceInputSchema = z.object({
         reason: z.string().optional(),
         collectedAt: z.string().datetime(),
         collector: z.object({
-          tool: z.string(),
-          inputRef: z.string().optional(),
+          tool: z.string().max(256),
+          inputRef: z.string().max(1024).optional(),
           durationMs: z.number().optional(),
+          receipt: z.string().max(256).optional(),
         }),
       })
     )
@@ -853,16 +1044,20 @@ mcpServer.registerTool(
         recommendations: item.recommendations ?? [],
       }));
 
-      const ps = computeProvenanceScore({
-        subject: {
-          kind: subject.kind,
-          ref: subject.ref,
-          tenantId: subject.tenantId ?? 'default',
+      const ps = computeProvenanceScore(
+        {
+          subject: {
+            kind: subject.kind,
+            ref: subject.ref,
+            tenantId: subject.tenantId ?? 'default',
+          },
+          evidence: normalizedEvidence,
+          changeTypes,
+          policy: policy as Parameters<typeof computeProvenanceScore>[0]['policy'],
         },
-        evidence: normalizedEvidence,
-        changeTypes,
-        policy: policy as Parameters<typeof computeProvenanceScore>[0]['policy'],
-      });
+        undefined,
+        { requireReceipts: true }
+      );
 
       log.info(
         `qulib_score_provenance done wsr=${ps.wsr ?? 'null'} shipGate=${ps.shipGate} ` +
@@ -875,7 +1070,7 @@ mcpServer.registerTool(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       log.error(`qulib_score_provenance failed: ${msg}`);
-      return toolError('QULIB_PROVENANCE_FAILED', msg, err instanceof Error ? err.stack : undefined);
+      return toolError('QULIB_PROVENANCE_FAILED', msg, safeErrorDetail(err));
     }
   }
 );
@@ -897,9 +1092,18 @@ export async function handleQulibDiff(input: {
   try {
     const fromPath = validateAbsoluteGapAnalysisPath(input.from);
     const toPath = validateAbsoluteGapAnalysisPath(input.to);
+    const allowedRoots = parseAllowedFilesystemRootsEnv();
     log.info(`qulib_diff from=${fromPath} to=${toPath}`);
-    const fromGap = await loadGapAnalysisFile(fromPath);
-    const toGap = await loadGapAnalysisFile(toPath);
+    const fromGap = await loadGapAnalysisFile(fromPath, process.cwd(), {
+      allowedRoots,
+      maxBytes: 10 * 1024 * 1024,
+      label: 'from report.json',
+    });
+    const toGap = await loadGapAnalysisFile(toPath, process.cwd(), {
+      allowedRoots,
+      maxBytes: 10 * 1024 * 1024,
+      label: 'to report.json',
+    });
     const result: AnalyzeDiffResult = analyzeRunDiff(fromGap, toGap, {
       fromLabel: input.labelFrom,
       toLabel: input.labelTo,
@@ -938,10 +1142,47 @@ mcpServer.registerTool(
   'qulib_diff',
   {
     description:
-      'Structured diff between two analyze outputs — added findings, resolved findings, severity changes, and a confidence delta.',
+      'Structured diff between two analyze outputs — added findings, resolved findings, severity changes, confidence delta, and semantic accessibility-tree attribution (separating selector/copy drift with self-healing selector patches from true structural removals).',
     inputSchema: QulibDiffInputSchema,
   },
   handleQulibDiff
+);
+
+const MapBlastRadiusInputSchema = z.object({
+  repoPath: z
+    .string()
+    .describe('Absolute path to the local git repository checkout'),
+  diffRef: z
+    .string()
+    .optional()
+    .describe('Git ref or range to diff against (default: "HEAD", e.g. "origin/main" or "HEAD~1")'),
+});
+
+mcpServer.registerTool(
+  'qulib_map_blast_radius',
+  {
+    description:
+      'Map a git diff through the repository reverse-import graph in <200ms to pinpoint exact affected UI routes, affected API endpoints, untested changed routes, and global-impact triggers (middleware, root layout, schema, dependencies) — so coding agents know exactly which URLs to crawl or scaffold.',
+    inputSchema: MapBlastRadiusInputSchema,
+  },
+  async ({ repoPath, diffRef }) => {
+    try {
+      const abs = validateAbsoluteRepoPath(repoPath);
+      const ref = diffRef ?? 'HEAD';
+      log.info(`qulib_map_blast_radius repoPath=${abs} diffRef=${ref}`);
+      const blastRadius = await computeBlastRadius(abs, { diffRef: ref });
+      return {
+        content: [{ type: 'text', text: JSON.stringify(blastRadius, null, 2) }],
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('repoPath must') || msg.includes('Invalid diffRef')) {
+        return toolError('QULIB_INPUT_INVALID', msg, undefined);
+      }
+      log.error(`qulib_map_blast_radius failed: ${msg}`);
+      return toolError('QULIB_BLAST_RADIUS_FAILED', msg, safeErrorDetail(err));
+    }
+  }
 );
 
 // ---------------------------------------------------------------------------
@@ -1019,15 +1260,16 @@ const SCORE_BUG_REPORT_DESCRIPTION =
  */
 function enforceJudgeRateLimit(
   toolName: string,
-  extra?: { sessionId?: string }
+  extra?: { sessionId?: string },
+  cost = 1
 ): { content: [{ type: 'text'; text: string }] } | null {
-  const decision = getJudgeRateLimiter().tryConsume(sessionKey(extra));
+  const decision = getJudgeRateLimiter().tryConsume(sessionKey(extra), cost);
   if (decision.allowed) return null;
   const retryAfterSec = Math.ceil(decision.retryAfterMs / 1000);
-  log.warn(`${toolName} rate-limited: limit=${decision.limit}/min retryAfterMs=${decision.retryAfterMs}`);
+  log.warn(`${toolName} rate-limited: cost=${cost} limit=${decision.limit}/min retryAfterMs=${decision.retryAfterMs}`);
   return toolError(
     'QULIB_RATE_LIMITED',
-    `Judge call rate limit exceeded (${decision.limit}/min). Retry in ${retryAfterSec}s.`
+    `Judge/LLM call rate limit exceeded (requested ${cost} call(s), limit ${decision.limit}/min). Retry in ${retryAfterSec}s.`
   );
 }
 
@@ -1035,8 +1277,15 @@ export async function handleScoreBugReport(
   input: z.infer<typeof ScoreBugReportInputSchema>,
   extra?: { sessionId?: string }
 ): Promise<{ content: [{ type: 'text'; text: string }] }> {
-  const limited = enforceJudgeRateLimit('qulib_score_bug_report', extra);
+  const limited = enforceJudgeRateLimit('qulib_score_bug_report', extra, 1);
   if (limited) return limited;
+  const releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
+  if (!releaseConcurrency) {
+    return toolError(
+      'QULIB_RATE_LIMITED',
+      'Maximum concurrent cloud LLM operations reached. Retry shortly.'
+    );
+  }
   try {
     log.info('qulib_score_bug_report scoring learner report');
     const result = await scoreBugReport(input);
@@ -1053,17 +1302,23 @@ export async function handleScoreBugReport(
     }
     log.error(`qulib_score_bug_report failed: ${msg}`);
     return toolError('QULIB_BUG_REPORT_SCORE_FAILED', msg, safeErrorDetail(err));
+  } finally {
+    releaseConcurrency();
   }
 }
 
-mcpServer.registerTool(
-  'qulib_score_bug_report',
-  {
-    description: SCORE_BUG_REPORT_DESCRIPTION,
-    inputSchema: ScoreBugReportInputSchema,
-  },
-  handleScoreBugReport
-);
+// Training/eval-only tool: hidden from the default OSS MCP surface unless
+// QULIB_ENABLE_EVAL_TOOLS=1 so agent context windows stay focused on release confidence.
+if (process.env.QULIB_ENABLE_EVAL_TOOLS === '1') {
+  mcpServer.registerTool(
+    'qulib_score_bug_report',
+    {
+      description: SCORE_BUG_REPORT_DESCRIPTION,
+      inputSchema: ScoreBugReportInputSchema,
+    },
+    handleScoreBugReport
+  );
+}
 
 const ScoreDecisionsInputSchema = z.object({
   forksPath: z
@@ -1080,11 +1335,42 @@ const ScoreDecisionsInputSchema = z.object({
 const SCORE_DECISIONS_DESCRIPTION =
   'Score whether an autonomous agent made the senior-correct call at pivotal decision forks (gate block/pass, stop/continue, escalate/proceed). Reads a JSONL forks file; returns per-fork decisionQuality (0–1), seniorCorrect, rationale, and aggregate means. Fork log text is untrusted — prompt-injection hardened when LLM refinement is enabled. forksPath is traversal-validated within QULIB_FORKS_ALLOWED_ROOT (default: process cwd). Read-only; no writes.';
 
+const MAX_MCP_DECISION_LLM_FORKS = 100;
+
+function resolveMatchingMcpAllowedRoot(absPath: string): { root: string; resolvedForksPath: string } | undefined {
+  if (process.env.QULIB_FORKS_ALLOWED_ROOT?.trim()) {
+    return undefined;
+  }
+  const allowedRoots = parseAllowedFilesystemRootsEnv();
+  if (!allowedRoots || allowedRoots.length === 0) return undefined;
+  let canonicalTarget: string;
+  try {
+    canonicalTarget = realpathSync(absPath);
+  } catch {
+    canonicalTarget = resolve(absPath);
+  }
+  for (const root of allowedRoots) {
+    const rawRoot = resolve(root);
+    if (absPath === rawRoot || absPath.startsWith(rawRoot + sep)) {
+      return { root: rawRoot, resolvedForksPath: absPath };
+    }
+    try {
+      const canonicalRoot = realpathSync(rawRoot);
+      if (canonicalTarget === canonicalRoot || canonicalTarget.startsWith(canonicalRoot + sep)) {
+        return { root: canonicalRoot, resolvedForksPath: canonicalTarget };
+      }
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
 export async function handleScoreDecisions(
   input: z.infer<typeof ScoreDecisionsInputSchema>,
   extra?: { sessionId?: string }
 ): Promise<{ content: [{ type: 'text'; text: string }] }> {
-  const limited = enforceJudgeRateLimit('qulib_score_decisions', extra);
+  const limited = enforceJudgeRateLimit('qulib_score_decisions', extra, 1);
   if (limited) return limited;
 
   const entitlementCtx = resolveEntitlementContext();
@@ -1096,16 +1382,57 @@ export async function handleScoreDecisions(
     log.warn(`qulib_score_decisions entitlement-shallow tier=${entitlementCtx.tier}`);
   }
 
+  let releaseConcurrency: (() => void) | null = null;
   try {
     const norm = normalize(input.forksPath.trim());
     if (!isAbsolute(norm)) {
       throw new Error('forksPath must be an absolute path on the MCP host');
     }
-    log.info(`qulib_score_decisions forksPath=${resolve(norm)} enableLlmJudge=${enableLlmJudge ?? false}`);
-    const result = await scoreDecisions({
-      forksPath: resolve(norm),
-      enableLlmJudge,
-    });
+    const absForks = resolve(norm);
+    assertWithinConfiguredMcpRoots(absForks, 'forksPath');
+
+    const mcpMatch = resolveMatchingMcpAllowedRoot(absForks);
+    const effectiveForksPath = mcpMatch?.resolvedForksPath ?? absForks;
+    const mcpRootOverride = mcpMatch?.root;
+    const forks = await loadDecisionForks(effectiveForksPath, mcpRootOverride);
+
+    if (
+      willInvokeCloudLlm({
+        enabled: enableLlmJudge === true,
+        requireApiKey: false,
+      })
+    ) {
+      if (forks.length > MAX_MCP_DECISION_LLM_FORKS) {
+        throw new Error(
+          `forks file exceeds maximum LLM-judged fork count (${MAX_MCP_DECISION_LLM_FORKS}); split the file or run deterministic scoring.`
+        );
+      }
+      const extraCalls = Math.max(0, forks.length - 1);
+      if (extraCalls > 0) {
+        const batchLimited = enforceJudgeRateLimit('qulib_score_decisions', extra, extraCalls);
+        if (batchLimited) return batchLimited;
+      }
+      releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
+      if (!releaseConcurrency) {
+        return toolError(
+          'QULIB_RATE_LIMITED',
+          'Maximum concurrent cloud LLM operations reached. Retry shortly.'
+        );
+      }
+    }
+
+    log.info(`qulib_score_decisions forksPath=${effectiveForksPath} enableLlmJudge=${enableLlmJudge ?? false}`);
+    const result = await scoreDecisions(
+      {
+        forksPath: effectiveForksPath,
+        enableLlmJudge,
+      },
+      {
+        allowedRoot: mcpRootOverride,
+        forks,
+        maxLlmForks: MAX_MCP_DECISION_LLM_FORKS,
+      }
+    );
     log.info(
       `qulib_score_decisions done count=${result.aggregate.count} mean=${result.aggregate.meanDecisionQuality}`
     );
@@ -1117,11 +1444,13 @@ export async function handleScoreDecisions(
     const msg = err instanceof Error ? err.message : String(err);
     if (
       msg.includes('forksPath must') ||
+      msg.includes('QULIB_MCP_ALLOWED_ROOTS') ||
       msg.includes('allowed root') ||
       msg.includes('traversal') ||
       msg.includes('not valid JSON') ||
       msg.includes('exceeds maximum') ||
-      msg.includes('does not exist or is not accessible')
+      msg.includes('does not exist or is not accessible') ||
+      msg.includes('Security violation:')
     ) {
       // Known user-input errors: return the message only, never a stack trace
       // (a Node stack discloses the server's absolute filesystem paths).
@@ -1129,6 +1458,8 @@ export async function handleScoreDecisions(
     }
     log.error(`qulib_score_decisions failed: ${msg}`);
     return toolError('QULIB_DECISION_SCORE_FAILED', msg, safeErrorDetail(err));
+  } finally {
+    releaseConcurrency?.();
   }
 }
 
@@ -1172,10 +1503,14 @@ const ValidateSpecInputSchema = z.object({
     .boolean()
     .optional()
     .describe(
-      'When true and ANTHROPIC_API_KEY is set, grade each requirement with the pinned LLM judge. ' +
+      'When true and ANTHROPIC_API_KEY is set (or llmProvider="ollama"), grade each requirement with the LLM judge. ' +
       'Default false: all requirements return conforms=unknown and verdict=insufficient-evidence ' +
       '(honesty — never fabricates without the judge).'
     ),
+  noEgress: z.boolean().optional().describe('Enforce local-only execution (pair with llmProvider="ollama"; monotonic with host QULIB_NO_EGRESS).'),
+  llmProvider: z.enum(['anthropic', 'ollama']).optional().describe('Optional LLM judge provider (anthropic | ollama).'),
+  llmModel: z.string().max(256).optional().describe('Optional LLM judge model override (e.g. qwen3.5:9b).'),
+  llmBaseUrl: LoopbackHttpUrlSchema.optional().describe('Optional loopback base URL for local Ollama judge.'),
 });
 
 const VALIDATE_SPEC_DESCRIPTION =
@@ -1187,8 +1522,16 @@ const VALIDATE_SPEC_DESCRIPTION =
   'Requirement text and observed summary are UNTRUSTED — prompt-injection hardened. Read-only; no network egress beyond the pinned judge.';
 
 export async function handleValidateSpec(
-  input: z.infer<typeof ValidateSpecInputSchema>
+  input: z.infer<typeof ValidateSpecInputSchema>,
+  extra?: { sessionId?: string }
 ): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  if (input.noEgress === false && isOperatorNoEgressEnforced()) {
+    return toolError(
+      'QULIB_POLICY_VIOLATION',
+      'Host operator policy QULIB_NO_EGRESS is active; per-request noEgress=false is not permitted.',
+      undefined
+    );
+  }
   const entitlementCtx = resolveEntitlementContext();
   let entitlementNotice: ReturnType<typeof buildEntitlementNotice> | undefined;
   let effectiveInput = input;
@@ -1198,11 +1541,37 @@ export async function handleValidateSpec(
     log.warn(`qulib_validate_spec entitlement-shallow tier=${entitlementCtx.tier}`);
   }
 
+  let releaseConcurrency: (() => void) | null = null;
+  if (
+    willInvokeCloudLlm({
+      enabled: effectiveInput.enableLlmJudge === true,
+      noEgress: effectiveInput.noEgress,
+      llmProvider: effectiveInput.llmProvider,
+      requireApiKey: false,
+    })
+  ) {
+    const projectedCalls = Math.max(1, effectiveInput.requirements.length);
+    const limited = enforceJudgeRateLimit('qulib_validate_spec', extra, projectedCalls);
+    if (limited) return limited;
+    releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
+    if (!releaseConcurrency) {
+      return toolError(
+        'QULIB_RATE_LIMITED',
+        'Maximum concurrent cloud LLM operations reached. Retry shortly.'
+      );
+    }
+  }
+
   try {
     log.info(
       `qulib_validate_spec requirements=${effectiveInput.requirements.length} enableLlmJudge=${effectiveInput.enableLlmJudge ?? false}`
     );
-    const result = await validateSpecConformance(effectiveInput);
+    const result = await validateSpecConformance(effectiveInput, {
+      llmProvider: effectiveInput.llmProvider,
+      llmModel: effectiveInput.llmModel,
+      llmBaseUrl: effectiveInput.llmBaseUrl,
+      noEgress: effectiveInput.noEgress,
+    });
     log.info(
       `qulib_validate_spec done verdict=${result.verdict} conformanceRate=${result.conformanceRate} unmet=${result.unmet.length}`
     );
@@ -1226,6 +1595,8 @@ export async function handleValidateSpec(
     // in the client-visible detail (it discloses server filesystem paths).
     log.error(`qulib_validate_spec failed: ${err instanceof Error ? err.stack : msg}`);
     return toolError('QULIB_VALIDATE_SPEC_FAILED', msg, undefined);
+  } finally {
+    releaseConcurrency?.();
   }
 }
 
@@ -1239,6 +1610,11 @@ mcpServer.registerTool(
 );
 
 async function startMcpServer(): Promise<void> {
+  // Local OSS stdio contract: unlock all tools by default unless running in hosted
+  // gateway mode (QULIB_HOSTED_MODE=1) or when an explicit TAP_TIER is set.
+  if (!process.env[TAP_TIER_ENV] && process.env.QULIB_HOSTED_MODE !== '1') {
+    process.env[TAP_TIER_ENV] = 'enterprise';
+  }
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
 }

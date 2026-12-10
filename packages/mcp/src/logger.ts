@@ -1,3 +1,5 @@
+import { redactSecretsInText } from '@qulib/core';
+
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
@@ -12,7 +14,7 @@ function isDebugEnabled(): boolean {
 }
 
 function emit(level: 'INFO' | 'WARN' | 'ERROR' | 'DEBUG', message: string): void {
-  process.stderr.write(`[qulib ${wallTime()}] ${level}  ${message}\n`);
+  process.stderr.write(`[qulib ${wallTime()}] ${level}  ${redactSecretsInText(message)}\n`);
 }
 
 export const log = {

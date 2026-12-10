@@ -21,9 +21,9 @@
  *                        'insufficient-evidence' does NOT trigger this gate.
  */
 
-import { readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { Command } from 'commander';
+import { readBoundedRegularFile } from '../security/bounded-read.js';
 import { validateSpecConformance } from '../tools/scoring/spec-conformance.js';
 import { anthropicKeyPresent, noteLlmFallback } from './llm-fallback-note.js';
 import type {
@@ -54,43 +54,22 @@ function parseSpecFileContent(content: string): SpecRequirement[] {
   return requirements;
 }
 
-/** Validate that the spec path is a regular file of sane size. */
-async function validateSpecPath(specPath: string): Promise<string> {
+/** Read and validate that the spec path is a regular bounded file. */
+async function readValidatedSpecFile(specPath: string): Promise<string> {
   const abs = resolve(specPath.trim());
-  let s: Awaited<ReturnType<typeof stat>>;
-  try {
-    s = await stat(abs);
-  } catch {
-    throw new Error(`--spec file does not exist or is not accessible: ${abs}`);
-  }
-  if (!s.isFile()) {
-    throw new Error(`--spec must be a regular file: ${abs}`);
-  }
-  if (s.size > MAX_SPEC_FILE_BYTES) {
-    throw new Error(`--spec file exceeds maximum size (${MAX_SPEC_FILE_BYTES} bytes): ${abs}`);
-  }
-  return abs;
+  return readBoundedRegularFile(abs, {
+    maxBytes: MAX_SPEC_FILE_BYTES,
+    label: '--spec file',
+  });
 }
 
 /** Build a concise text summary from a qulib analyze report.json. */
 async function summarizeReportFile(reportPath: string): Promise<string> {
   const abs = resolve(reportPath.trim());
-  let s: Awaited<ReturnType<typeof stat>>;
-  try {
-    s = await stat(abs);
-  } catch {
-    throw new Error(`--report file does not exist or is not accessible: ${abs}`);
-  }
-  if (!s.isFile()) {
-    throw new Error(`--report must be a regular file: ${abs}`);
-  }
-  // Size cap BEFORE the read — a Zod cap on observed.summary fires too late
-  // (after an unbounded readFile + JSON.parse). Matches the --spec guard.
-  if (s.size > MAX_REPORT_FILE_BYTES) {
-    throw new Error(`--report file exceeds maximum size (${MAX_REPORT_FILE_BYTES} bytes): ${abs}`);
-  }
-
-  const raw = await readFile(abs, 'utf8');
+  const raw = await readBoundedRegularFile(abs, {
+    maxBytes: MAX_REPORT_FILE_BYTES,
+    label: '--report file',
+  });
   let report: Record<string, unknown>;
   try {
     report = JSON.parse(raw) as Record<string, unknown>;
@@ -185,11 +164,19 @@ export function registerSpecValidateCommand(program: Command): void {
     .option('--url <url>', 'URL of the deployed app to analyze (runs analyzeApp internally)')
     .option('--report <file>', 'Path to an existing qulib analyze report.json to use as observed summary')
     .option('--json', 'Emit the full SpecConformanceResult as JSON to stdout', false)
-    .option('--enable-llm-judge', 'Enable the LLM judge (requires ANTHROPIC_API_KEY)', false)
+    .option('--enable-llm-judge', 'Enable the LLM judge (requires ANTHROPIC_API_KEY or --llm-provider ollama)', false)
+    .option('--no-egress', 'Enforce local-only execution (blocks cloud LLM calls; pair with --llm-provider ollama)')
+    .option('--llm-provider <provider>', 'LLM provider for judge grading (anthropic | ollama)')
+    .option('--llm-model <model>', 'Override LLM judge model identifier (e.g. qwen3.5:9b)')
+    .option('--llm-base-url <url>', 'Loopback base URL for local Ollama judge (default http://127.0.0.1:11434)')
     .option(
       '--fail-on-violation',
-      'Exit code 1 when verdict is "violates" or "partial". ' +
-      '"insufficient-evidence" does not trigger this gate.',
+      'Fail-closed CI gate: exit 0 ONLY when verdict is "conforms", exit 1 on "violates"/"partial", and exit 2 on "insufficient-evidence" (unless --allow-insufficient-evidence is set).',
+      false
+    )
+    .option(
+      '--allow-insufficient-evidence',
+      'Explicit advisory opt-in: allow "insufficient-evidence" to exit 0 (GATE: ADVISORY-SKIP) under --fail-on-violation.',
       false
     )
     .action(
@@ -199,7 +186,13 @@ export function registerSpecValidateCommand(program: Command): void {
         report?: string;
         json: boolean;
         enableLlmJudge: boolean;
+        egress?: boolean;
+        noEgress?: boolean;
+        llmProvider?: string;
+        llmModel?: string;
+        llmBaseUrl?: string;
         failOnViolation: boolean;
+        allowInsufficientEvidence: boolean;
       }) => {
         if (!options.url && !options.report) {
           throw new Error('qulib validate requires --report or --url to provide the observed app summary.');
@@ -207,10 +200,13 @@ export function registerSpecValidateCommand(program: Command): void {
         if (options.url && options.report) {
           throw new Error('qulib validate requires exactly one of --url or --report, not both.');
         }
+        if (options.llmProvider && options.llmProvider !== 'anthropic' && options.llmProvider !== 'ollama') {
+          throw new Error(`--llm-provider must be 'anthropic' or 'ollama' (got "${options.llmProvider}")`);
+        }
+        const noEgressFlag = options.egress === false || options.noEgress === true;
 
         // Validate + read spec file.
-        const specAbs = await validateSpecPath(options.spec);
-        const specContent = await readFile(specAbs, 'utf8');
+        const specContent = await readValidatedSpecFile(options.spec);
         const requirements = parseSpecFileContent(specContent);
 
         if (requirements.length === 0) {
@@ -233,15 +229,22 @@ export function registerSpecValidateCommand(program: Command): void {
             observed: { url: options.url, summary: observedSummary },
             enableLlmJudge: options.enableLlmJudge,
           },
-          {}
+          {
+            llmProvider: options.llmProvider as 'anthropic' | 'ollama' | undefined,
+            llmModel: options.llmModel,
+            llmBaseUrl: options.llmBaseUrl,
+            noEgress: noEgressFlag,
+          }
         );
 
         // Honest fallback note: warn (stderr → JSON-safe) iff the LLM judge was
-        // requested with a key present but every requirement came back deterministic.
+        // requested with a key/provider present but every requirement came back deterministic.
         const llmFellBack =
           result.requirements.length > 0 &&
           result.requirements.every((r) => r.scoringPath === 'deterministic-fallback');
-        noteLlmFallback(Boolean(options.enableLlmJudge) && anthropicKeyPresent(), llmFellBack);
+        const providerConfigured =
+          options.llmProvider === 'ollama' ? true : !noEgressFlag && anthropicKeyPresent();
+        noteLlmFallback(Boolean(options.enableLlmJudge) && providerConfigured, llmFellBack);
 
         if (options.json) {
           console.log(JSON.stringify(result, null, 2));
@@ -249,23 +252,36 @@ export function registerSpecValidateCommand(program: Command): void {
           console.log(formatValidateReport(result, specRef));
         }
 
-        // Gate: only 'violates' and 'partial' trigger --fail-on-violation.
-        // 'insufficient-evidence' is NOT a violation — it means we couldn't grade.
-        if (options.failOnViolation && (result.verdict === 'violates' || result.verdict === 'partial')) {
-          const reason = `verdict '${result.verdict}' — ${result.unmet.length} unmet requirement(s): ${result.unmet.join(', ')}`;
-          const gateLine = `GATE: FAIL — ${reason}`;
-          if (options.json) {
-            process.stderr.write(gateLine + '\n');
+        // Three-state fail-closed gate:
+        // - 'conforms'              -> GATE: PASS (exit 0)
+        // - 'violates' | 'partial'  -> GATE: FAIL (exit 1)
+        // - 'insufficient-evidence' -> GATE: UNKNOWN (exit 2) unless --allow-insufficient-evidence is passed
+        if (options.failOnViolation) {
+          const emitGateLine = (line: string) => {
+            if (options.json) {
+              process.stderr.write(line + '\n');
+            } else {
+              console.log(line);
+            }
+          };
+
+          if (result.verdict === 'violates' || result.verdict === 'partial') {
+            const reason = `verdict '${result.verdict}' — ${result.unmet.length} unmet requirement(s): ${result.unmet.join(', ')}`;
+            emitGateLine(`GATE: FAIL — ${reason}`);
+            process.exitCode = 1;
+          } else if (result.verdict === 'insufficient-evidence') {
+            if (options.allowInsufficientEvidence) {
+              emitGateLine(
+                `GATE: ADVISORY-SKIP — verdict 'insufficient-evidence' (explicitly allowed via --allow-insufficient-evidence)`
+              );
+            } else {
+              emitGateLine(
+                `GATE: UNKNOWN — verdict 'insufficient-evidence' (cannot pass gate without corroborated conformance evidence)`
+              );
+              process.exitCode = 2;
+            }
           } else {
-            console.log(gateLine);
-          }
-          process.exitCode = 1;
-        } else if (options.failOnViolation) {
-          const gateLine = `GATE: PASS — verdict '${result.verdict}'`;
-          if (options.json) {
-            process.stderr.write(gateLine + '\n');
-          } else {
-            console.log(gateLine);
+            emitGateLine(`GATE: PASS — verdict '${result.verdict}'`);
           }
         }
       }

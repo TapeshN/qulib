@@ -6,7 +6,7 @@ describe("Smoke login flow @smoke @regression", () => {
     cy.visit("/login");
     cy.get('body').should('be.visible');
     cy.get("aria/Email").type("reader@example.test");
-    cy.get("aria/Password").type("correct-horse-battery");
+    cy.get("aria/Password").type("{{}{{}REDACTED_CREDENTIAL}}");
     cy.get("aria/Sign in").click();
     cy.get("aria/Dashboard").should('be.visible');
   });

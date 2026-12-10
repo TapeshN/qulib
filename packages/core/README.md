@@ -24,14 +24,16 @@ Qulib supports three auth modes: anonymous (default), form-login, and storage-st
 
 ### Form login
 
-If your app uses a simple username/password form:
+If your app uses a simple username/password form, store credentials in an owner-only (`chmod 600`) JSON file so primary passwords never appear in shell history or process arguments:
 
 ```bash
+install -m 600 /dev/null ~/.qulib/app-creds.json
+# Populate {"username":"you@example.com","password":"..."} in ~/.qulib/app-creds.json
+
 qulib analyze --url https://app.example.com \
   --auth-form-login \
   --login-url https://app.example.com/login \
-  --username you@example.com \
-  --password "..." \
+  --auth-credentials-file ~/.qulib/app-creds.json \
   --username-selector "input[name=email]" \
   --password-selector "input[name=password]" \
   --submit-selector "button[type=submit]"
@@ -58,7 +60,7 @@ qulib auth login --base-url https://notquality.com \
   --out ~/.qulib/nq-state.json
 ```
 
-The JSON file must map **field `name`** values from `authOptions` to secrets, e.g. `{"username":"…","password":"…","hidden.datasource":"…"}`. Prefer **`--credentials-file`** over **`--credentials`** so values are not stored in shell history.
+The owner-only (`chmod 600`) JSON file must map **field `name`** values from `authOptions` to secrets, e.g. `{"username":"…","password":"…","hidden.datasource":"…"}`. Inline `--credentials` on `argv` is intentionally disabled so secrets never enter shell history or process inspection.
 
 Then analyze with the saved session:
 
@@ -436,7 +438,7 @@ Default file: **`qulib.config.ts`** in this package directory (or pass **`--conf
 
 Optional `auth` for authenticated scanning — see commented example in `qulib.config.ts`. For local credentials, use a separate file (e.g. `qulib.test-auth.config.ts`, gitignored at the repo root) and point `--config` at it.
 
-Use the same **hostname** for `--url` as your app’s canonical host when you can. The crawler treats **`www` and apex** (e.g. `example.com` and `www.example.com`) as the same site for internal link discovery, so hydration and redirects still queue in-site URLs.
+Use the same **origin** (scheme, exact hostname, and port) for `--url` as your app’s canonical host. Internal link discovery enforces strict full-origin equality (`u.origin === base.origin`) so cross-subdomain or cross-scheme links are never crawled implicitly.
 
 ## Scripts (from `packages/core`)
 
@@ -539,12 +541,17 @@ A minimal structural snapshot looks like:
 
 | Tool | When to use | Key input |
 |---|---|---|
-| **`qulib_score_confidence`** | **Flagship.** Fused verdict (ship/caution/hold/block) from all collectors | `url` and/or `repoPath`, optional `includeViews.replay` |
-| `qulib_analyze_app` | Live-app QA scan: release confidence + gaps + a11y | `url`, optional `auth`, optional LLM knobs |
+| **`qulib_score_confidence`** | **Flagship.** Fused verdict (ship/caution/hold/block) from all collectors | `url` and/or `repoPath`, optional `diffRef`, `includeViews.replay` |
+| **`qulib_score_provenance`** | Cryptographic receipt-verified evidence provenance grading | `evidence[]`, `subject`, `changeType` |
+| **`qulib_map_blast_radius`** | Map a `git diff` to affected UI routes, APIs, and untested changed routes | absolute `repoPath`, optional `diffRef`, `changedFiles` |
+| `qulib_analyze_app` | Live-app QA scan: release confidence + gaps + a11y + layout geometry + stateful UI | `url`, optional `auth`, optional `readOnlyMode`, optional LLM knobs |
 | `qulib_score_automation` | Score local repo test-automation maturity | absolute `repoPath`, optional `includeFullDimensions` |
 | `qulib_score_api` | Discover API endpoints and score their test coverage | absolute `repoPath`, optional `enableTier3`, `includeEndpointDetail` |
 | `qulib_scaffold_tests` | Generate a Cypress or Playwright scaffold from a live URL, or from pre-recorded journeys instead of crawling (`cypress-e2e` and `playwright` both fully implemented) | `url`, optional `framework`, `maxPagesToScan`, `recipes`, `journeys` (Chrome DevTools Recorder exports or NeutralScenarios — format auto-detected) |
-| **`qulib_score_bug_report`** | LLM-as-judge of a learner bug report vs planted-bug target | `report` (title, description, steps, severity), `target` (description, type, severity, expectedBehavior) |
+| **`qulib_diff`** | Structured diff between two `analyze_app` reports | `from`, `to` |
+| **`qulib_validate_spec`** | Spec-grounded conformance grading against PRD requirements | `requirements[]`, `observed`, optional `enableLlmJudge` |
+| **`qulib_detect_prompt_leakage`** | Detect accidentally exposed AI system prompts on a page surface | `path`, `bodySnippet`, optional `headers` |
+| **`qulib_score_bug_report`** *(opt-in: `QULIB_ENABLE_EVAL_TOOLS=1`)* | LLM-as-judge of a learner bug report vs planted-bug target | `report` (title, description, steps, severity), `target` (description, type, severity, expectedBehavior) |
 | **`qulib_score_decisions`** | Pivotal-decision evaluation at agent forks | absolute `forksPath` (JSONL), optional `enableLlmJudge` |
 | `qulib_explore_auth` | Deeper auth-path discovery on unfamiliar apps | `url`, optional `timeoutMs` |
 | `qulib_detect_auth` | Fast single-pass auth pattern guess | `url`, optional `timeoutMs` |

@@ -62,7 +62,7 @@ export const ConfidencePolicySchema = z.object({
    * Per-source weight overrides. When provided, these replace the scorer's default weights
    * for the named sources; unmentioned sources keep their defaults.
    */
-  weights: z.record(EvidenceSourceKindSchema, z.number().min(0).max(1)).optional(),
+  weights: z.partialRecord(EvidenceSourceKindSchema, z.number().min(0).max(1)).optional(),
 });
 export type ConfidencePolicy = z.infer<typeof ConfidencePolicySchema>;
 
@@ -106,6 +106,7 @@ export const EvidenceItemSchema = z.object({
     tool: z.string(),
     inputRef: z.string().optional(),
     durationMs: z.number().optional(),
+    receipt: z.string().max(256).optional(),
     cost: z
       .object({
         inputTokens: z.number(),

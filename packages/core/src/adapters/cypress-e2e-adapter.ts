@@ -7,12 +7,15 @@ import {
   escapeCypressType,
 } from './cypress-special-keys.js';
 import { sanitizeForComment } from './comment-safety.js';
+import { isSafeScenarioNetworkTarget } from '../security/scenario-sanitizer.js';
 
 function slugify(title: string): string {
-  return title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '');
+  return (
+    title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'scenario'
+  );
 }
 
 function renderStep(step: TestStep): string {
@@ -20,8 +23,13 @@ function renderStep(step: TestStep): string {
   const v = step.value != null ? JSON.stringify(step.value) : null;
 
   switch (step.action) {
-    case 'navigate':
-      return `    cy.visit(${JSON.stringify(step.target ?? step.value ?? '/')});`;
+    case 'navigate': {
+      const navTarget = step.target ?? step.value ?? '/';
+      if (!isSafeScenarioNetworkTarget(navTarget)) {
+        return `    // QUARANTINED unsafe external/non-relative navigate target: ${sanitizeForComment(navTarget)}`;
+      }
+      return `    cy.visit(${JSON.stringify(navTarget)});`;
+    }
     case 'click':
       return t ? `    cy.get(${t}).click();` : `    // click: ${sanitizeForComment(step.description)}`;
     // FINDING 1 (round-6 STRUCTURAL fix): this is the COMMON path — any
@@ -147,8 +155,13 @@ function renderStep(step: TestStep): string {
         : `    // assert-count: ${sanitizeForComment(step.description)}`;
     case 'wait':
       return `    cy.wait(${parseInt(step.value ?? '1000', 10)});`;
-    case 'api-call':
-      return `    cy.request(${JSON.stringify(step.target ?? step.value ?? '/')}).its('status').should('eq', 200);`;
+    case 'api-call': {
+      const apiTarget = step.target ?? step.value ?? '/';
+      if (!isSafeScenarioNetworkTarget(apiTarget)) {
+        return `    // QUARANTINED unsafe external/non-relative api-call target: ${sanitizeForComment(apiTarget)}`;
+      }
+      return `    cy.request(${JSON.stringify(apiTarget)}).its('status').should('eq', 200);`;
+    }
     default:
       return `    // TODO: ${sanitizeForComment(step.description)}`;
   }
@@ -160,17 +173,68 @@ function renderStep(step: TestStep): string {
  */
 function renderRecipeStep(step: TestStep, scenario: NeutralScenario): string | null {
   const tags = scenario.tags ?? [];
+  const isRecipe = tags.some((tag) => tag.startsWith('recipe-'));
+  if (!isRecipe) return null;
+
+  const t = step.target != null ? JSON.stringify(step.target) : null;
+  const isMultiSelector = Boolean(step.target && step.target.includes(','));
+
   // a11y recipe: title assertion — cy.title() instead of cy.get('title')
   if (tags.includes('recipe-a11y') && step.action === 'assert-text' && step.target === 'title') {
     return `    cy.title().should('not.be.empty');`;
   }
-  // a11y recipe: nav count using proper Cypress assertion
-  if (tags.includes('recipe-a11y') && step.action === 'assert-count') {
-    const t = step.target != null ? JSON.stringify(step.target) : null;
-    if (t) {
-      return `    cy.get(${t}).its('length').should('be.gte', ${parseInt(step.value ?? '1', 10)});`;
+
+  // Exact zero-count guard (e.g. img:not([alt]) === 0 or forbidden admin controls === 0) vs >= N
+  if (step.action === 'assert-count' && t) {
+    const expectedCount = parseInt(step.value ?? '1', 10);
+    if (expectedCount === 0) {
+      return `    cy.get(${t}).should('have.length', 0);`;
+    }
+    if (tags.includes('recipe-a11y')) {
+      return `    cy.get(${t}).its('length').should('be.gte', ${expectedCount});`;
     }
   }
+
+  // nav recipe: real browser history back traversal + pathname check
+  if (tags.includes('recipe-nav') && step.action === 'wait' && step.target === 'history:back') {
+    const expectedRoot = JSON.stringify(step.value ?? '/');
+    return `    cy.go('back');\n    cy.location('pathname').should('eq', ${expectedRoot});`;
+  }
+
+  // seed / rbac / api-health: method-aware and status-aware cy.request assertions
+  if (step.action === 'api-call') {
+    const rawTarget = step.target ?? '/';
+    if (!isSafeScenarioNetworkTarget(rawTarget)) {
+      return `    // QUARANTINED unsafe external/non-relative api-call target: ${sanitizeForComment(rawTarget)}`;
+    }
+    const urlLit = JSON.stringify(rawTarget);
+    if (step.value === 'POST') {
+      return `    cy.request({ method: 'POST', url: ${urlLit}, failOnStatusCode: false }).its('status').should('be.oneOf', [200, 201, 204]);`;
+    }
+    if (step.value === 'EXPECT_AUTH_DENIED') {
+      return `    cy.request({ method: 'GET', url: ${urlLit}, failOnStatusCode: false }).its('status').should('be.oneOf', [401, 403, 404]);`;
+    }
+    if (step.value === 'EXPECT_NO_5XX') {
+      return `    cy.request({ method: 'GET', url: ${urlLit}, failOnStatusCode: false }).its('status').should('be.lt', 500);`;
+    }
+  }
+
+  // Resilient comma-separated fallback chains: scope single-element interactions with .first()
+  if (isMultiSelector && t) {
+    if (step.action === 'click') {
+      return `    cy.get(${t}).first().click();`;
+    }
+    if (step.action === 'type' && step.value != null) {
+      return `    cy.get(${t}).first().type(${JSON.stringify(escapeCypressType(step.value))});`;
+    }
+    if (step.action === 'key-press' && step.value && isCypressTypeableKey(step.value)) {
+      return `    cy.get(${t}).first().type(${JSON.stringify(toCypressTypeToken(step.value))});`;
+    }
+    if (step.action === 'assert-visible') {
+      return `    cy.get(${t}).first().should('be.visible');`;
+    }
+  }
+
   return null;
 }
 

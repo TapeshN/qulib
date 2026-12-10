@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.tapeshn/qulib",
-  "description": "AI-callable release confidence for MCP clients. Seven tools: a fused should-we-ship verdict, live-app scan, automation-maturity score, API coverage, test scaffold, and auth detection/exploration. Bring-your-own-key; runs locally, no data egress.",
+  "description": "AI-callable release confidence for MCP clients. Thirteen canonical tools: fused ship/caution/hold/block verdict, cryptographic provenance grading, PR blast radius, live-app scan, automation maturity, API coverage, test scaffold, run diff, spec conformance, prompt-leakage check, decision scoring, and auth discovery.",
   "repository": {
     "url": "https://github.com/TapeshN/qulib",
     "source": "github"
   },
-  "version": "0.14.1",
+  "version": "0.15.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@qulib/mcp",
-      "version": "0.14.1",
+      "version": "0.15.0",
       "transport": {
         "type": "stdio"
       }

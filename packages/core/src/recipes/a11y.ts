@@ -1,11 +1,11 @@
 /**
  * a11y recipe — accessibility assertion patterns.
  *
- * Lifted from the PROVEN NQ-2 Playwright a11y suite and qulib's own axe-core
+ * Derived from field-proven Playwright accessibility suites and qulib's own axe-core
  * integration in src/phases/accessibility.ts. Real patterns re-derived from
  * first principles.
  *
- * NQ-2 Playwright a11y reference patterns:
+ * Playwright a11y reference patterns:
  *   - import AxeBuilder from '@axe-core/playwright'
  *   - const results = await new AxeBuilder({ page }).analyze()
  *   - expect(violations.filter(v => v.impact === 'serious' || v.impact === 'critical')).toHaveLength(0)
@@ -66,7 +66,7 @@ export function buildA11yScenarios(config: RecipeConfig = {}): NeutralScenario[]
       recommendations: [
         {
           adapter: 'playwright',
-          reason: 'Landmark + heading assertions with Playwright locator — real NQ-2 pattern',
+          reason: 'Landmark + heading assertions with Playwright locator — field-proven a11y pattern',
           confidence: 'high',
         },
         {
@@ -136,6 +136,36 @@ export function buildA11yScenarios(config: RecipeConfig = {}): NeutralScenario[]
         {
           adapter: 'cypress-e2e',
           reason: 'cy.title().should("not.be.empty") — smoke a11y gate',
+          confidence: 'high',
+        },
+      ],
+      sourceGapIds: ['recipe-a11y'],
+    },
+    {
+      id: 'recipe-a11y-unlabeled-images-guard',
+      title: 'Rendered images carry alt attributes (no unlabeled img elements)',
+      description:
+        'Every visible <img> element carries an explicit alt attribute (descriptive or empty decorative alt="") so screen readers never read raw file URLs',
+      targetPath: '/',
+      steps: [
+        { action: 'navigate', target: '/', description: 'Open the root page' },
+        {
+          action: 'assert-count',
+          target: 'img:not([alt])',
+          value: '0',
+          description: 'Zero images are missing an alt attribute',
+        },
+      ],
+      tags: ['a11y', 'images', 'recipe-a11y'],
+      recommendations: [
+        {
+          adapter: 'playwright',
+          reason: 'Asserts zero img:not([alt]) elements in DOM (WCAG 1.1.1)',
+          confidence: 'high',
+        },
+        {
+          adapter: 'cypress-e2e',
+          reason: 'Asserts zero img:not([alt]) elements in DOM (WCAG 1.1.1)',
           confidence: 'high',
         },
       ],

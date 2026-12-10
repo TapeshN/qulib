@@ -1,9 +1,10 @@
-import { readFile, writeFile, mkdir } from 'fs/promises';
+import { readFile, lstat } from 'fs/promises';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { DecisionLogEntrySchema } from '../schemas/decision-log.schema.js';
 import type { DecisionLogEntry } from '../schemas/decision-log.schema.js';
 import { resolveScanStateBaseDir } from './state-manager.js';
+import { safeWriteFileWithinRoot } from '../security/safe-write.js';
 
 export type LogDecisionOptions = {
   persist?: boolean;
@@ -38,10 +39,12 @@ export async function logDecision(entry: DecisionLogEntry, options?: LogDecision
       return;
     }
 
-    await mkdir(stateDir, { recursive: true });
-
     let log: DecisionLogEntry[] = [];
     if (existsSync(logFile)) {
+      const existingStat = await lstat(logFile).catch(() => null);
+      if (existingStat?.isSymbolicLink()) {
+        throw new Error(`Security violation: refusing to read or overwrite symlinked decision log ${logFile}`);
+      }
       try {
         const raw = await readFile(logFile, 'utf8');
         const parsed = JSON.parse(raw) as unknown;
@@ -68,7 +71,7 @@ export async function logDecision(entry: DecisionLogEntry, options?: LogDecision
     }
 
     log.push(validation.data);
-    await writeFile(logFile, JSON.stringify(log, null, 2), 'utf8');
+    await safeWriteFileWithinRoot(stateDir, 'decision-log.json', JSON.stringify(log, null, 2));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.warn(`Failed to log decision entry to ${logFile}: ${message}`);

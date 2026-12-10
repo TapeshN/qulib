@@ -1,54 +1,34 @@
 /**
- * auth recipe — login / logout / protected-route patterns.
+ * auth recipe — login, empty-submit guard, invalid-credentials, protected-route redirect.
  *
- * Lifted from the PROVEN NQ-2 Playwright specs and CaseLoom Cypress specs.
- * These are REAL selector patterns and assertion patterns used in those test
- * suites, re-derived from first principles (not copy-pasted).
- *
- * NQ-2 Playwright reference patterns:
- *   - page.goto('/login')
- *   - page.locator('[data-testid=login-email]').fill(email)
- *   - page.locator('[data-testid=login-password]').fill(password)
- *   - page.locator('[data-testid=login-submit]').click()
- *   - expect(page.locator('[data-testid=dashboard-root]')).toBeVisible()
- *   - expect(page.locator('[data-testid=login-error]')).toContainText('Invalid')
- *
- * CaseLoom Cypress reference patterns:
- *   - cy.visit('/login')
- *   - cy.get('[data-testid=login-email]').type(email)
- *   - cy.get('[data-testid=login-password]').type(password)
- *   - cy.get('[data-testid=login-submit]').click()
- *   - cy.get('[data-testid=dashboard-root]').should('be.visible')
- *   - cy.get('[data-testid=login-error]').should('contain.text', 'Invalid')
+ * Uses resilient multi-selector fallback chains (data-testid -> semantic type/name/autocomplete -> ARIA role)
+ * so generated Cypress and Playwright specs work out-of-the-box across real web apps while remaining
+ * 100% overridable via RecipeConfig.
  */
 import type { NeutralScenario } from '../schemas/gap-analysis.schema.js';
 import type { RecipeConfig } from '../schemas/recipe.schema.js';
 
-/** Defaults from the proven NQ-2 data-testid convention. */
 const DEFAULTS = {
   loginUrl: '/login',
-  usernameSelector: '[data-testid=login-email]',
-  passwordSelector: '[data-testid=login-password]',
-  submitSelector: '[data-testid=login-submit]',
-  successSelector: '[data-testid=dashboard-root]',
+  protectedRoute: '/dashboard',
+  usernameSelector:
+    '[data-testid=login-email], [data-testid=email], input[type="email"], input[name="email"], input[autocomplete="username"]',
+  passwordSelector:
+    '[data-testid=login-password], [data-testid=password], input[type="password"], input[name="password"]',
+  submitSelector:
+    '[data-testid=login-submit], button[type="submit"], input[type="submit"]',
+  errorSelector:
+    '[data-testid=login-error], [role="alert"], [aria-live="assertive"], [aria-live="polite"]',
+  successSelector: '[data-testid=dashboard-root], main, [role="main"]',
 };
 
-/**
- * Generate NeutralScenarios for the auth recipe.
- *
- * Returns 3 scenarios:
- *   1. Happy-path login → lands on dashboard (smoke gate)
- *   2. Invalid-credentials → inline error message shown (negative gate)
- *   3. Protected route redirects unauthenticated users to login (security gate)
- *
- * All selectors come from the proven NQ-2/CaseLoom patterns and are overridable
- * via RecipeConfig, so the recipe works for any form-login app.
- */
 export function buildAuthScenarios(config: RecipeConfig = {}): NeutralScenario[] {
   const loginUrl = config.loginUrl ?? DEFAULTS.loginUrl;
+  const protectedRoute = config.protectedRoute ?? DEFAULTS.protectedRoute;
   const usernameSelector = config.usernameSelector ?? DEFAULTS.usernameSelector;
   const passwordSelector = config.passwordSelector ?? DEFAULTS.passwordSelector;
   const submitSelector = config.submitSelector ?? DEFAULTS.submitSelector;
+  const errorSelector = config.errorSelector ?? DEFAULTS.errorSelector;
   const successSelector = config.successSelector ?? DEFAULTS.successSelector;
 
   return [
@@ -86,12 +66,12 @@ export function buildAuthScenarios(config: RecipeConfig = {}): NeutralScenario[]
       recommendations: [
         {
           adapter: 'cypress-e2e',
-          reason: 'Proven NQ-2 / CaseLoom pattern — cy.get + type/click/should',
+          reason: 'Field-proven E2E pattern — resilient selector chain + type/click/should',
           confidence: 'high',
         },
         {
           adapter: 'playwright',
-          reason: 'Proven NQ-2 pattern — page.locator + fill/click/expect',
+          reason: 'Field-proven E2E pattern — locator.first() + fill/click/expect',
           confidence: 'high',
         },
       ],
@@ -100,7 +80,7 @@ export function buildAuthScenarios(config: RecipeConfig = {}): NeutralScenario[]
     {
       id: 'recipe-auth-invalid-credentials',
       title: 'Invalid credentials show an inline error',
-      description: 'Submitting wrong credentials stays on the login page and shows an error message',
+      description: 'Submitting wrong credentials stays on the login page and surfaces an alert or error banner',
       targetPath: loginUrl,
       steps: [
         { action: 'navigate', target: loginUrl, description: 'Open the login page' },
@@ -122,27 +102,64 @@ export function buildAuthScenarios(config: RecipeConfig = {}): NeutralScenario[]
           description: 'Submit with wrong credentials',
         },
         {
-          action: 'assert-text',
-          target: '[data-testid=login-error]',
-          value: 'Invalid',
-          description: 'Inline error message is shown',
+          action: 'assert-visible',
+          target: errorSelector,
+          description: 'Accessible alert or inline error indicator is visible',
         },
         {
           action: 'assert-visible',
           target: submitSelector,
-          description: 'Still on the login page (submit button visible)',
+          description: 'User remains on the login page (submit control still present)',
         },
       ],
       tags: ['auth', 'negative', 'recipe-auth'],
       recommendations: [
         {
           adapter: 'cypress-e2e',
-          reason: 'Proven NQ-2 negative path — assert-text on error element',
+          reason: 'Field-proven negative path — resilient error/role=alert visibility check',
           confidence: 'high',
         },
         {
           adapter: 'playwright',
-          reason: 'Proven NQ-2 negative path — toContainText on error element',
+          reason: 'Field-proven negative path — resilient error/role=alert visibility check',
+          confidence: 'high',
+        },
+      ],
+      sourceGapIds: ['recipe-auth'],
+    },
+    {
+      id: 'recipe-auth-empty-submit-guard',
+      title: 'Empty login submission does not bypass authentication',
+      description: 'Clicking submit with blank credentials keeps the user on the login form without granting session access',
+      targetPath: loginUrl,
+      steps: [
+        { action: 'navigate', target: loginUrl, description: 'Open the login page' },
+        {
+          action: 'click',
+          target: submitSelector,
+          description: 'Attempt submission without entering credentials',
+        },
+        {
+          action: 'assert-visible',
+          target: usernameSelector,
+          description: 'Username input remains visible on the login gate',
+        },
+        {
+          action: 'assert-visible',
+          target: passwordSelector,
+          description: 'Password input remains visible on the login gate',
+        },
+      ],
+      tags: ['auth', 'validation', 'negative', 'recipe-auth'],
+      recommendations: [
+        {
+          adapter: 'cypress-e2e',
+          reason: 'Verifies client/server empty-credential guard blocks progression',
+          confidence: 'high',
+        },
+        {
+          adapter: 'playwright',
+          reason: 'Verifies client/server empty-credential guard blocks progression',
           confidence: 'high',
         },
       ],
@@ -153,17 +170,17 @@ export function buildAuthScenarios(config: RecipeConfig = {}): NeutralScenario[]
       title: 'Unauthenticated access to a protected route redirects to login',
       description:
         'Visiting a protected route without a session redirects to the login page — authentication guard is wired',
-      targetPath: '/dashboard',
+      targetPath: protectedRoute,
       steps: [
         {
           action: 'navigate',
-          target: '/dashboard',
-          description: 'Navigate directly to a protected route',
+          target: protectedRoute,
+          description: 'Navigate directly to a protected route without credentials',
         },
         {
           action: 'assert-visible',
           target: submitSelector,
-          description: 'Login form submit button is visible — we were redirected to login',
+          description: 'Login form submit control is visible after auth guard redirect',
         },
       ],
       tags: ['auth', 'security', 'recipe-auth'],

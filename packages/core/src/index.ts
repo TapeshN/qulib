@@ -13,6 +13,9 @@ export type {
   BaselineSnapshot,
   BaselineDeltaItem,
   BaselineDelta,
+  SuggestedSelectorPatch,
+  SemanticDriftItem,
+  SemanticDriftSummary,
 } from './baseline/baseline.schema.js';
 export { toAgentSummary } from './agent-summary.js';
 export type {
@@ -36,6 +39,26 @@ export type {
 export { exploreAuth } from './tools/auth/explore.js';
 export { addUserProvider, removeUserProvider, listUserProviders } from './tools/auth/custom-providers.js';
 export { scanRepo } from './tools/repo/scan.js';
+export {
+  computeBlastRadius,
+  validateGitDiffRef,
+  resolveGitChangedFiles,
+} from './tools/repo/blast-radius.js';
+export type {
+  ComputeBlastRadiusOptions,
+  ResolveGitChangedFilesOptions,
+} from './tools/repo/blast-radius.js';
+export { auditPageLayoutGeometry } from './tools/explorers/layout-geometry.js';
+export {
+  explorePageStatefulUi,
+  isSafeNonDestructiveLabel,
+  DESTRUCTIVE_OR_MUTATING_VERB_RE,
+} from './tools/explorers/stateful-interactions.js';
+export type { StatefulExploreResult, StatefulCandidate } from './tools/explorers/stateful-interactions.js';
+export {
+  capturePageSemanticElements,
+  attributeSemanticDrift,
+} from './tools/scoring/semantic-drift.js';
 export { discoverApiSurface, discoverApiSurfaceWithRepo } from './tools/repo/api-surface.js';
 export type { ApiSurface, DiscoveredEndpoint, DiscoverApiSurfaceOptions } from './tools/repo/api-surface.js';
 export { computeAutomationMaturity } from './tools/scoring/automation-maturity.js';
@@ -67,13 +90,28 @@ export type { ScoreDecisionsOptions } from './tools/scoring/score-decisions.js';
 export { validateSpecConformance } from './tools/scoring/spec-conformance.js';
 export type { ValidateSpecConformanceOptions } from './tools/scoring/spec-conformance.js';
 export type { ApiCoverageResult, ApiEndpointCoverage } from './tools/scoring/api-coverage.js';
-export { scaffoldTests } from './scaffold-tests.js';
+export {
+  scaffoldTests,
+  buildDiscoveredRouteSmokeScenarios,
+  MAX_SCAFFOLD_SCENARIOS,
+  MAX_SCAFFOLD_GENERATED_CODE_BYTES,
+} from './scaffold-tests.js';
 export type { ScaffoldOptions, ScaffoldResult, ProjectConfig } from './scaffold-tests.js';
-export { expandRecipes, buildAuthScenarios, buildA11yScenarios, buildNavScenarios, buildSeedScenarios } from './recipes/index.js';
+export {
+  expandRecipes,
+  buildAuthScenarios,
+  buildA11yScenarios,
+  buildNavScenarios,
+  buildSeedScenarios,
+  buildFormsScenarios,
+  buildRbacScenarios,
+  buildApiHealthScenarios,
+} from './recipes/index.js';
 export {
   importRecorderFlow,
   isRecorderFlow,
   pickResilientSelector,
+  RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER,
 } from './tools/journeys/recorder-import.js';
 export type { RecorderImportResult, ResilientSelector, SelectorRank } from './tools/journeys/recorder-import.js';
 export {
@@ -105,7 +143,15 @@ export {
 } from './schemas/journey-health.schema.js';
 export { NeutralScenarioSchema } from './schemas/gap-analysis.schema.js';
 export type { NeutralScenario, TestStep } from './schemas/gap-analysis.schema.js';
-export { createProvider } from './llm/provider-registry.js';
+export { createProvider, isNoEgressActive } from './llm/provider-registry.js';
+export {
+  OllamaProvider,
+  DEFAULT_OLLAMA_BASE_URL,
+  DEFAULT_OLLAMA_MODEL,
+  isLoopbackUrl,
+  assertLoopbackBaseUrl,
+} from './llm/providers/ollama.js';
+export type { OllamaProviderOptions } from './llm/providers/ollama.js';
 export { resolveMaxOutputTokensPerLlmCall } from './schemas/config.schema.js';
 export { resolveScanStateBaseDir, resolveReportDir } from './harness/state-manager.js';
 export type { AnalyzeOptions, AnalyzeResult, AnalyzeStatus } from './analyze.js';
@@ -149,8 +195,16 @@ export type {
   ScoredDecisionFork,
   DecisionFork,
   ScoreDecisionsInput,
+  LayoutViolationKind,
+  LayoutViewport,
+  LayoutViolation,
+  NoOpControl,
+  SemanticElementNode,
+  RouteSemanticSnapshot,
+  BlastRadiusApiItem,
+  BlastRadiusResult,
 } from './schemas/index.js';
-export { RecipeIdSchema } from './schemas/index.js';
+export { RecipeIdSchema, BlastRadiusResultSchema } from './schemas/index.js';
 // P3 — Confidence Layer exports
 export { computeReleaseConfidence } from './tools/scoring/confidence.js';
 export {
@@ -205,3 +259,56 @@ export {
   ProvenanceInputSchema,
   PROVENANCE_RUBRIC_VERSION,
 } from './schemas/index.js';
+export { isOperatorNoEgressEnforced } from './llm/provider-registry.js';
+export {
+  HttpUrlSchema,
+  assertHttpUrl,
+  sanitizeUrlForOutput,
+  sanitizeHeadersForRetention,
+  redactSecretsInText,
+  resolveApprovedAuthOrigins,
+  assertApprovedAuthOrigin,
+} from './security/url-safety.js';
+export { safeWriteFileWithinRoot } from './security/safe-write.js';
+export type { SafeWriteOptions } from './security/safe-write.js';
+export {
+  defaultMcpStorageStateRoot,
+  resolveAuthorizedStorageStatePath,
+  loadAuthorizedStorageState,
+  inspectAndFilterStorageState,
+  filterAndSaveStorageState,
+  storageStateMatchesApprovedTargets,
+} from './security/storage-state-guard.js';
+export type {
+  ValidateStorageStateFileOptions,
+  RawPlaywrightStorageState,
+  StorageStateCookie,
+  StorageStateOriginEntry,
+} from './security/storage-state-guard.js';
+export {
+  assertAllowedBrowserTargetUrl,
+  buildMcpBrowserNetworkPolicy,
+  installContextSecurityFirewall,
+  isPrivateOrReservedIp,
+  isCloudMetadataIpOrHost,
+  parseAllowedOriginsEnv,
+} from './security/network-policy.js';
+export type { BrowserNetworkPolicy } from './security/network-policy.js';
+export {
+  readBoundedRegularFile,
+  parseAllowedFilesystemRootsEnv,
+  DEFAULT_MAX_ARTIFACT_FILE_BYTES,
+} from './security/bounded-read.js';
+export type { BoundedReadOptions } from './security/bounded-read.js';
+export {
+  isSafeScenarioNetworkTarget,
+  sanitizeGeneratedScenario,
+} from './security/scenario-sanitizer.js';
+export {
+  issueEvidenceReceipt,
+  attachEvidenceReceipt,
+  verifyEvidenceReceipt,
+} from './security/provenance-receipt.js';
+export { RepoScanBudgetTracker, DEFAULT_REPO_SCAN_BUDGETS } from './tools/repo/bounded-fs.js';
+export type { RepoScanBudgetOptions } from './tools/repo/bounded-fs.js';
+export type { ComputeProvenanceOptions } from './tools/scoring/provenance.js';

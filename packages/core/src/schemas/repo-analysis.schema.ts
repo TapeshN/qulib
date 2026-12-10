@@ -67,6 +67,9 @@ export const RepoAnalysisSchema = z.object({
   cypressStructure: CypressStructureSchema,
   framework: FrameworkDetectionSchema.optional(),
   automationMaturity: AutomationMaturitySchema.optional(),
+  truncated: z.boolean().optional(),
+  omittedCount: z.number().int().min(0).optional(),
+  scanWarnings: z.array(z.string()).optional(),
 });
 
 export type RepoAnalysis = z.infer<typeof RepoAnalysisSchema>;

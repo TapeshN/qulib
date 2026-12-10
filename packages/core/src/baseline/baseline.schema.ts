@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { RouteSemanticSnapshotSchema } from '../schemas/route-inventory.schema.js';
 
 /**
  * A snapshot of a single gap found during a scan, stored in a baseline.
@@ -17,11 +18,44 @@ export const BaselineGapSchema = z.object({
     'coverage',
     'untested-api-endpoint',
     'prompt-leakage',
+    'layout-geometry',
+    'no-op-control',
   ]),
   reason: z.string(),
 });
 
 export type BaselineGap = z.infer<typeof BaselineGapSchema>;
+
+export const SuggestedSelectorPatchSchema = z.object({
+  fromSelector: z.string(),
+  toSelector: z.string(),
+  fallbackRoleSelector: z.string(),
+});
+
+export const SemanticDriftItemSchema = z.object({
+  path: z.string(),
+  kind: z.enum(['selector-drift', 'copy-drift', 'structural-removal']),
+  role: z.string(),
+  landmark: z.string(),
+  priorName: z.string(),
+  currentName: z.string().optional(),
+  priorSelector: z.string().optional(),
+  currentSelector: z.string().optional(),
+  suggestedSelectorPatch: SuggestedSelectorPatchSchema.optional(),
+  summary: z.string(),
+});
+
+export const SemanticDriftSummarySchema = z.object({
+  routesCompared: z.number().int().min(0),
+  selectorDriftCount: z.number().int().min(0),
+  copyDriftCount: z.number().int().min(0),
+  structuralRemovalCount: z.number().int().min(0),
+  items: z.array(SemanticDriftItemSchema),
+});
+
+export type SuggestedSelectorPatch = z.infer<typeof SuggestedSelectorPatchSchema>;
+export type SemanticDriftItem = z.infer<typeof SemanticDriftItemSchema>;
+export type SemanticDriftSummary = z.infer<typeof SemanticDriftSummarySchema>;
 
 /**
  * A persisted baseline snapshot for a given URL, saved by `qulib baseline save`.
@@ -35,6 +69,7 @@ export const BaselineSnapshotSchema = z.object({
   gapCount: z.number().int().min(0),
   gaps: z.array(BaselineGapSchema),
   label: z.string().optional(),
+  semanticSnapshots: z.array(RouteSemanticSnapshotSchema).optional(),
 });
 
 export type BaselineSnapshot = z.infer<typeof BaselineSnapshotSchema>;
@@ -66,6 +101,7 @@ export const BaselineDeltaSchema = z.object({
   newGaps: z.array(BaselineDeltaItemSchema),
   resolvedGaps: z.array(BaselineDeltaItemSchema),
   severityChanges: z.array(BaselineDeltaItemSchema),
+  semanticDrift: SemanticDriftSummarySchema.optional(),
   summary: z.string(),
 });
 
