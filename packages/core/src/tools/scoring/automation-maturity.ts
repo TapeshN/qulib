@@ -89,6 +89,11 @@ export function computeAutomationMaturity(
   const W_AUTH_TESTS = hasApiDim ? REBALANCED_WEIGHTS.AUTH_TESTS : W_AUTH_TESTS_ORIGINAL;
   const W_COMPONENT_RATIO = hasApiDim ? REBALANCED_WEIGHTS.COMPONENT_RATIO : W_COMPONENT_RATIO_ORIGINAL;
 
+  const isRepoTruncated = repo.truncated === true;
+  const truncationReason = isRepoTruncated
+    ? `Repository scan truncated (${Math.max(1, repo.omittedCount ?? 1)} item(s) omitted); refusing to score partial inventory as complete evidence.`
+    : undefined;
+
   const routePaths = [...new Set(repo.routes.map((r) => r.path))];
   let coveredRoutes = 0;
   for (const p of routePaths) {
@@ -103,7 +108,11 @@ export function computeAutomationMaturity(
   let breadthGuidance: string | undefined;
   const breadthEvidence: string[] = [];
 
-  if (routePaths.length === 0) {
+  if (isRepoTruncated) {
+    breadthApplicability = 'unknown';
+    breadthReason = truncationReason;
+    breadthEvidence.push(truncationReason!, ...(repo.scanWarnings ?? []));
+  } else if (routePaths.length === 0) {
     breadthApplicability = 'unknown';
     breadthReason = 'No static routes inferred from repo layout — cannot compute route coverage breadth honestly.';
     breadthGuidance =
@@ -148,10 +157,12 @@ export function computeAutomationMaturity(
   }
   const frameworkDim: AutomationMaturityDimension = {
     dimension: 'framework-adoption',
-    score: frameworkScore,
+    score: isRepoTruncated ? 0 : frameworkScore,
     weight: W_FRAMEWORK,
-    evidence: fwEvidence,
+    evidence: isRepoTruncated ? [truncationReason!, ...fwEvidence] : fwEvidence,
     recommendations: frameworkScore >= 80 ? [] : ['Standardize on Playwright or Cypress for E2E against deployed URLs.'],
+    applicability: isRepoTruncated ? 'unknown' : 'applicable',
+    ...(isRepoTruncated && truncationReason ? { reason: truncationReason } : {}),
   };
 
   const missingIds = repo.missingTestIds.length;
@@ -161,7 +172,11 @@ export function computeAutomationMaturity(
   let hygieneReason: string | undefined;
   let hygieneGuidance: string | undefined;
   const hygieneEvidence: string[] = [];
-  if (interactiveTsxScanned === 0) {
+  if (isRepoTruncated) {
+    hygieneApplicability = 'unknown';
+    hygieneReason = truncationReason;
+    hygieneEvidence.push(truncationReason!);
+  } else if (interactiveTsxScanned === 0) {
     hygieneApplicability = 'unknown';
     hygieneReason = 'No interactive TSX files scanned — cannot compute a missing-id ratio honestly.';
     hygieneGuidance =
@@ -208,7 +223,11 @@ export function computeAutomationMaturity(
   let authReason: string | undefined;
   let authGuidance: string | undefined;
   const authEvidence: string[] = [];
-  if (!repoHasAnyAuthSignal) {
+  if (isRepoTruncated) {
+    authApplicability = 'unknown';
+    authReason = truncationReason;
+    authEvidence.push(truncationReason!);
+  } else if (!repoHasAnyAuthSignal) {
     authApplicability = 'not_applicable';
     authReason = 'No auth routes, auth-named test files, or auth path coverage detected — repo appears auth-free.';
     authGuidance =
@@ -244,7 +263,11 @@ export function computeAutomationMaturity(
   let compReason: string | undefined;
   let compGuidance: string | undefined;
   const compEvidence: string[] = [];
-  if (cypressTotal === 0) {
+  if (isRepoTruncated) {
+    compApplicability = 'unknown';
+    compReason = truncationReason;
+    compEvidence.push(truncationReason!);
+  } else if (cypressTotal === 0) {
     compApplicability = 'not_applicable';
     compReason = 'No Cypress (e2e or component) tests detected — component-test-ratio does not apply.';
     compGuidance =
@@ -292,15 +315,26 @@ export function computeAutomationMaturity(
     .filter(Boolean)
     .slice(0, 8);
 
+  const isAnyInventoryTruncated =
+    isRepoTruncated || apiCoverageResult?.dimension.applicability === 'unknown' && Boolean(apiCoverageResult?.dimension.reason?.includes('budget') || apiCoverageResult?.dimension.reason?.includes('truncated'));
+  const mergedWarnings = [...new Set([...(repo.scanWarnings ?? [])])];
+
   return AutomationMaturitySchema.parse({
     computedAt: new Date().toISOString(),
     repoPath: repo.repoPath,
-    overallScore,
-    level,
-    label,
+    overallScore: isAnyInventoryTruncated ? 0 : overallScore,
+    level: isAnyInventoryTruncated ? 1 : level,
+    label: isAnyInventoryTruncated ? 'L1 — incomplete truncated inventory (unknown)' : label,
     dimensions,
     topRecommendations,
     scoreFormula:
       'overallScore = round( Σ (score * weight) / Σ weight ) for applicable dimensions only. not_applicable and unknown dimensions are excluded from the denominator.',
+    ...(isAnyInventoryTruncated
+      ? {
+          truncated: true,
+          omittedCount: Math.max(1, repo.omittedCount ?? 1),
+        }
+      : {}),
+    ...(mergedWarnings.length > 0 ? { scanWarnings: mergedWarnings } : {}),
   });
 }

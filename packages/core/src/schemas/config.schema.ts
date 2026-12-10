@@ -29,6 +29,7 @@ const StorageStateAuthSchema = z.object({
   allowedRootDir: z.string().optional(),
   requireOwnerOnly: z.boolean().optional(),
   allowedOrigins: z.array(HttpUrlSchema).max(20).optional(),
+  strictAllEntriesApproved: z.boolean().optional(),
 });
 
 export const AuthConfigSchema = z.discriminatedUnion('type', [FormLoginAuthSchema, StorageStateAuthSchema]);
@@ -104,6 +105,13 @@ export const HarnessConfigSchema = z.object({
     .boolean()
     .optional()
     .describe('Privileged opt-in (default false): retain truncated HTML bodySnippet on authenticated crawls.'),
+  networkPolicy: z
+    .object({
+      allowPrivateTargets: z.boolean().optional(),
+      allowedTargetOrigins: z.array(HttpUrlSchema).max(50).optional(),
+    })
+    .optional()
+    .describe('Browser destination & SSRF network policy enforced before navigation and across all hops.'),
   outputDir: z.string().optional(),
   scoringWeights: z
     .object({

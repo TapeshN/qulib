@@ -82,9 +82,10 @@ test('@qulib/core public export: importRecorderFlow converts the real on-disk fi
   // possible-non-text-input warning (select/checkbox/radio — Recorder
   // cannot disambiguate any of them from a text input), plus one
   // setViewport informational warning — none of these are ever silent.
-  assert.equal(warnings.length, 3);
+  assert.equal(warnings.length, 4);
   assert.equal(warnings.filter((w) => w.includes('may be a non-text-input element')).length, 2);
   assert.ok(warnings.some((w) => w.includes('setViewport step at index 0 is informational only')));
+  assert.ok(warnings.some((w) => w.includes('redacted sensitive input value')));
 
   const clickEmail = scenario.steps.find((s) => s.action === 'click' && s.target === 'aria/Email');
   assert.ok(clickEmail, 'aria/Email click step present with the aria selector chosen over #email-input/xpath');
@@ -123,8 +124,8 @@ test('resolveJourneyScenarios: converts a Recorder entry and passes through an a
   assert.equal(scenarios[1]?.id, 'hand-authored');
   assert.equal(
     warnings.length,
-    3,
-    'the two change-step possible-non-text-input warnings plus the setViewport warning, index-prefixed'
+    4,
+    'the two change-step possible-non-text-input warnings, the password redaction warning, plus the setViewport warning, index-prefixed'
   );
   assert.ok(warnings.every((w) => w.startsWith('journeys[0]:')));
   assert.equal(warnings.filter((w) => w.includes('may be a non-text-input element')).length, 2);

@@ -1,13 +1,22 @@
+import { resolve } from 'node:path';
 import type { AuthPath } from '../schemas/config.schema.js';
+import { readBoundedRegularFile } from '../security/bounded-read.js';
+
+const MAX_CREDENTIALS_FILE_BYTES = 64 * 1024;
 
 export function assertExactlyOneCredentialSource(credentials?: string, credentialsFile?: string): void {
   const hasC = Boolean(credentials && String(credentials).trim().length > 0);
   const hasF = Boolean(credentialsFile && String(credentialsFile).trim().length > 0);
-  if (hasC && hasF) {
-    throw new Error('Provide either --credentials or --credentials-file, not both.');
+  if (hasC) {
+    throw new Error(
+      'Security policy: inline --credentials on argv is disabled to prevent shell-history and process-table secret exposure. ' +
+        'Use --credentials-file <owner-only-0600-json-path> (or QULIB_AUTH_CREDENTIALS_FILE) instead.'
+    );
   }
-  if (!hasC && !hasF) {
-    throw new Error('One of --credentials or --credentials-file is required.');
+  if (!hasF) {
+    throw new Error(
+      'Missing credentials file: pass --credentials-file <owner-only-0600-json-path> (or set QULIB_AUTH_CREDENTIALS_FILE).'
+    );
   }
 }
 
@@ -16,10 +25,10 @@ export function parseCredentialsJsonString(json: string): Record<string, string>
   try {
     parsed = JSON.parse(json);
   } catch {
-    throw new Error('Invalid JSON in --credentials');
+    throw new Error('Invalid JSON in credentials file');
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('--credentials must be a JSON object mapping field name → value.');
+    throw new Error('Credentials file must contain a JSON object mapping field name → value.');
   }
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
@@ -29,6 +38,22 @@ export function parseCredentialsJsonString(json: string): Record<string, string>
     out[k] = String(v);
   }
   return out;
+}
+
+/**
+ * Loads primary credentials from an owner-only (`chmod 600` on POSIX) regular JSON file
+ * without exposing secrets in process `argv` or shell command history.
+ */
+export async function loadOwnerOnlyCredentialsFile(
+  credentialsFilePath: string
+): Promise<Record<string, string>> {
+  const abs = resolve(credentialsFilePath.trim());
+  const raw = await readBoundedRegularFile(abs, {
+    maxBytes: MAX_CREDENTIALS_FILE_BYTES,
+    requireOwnerOnly: true,
+    label: 'credentials file',
+  });
+  return parseCredentialsJsonString(raw);
 }
 
 export function resolveFormLoginPath(baseUrl: string, authOptions: AuthPath[] | undefined, authPathId?: string): AuthPath {

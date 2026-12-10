@@ -1,12 +1,14 @@
 import { randomBytes } from 'node:crypto';
 import { chmod, lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
-import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, normalize, parse, relative, resolve, sep } from 'node:path';
 
 export interface SafeWriteOptions {
   /** File permission mode (default 0o600). */
   mode?: number;
-  /** Directory permission mode when creating missing directories (default 0o700). */
+  /** Directory permission mode when creating missing directories (default 0o755). */
   dirMode?: number;
+  /** Optional trusted base root that the canonical output root must remain beneath. */
+  trustedBaseDir?: string;
 }
 
 async function assertNotSymlink(targetPath: string, label: string): Promise<boolean> {
@@ -25,9 +27,63 @@ async function assertNotSymlink(targetPath: string, label: string): Promise<bool
 }
 
 /**
- * Ensures `dirPath` exists without traversing any symlinked ancestor between
- * `canonicalRoot` and `dirPath`, and verifies canonical containment inside `canonicalRoot`.
+ * Validates every existing ancestor component (beyond top-level OS mount symlinks
+ * like macOS `/var` -> `/private/var` or `/tmp` -> `/private/tmp`) and creates any
+ * missing components of `absRoot` one directory at a time WITHOUT `mkdir({ recursive: true })`,
+ * preventing an existing symlinked ancestor from redirecting root creation.
  */
+async function ensureTrustedCanonicalRoot(
+  absRoot: string,
+  dirMode: number,
+  trustedBaseDir?: string
+): Promise<string> {
+  const parsed = parse(absRoot);
+  const relFromFsRoot = absRoot.slice(parsed.root.length);
+  const segments = relFromFsRoot.split(/[\\/]+/).filter(Boolean);
+
+  let current = parsed.root;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    current = join(current, seg);
+    const isTopLevelOsAlias =
+      process.platform === 'darwin' &&
+      i === 0 &&
+      (seg === 'var' || seg === 'tmp' || seg === 'etc');
+
+    let st;
+    try {
+      st = await lstat(current);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        await mkdir(current, { mode: dirMode });
+        await assertNotSymlink(current, 'newly created output root directory');
+        continue;
+      }
+      throw err;
+    }
+
+    if (st.isSymbolicLink() && !isTopLevelOsAlias) {
+      throw new Error(
+        `Security violation: refusing to traverse symlinked ancestor directory "${current}" while establishing output root "${absRoot}"`
+      );
+    }
+    if (!st.isDirectory() && !isTopLevelOsAlias) {
+      throw new Error(`Security violation: ancestor "${current}" is not a directory.`);
+    }
+  }
+
+  const canonicalRoot = await realpath(absRoot);
+  if (trustedBaseDir) {
+    const canonicalBase = await realpath(resolve(trustedBaseDir));
+    if (canonicalRoot !== canonicalBase && !canonicalRoot.startsWith(canonicalBase + sep)) {
+      throw new Error(
+        `Security violation: output root "${canonicalRoot}" escapes trusted base "${canonicalBase}"`
+      );
+    }
+  }
+  return canonicalRoot;
+}
+
 async function ensureContainedDirectory(
   canonicalRoot: string,
   relativeDir: string,
@@ -58,14 +114,6 @@ async function ensureContainedDirectory(
   return canonicalCurrent;
 }
 
-/**
- * Symlink-safe, canonical-root-contained atomic writer for all CLI reports,
- * scan-state JSON files, decision logs, baselines, storage states, and scaffolded specs.
- *
- * 1. Rejects symlinked output roots, symlinked intermediate directories, and symlinked target files.
- * 2. Verifies canonical parent containment under `realpath(rootDir)`.
- * 3. Writes to an exclusive (`wx`) owner-only sibling temp file and atomically renames into place.
- */
 export async function safeWriteFileWithinRoot(
   rootDir: string,
   relativePath: string,
@@ -85,14 +133,7 @@ export async function safeWriteFileWithinRoot(
   }
 
   const absRoot = resolve(rootDir);
-  const rootExists = await assertNotSymlink(absRoot, 'output root directory');
-  if (!rootExists) {
-    // Walk from the highest existing ancestor down to absRoot so no ancestor creation follows a leaf symlink
-    await mkdir(absRoot, { recursive: true, mode: dirMode });
-    await assertNotSymlink(absRoot, 'output root directory');
-  }
-
-  const canonicalRoot = await realpath(absRoot);
+  const canonicalRoot = await ensureTrustedCanonicalRoot(absRoot, dirMode, options.trustedBaseDir);
   const relDir = dirname(normRel);
   const canonicalParent = await ensureContainedDirectory(canonicalRoot, relDir, dirMode);
 
@@ -117,7 +158,6 @@ export async function safeWriteFileWithinRoot(
 
   try {
     await chmod(tmpPath, mode);
-    // Re-check right before atomic rename to narrow any TOCTOU window on destPath
     await assertNotSymlink(destPath, 'destination artifact file');
     await rename(tmpPath, destPath);
   } catch (err) {

@@ -208,7 +208,11 @@ export function buildConfidenceInputFromQulib(args: {
   // ------------------------------------------------------------------
   if (args.maturity) {
     const m = args.maturity;
-    const matEvidence = [`Automation maturity: ${m.label} (score ${m.overallScore})`];
+    const matTruncated = m.truncated === true;
+    const matEvidence = [
+      `Automation maturity: ${m.label} (score ${m.overallScore})`,
+      ...(m.scanWarnings ?? []),
+    ];
     const matRecs = [...m.topRecommendations.slice(0, 3)];
     if (args.blastRadius && args.blastRadius.untestedAffectedRoutes.length > 0) {
       matEvidence.push(
@@ -220,12 +224,18 @@ export function buildConfidenceInputFromQulib(args: {
     }
     const maturityItem: EvidenceItem = {
       source: 'test-automation',
-      score: m.overallScore,
+      score: matTruncated ? null : m.overallScore,
       weight: W_TEST_AUTOMATION,
-      applicability: 'applicable',
+      applicability: matTruncated ? 'unknown' : 'applicable',
       blocking: false,
       evidence: matEvidence,
       recommendations: matRecs.slice(0, 4),
+      ...(matTruncated
+        ? {
+            reason:
+              'Repository inventory hit scan/size/time budget limits; refusing to treat truncated inventory as complete test-automation evidence.',
+          }
+        : {}),
       collectedAt: m.computedAt,
       collector: {
         tool: 'qulib_score_automation',
@@ -248,7 +258,7 @@ export function buildConfidenceInputFromQulib(args: {
 
     const apiItem: EvidenceItem = {
       source: 'api-coverage',
-      score: d.score,
+      score: apiApplicability === 'unknown' ? null : d.score,
       weight: W_API_COVERAGE,
       applicability: apiApplicability,
       blocking: false,

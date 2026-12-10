@@ -7,6 +7,7 @@ import {
   escapeCypressType,
 } from './cypress-special-keys.js';
 import { sanitizeForComment } from './comment-safety.js';
+import { isSafeScenarioNetworkTarget } from '../security/scenario-sanitizer.js';
 
 function slugify(title: string): string {
   return title
@@ -20,8 +21,13 @@ function renderStep(step: TestStep): string {
   const v = step.value != null ? JSON.stringify(step.value) : null;
 
   switch (step.action) {
-    case 'navigate':
-      return `    cy.visit(${JSON.stringify(step.target ?? step.value ?? '/')});`;
+    case 'navigate': {
+      const navTarget = step.target ?? step.value ?? '/';
+      if (!isSafeScenarioNetworkTarget(navTarget)) {
+        return `    // QUARANTINED unsafe external/non-relative navigate target: ${sanitizeForComment(navTarget)}`;
+      }
+      return `    cy.visit(${JSON.stringify(navTarget)});`;
+    }
     case 'click':
       return t ? `    cy.get(${t}).click();` : `    // click: ${sanitizeForComment(step.description)}`;
     // FINDING 1 (round-6 STRUCTURAL fix): this is the COMMON path — any
@@ -147,8 +153,13 @@ function renderStep(step: TestStep): string {
         : `    // assert-count: ${sanitizeForComment(step.description)}`;
     case 'wait':
       return `    cy.wait(${parseInt(step.value ?? '1000', 10)});`;
-    case 'api-call':
-      return `    cy.request(${JSON.stringify(step.target ?? step.value ?? '/')}).its('status').should('eq', 200);`;
+    case 'api-call': {
+      const apiTarget = step.target ?? step.value ?? '/';
+      if (!isSafeScenarioNetworkTarget(apiTarget)) {
+        return `    // QUARANTINED unsafe external/non-relative api-call target: ${sanitizeForComment(apiTarget)}`;
+      }
+      return `    cy.request(${JSON.stringify(apiTarget)}).its('status').should('eq', 200);`;
+    }
     default:
       return `    // TODO: ${sanitizeForComment(step.description)}`;
   }
@@ -190,7 +201,11 @@ function renderRecipeStep(step: TestStep, scenario: NeutralScenario): string | n
 
   // seed / rbac / api-health: method-aware and status-aware cy.request assertions
   if (step.action === 'api-call') {
-    const urlLit = JSON.stringify(step.target ?? '/');
+    const rawTarget = step.target ?? '/';
+    if (!isSafeScenarioNetworkTarget(rawTarget)) {
+      return `    // QUARANTINED unsafe external/non-relative api-call target: ${sanitizeForComment(rawTarget)}`;
+    }
+    const urlLit = JSON.stringify(rawTarget);
     if (step.value === 'POST') {
       return `    cy.request({ method: 'POST', url: ${urlLit}, failOnStatusCode: false }).its('status').should('be.oneOf', [200, 201, 204]);`;
     }

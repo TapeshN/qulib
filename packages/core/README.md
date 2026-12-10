@@ -24,14 +24,16 @@ Qulib supports three auth modes: anonymous (default), form-login, and storage-st
 
 ### Form login
 
-If your app uses a simple username/password form:
+If your app uses a simple username/password form, store credentials in an owner-only (`chmod 600`) JSON file so primary passwords never appear in shell history or process arguments:
 
 ```bash
+install -m 600 /dev/null ~/.qulib/app-creds.json
+# Populate {"username":"you@example.com","password":"..."} in ~/.qulib/app-creds.json
+
 qulib analyze --url https://app.example.com \
   --auth-form-login \
   --login-url https://app.example.com/login \
-  --username you@example.com \
-  --password "..." \
+  --auth-credentials-file ~/.qulib/app-creds.json \
   --username-selector "input[name=email]" \
   --password-selector "input[name=password]" \
   --submit-selector "button[type=submit]"
@@ -58,7 +60,7 @@ qulib auth login --base-url https://notquality.com \
   --out ~/.qulib/nq-state.json
 ```
 
-The JSON file must map **field `name`** values from `authOptions` to secrets, e.g. `{"username":"…","password":"…","hidden.datasource":"…"}`. Prefer **`--credentials-file`** over **`--credentials`** so values are not stored in shell history.
+The owner-only (`chmod 600`) JSON file must map **field `name`** values from `authOptions` to secrets, e.g. `{"username":"…","password":"…","hidden.datasource":"…"}`. Inline `--credentials` on `argv` is intentionally disabled so secrets never enter shell history or process inspection.
 
 Then analyze with the saved session:
 

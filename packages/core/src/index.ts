@@ -103,6 +103,7 @@ export {
   importRecorderFlow,
   isRecorderFlow,
   pickResilientSelector,
+  RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER,
 } from './tools/journeys/recorder-import.js';
 export type { RecorderImportResult, ResilientSelector, SelectorRank } from './tools/journeys/recorder-import.js';
 export {
@@ -265,9 +266,30 @@ export type { SafeWriteOptions } from './security/safe-write.js';
 export {
   defaultMcpStorageStateRoot,
   resolveAuthorizedStorageStatePath,
+  loadAuthorizedStorageState,
+  inspectAndFilterStorageState,
   filterAndSaveStorageState,
   storageStateMatchesApprovedTargets,
 } from './security/storage-state-guard.js';
+export {
+  assertAllowedBrowserTargetUrl,
+  buildMcpBrowserNetworkPolicy,
+  installContextSecurityFirewall,
+  isPrivateOrReservedIp,
+  isCloudMetadataIpOrHost,
+  parseAllowedOriginsEnv,
+} from './security/network-policy.js';
+export type { BrowserNetworkPolicy } from './security/network-policy.js';
+export {
+  readBoundedRegularFile,
+  parseAllowedFilesystemRootsEnv,
+  DEFAULT_MAX_ARTIFACT_FILE_BYTES,
+} from './security/bounded-read.js';
+export type { BoundedReadOptions } from './security/bounded-read.js';
+export {
+  isSafeScenarioNetworkTarget,
+  sanitizeGeneratedScenario,
+} from './security/scenario-sanitizer.js';
 export {
   issueEvidenceReceipt,
   attachEvidenceReceipt,

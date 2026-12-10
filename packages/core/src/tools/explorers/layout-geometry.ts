@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test';
 import type { LayoutViewport, LayoutViolation } from '../../schemas/route-inventory.schema.js';
+import { redactSecretsInText } from '../../security/url-safety.js';
 
 const VIEWPORTS: readonly { label: LayoutViewport; width: number; height: number }[] = [
   { label: 'desktop-1440x900', width: 1440, height: 900 },
@@ -93,6 +94,14 @@ function buildGeometryAuditScript(isMobile: boolean): string {
     }
 
     // 2. Broken visible <img> media (complete && naturalWidth === 0)
+    const sanitizeImgSrc = (raw) => {
+      try {
+        const u = new URL(raw, document.baseURI);
+        return (u.protocol === 'http:' || u.protocol === 'https:') ? (u.origin + u.pathname) : u.pathname;
+      } catch {
+        return String(raw).split('?')[0].split('#')[0];
+      }
+    };
     const imgs = document.querySelectorAll('img[src]');
     for (let i = 0; i < imgs.length; i++) {
       const img = imgs[i];
@@ -103,10 +112,11 @@ function buildGeometryAuditScript(isMobile: boolean): string {
       const cs = window.getComputedStyle(img);
       if (cs.display === 'none' || cs.visibility === 'hidden') continue;
       if (img.complete && img.naturalWidth === 0) {
+        const cleanSrc = sanitizeImgSrc(src);
         pushOnce({
           kind: 'broken-media',
           selector: describeEl(img),
-          detail: 'Image loaded with 0x0 natural dimensions (src="' + src.slice(0, 64) + '")',
+          detail: 'Image loaded with 0x0 natural dimensions (src="' + cleanSrc.slice(0, 64) + '")',
         });
       }
     }
@@ -232,8 +242,8 @@ export async function auditPageLayoutGeometry(page: Page): Promise<LayoutViolati
         results.push({
           kind: item.kind,
           viewport: vp.label,
-          selector: item.selector,
-          detail: item.detail,
+          selector: redactSecretsInText(item.selector),
+          detail: redactSecretsInText(item.detail),
           ...(item.overflowPx !== undefined ? { overflowPx: item.overflowPx } : {}),
         });
       }

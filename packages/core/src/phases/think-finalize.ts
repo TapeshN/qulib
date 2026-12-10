@@ -5,7 +5,8 @@ import { StateManager } from '../harness/state-manager.js';
 import { logDecision } from '../harness/decision-logger.js';
 import { callLLM, generateScenariosFromTemplate } from '../llm/provider.js';
 import { isNoEgressActive } from '../llm/provider-registry.js';
-import { buildGapPrompt } from '../llm/context-builder.js';
+import { buildGapPrompt, SCENARIO_GENERATOR_SYSTEM_PROMPT } from '../llm/context-builder.js';
+import { sanitizeGeneratedScenario } from '../security/scenario-sanitizer.js';
 import { assembleCostIntelligence } from '../llm/cost-intelligence.js';
 import { hashForCostIntelligence } from '../llm/content-hash.js';
 import type { RunArtifactsOptions } from '../harness/run-options.js';
@@ -112,6 +113,8 @@ export async function finalizeGapAnalysisFromDraft(
         noEgress: config.noEgress,
         telemetry: noEgress ? undefined : artifacts.telemetry,
         telemetrySessionId: artifacts.telemetrySessionId,
+        system: SCENARIO_GENERATOR_SYSTEM_PROMPT,
+        temperature: 0,
       });
       const resultHash = hashForCostIntelligence(llmResult.text);
       const usage = llmResult.usage;
@@ -143,7 +146,10 @@ export async function finalizeGapAnalysisFromDraft(
         for (const item of candidates) {
           const validated = NeutralScenarioSchema.safeParse(item);
           if (validated.success) {
-            generatedScenarios.push(validated.data);
+            const safeScenario = sanitizeGeneratedScenario(validated.data);
+            if (safeScenario) {
+              generatedScenarios.push(safeScenario);
+            }
           }
         }
 

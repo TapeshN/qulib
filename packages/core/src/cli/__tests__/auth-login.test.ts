@@ -1,9 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { AuthPath } from '../../schemas/config.schema.js';
 import {
   assertExactlyOneCredentialSource,
   assertCredentialsCoverFields,
+  loadOwnerOnlyCredentialsFile,
   parseCredentialsJsonString,
   resolveAuthLoginConfig,
   resolveFormLoginPath,
@@ -28,15 +32,43 @@ function sampleFormPath(id: string): AuthPath {
   };
 }
 
-test('assertExactlyOneCredentialSource rejects both --credentials and --credentials-file', () => {
+test('assertExactlyOneCredentialSource rejects inline argv --credentials to protect shell history and process table', () => {
+  assert.throws(
+    () => assertExactlyOneCredentialSource('{"username":"u","password":"p"}', undefined),
+    /argv is disabled/
+  );
   assert.throws(
     () => assertExactlyOneCredentialSource('{}', '/tmp/x.json'),
-    /not both/
+    /argv is disabled/
   );
 });
 
-test('assertExactlyOneCredentialSource rejects when neither credential source is set', () => {
-  assert.throws(() => assertExactlyOneCredentialSource(undefined, undefined), /One of/);
+test('assertExactlyOneCredentialSource rejects when no credentials file is set', () => {
+  assert.throws(() => assertExactlyOneCredentialSource(undefined, undefined), /Missing credentials file/);
+});
+
+test('loadOwnerOnlyCredentialsFile reads 0600 JSON credentials and rejects group/world-readable files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qulib-creds-'));
+  try {
+    const okPath = join(dir, 'ok-creds.json');
+    writeFileSync(okPath, JSON.stringify({ username: 'u@example.com', password: 's3cret-value' }), { mode: 0o600 });
+    chmodSync(okPath, 0o600);
+    const loaded = await loadOwnerOnlyCredentialsFile(okPath);
+    assert.equal(loaded.username, 'u@example.com');
+    assert.equal(loaded.password, 's3cret-value');
+
+    if (process.platform !== 'win32') {
+      const leakyPath = join(dir, 'leaky-creds.json');
+      writeFileSync(leakyPath, JSON.stringify({ username: 'u@example.com', password: 's3cret-value' }), { mode: 0o644 });
+      chmodSync(leakyPath, 0o644);
+      await assert.rejects(
+        () => loadOwnerOnlyCredentialsFile(leakyPath),
+        /group or world permissions/
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('resolveFormLoginPath errors when multiple form-login paths without --auth-path', () => {

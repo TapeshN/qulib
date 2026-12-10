@@ -66,6 +66,12 @@ export interface ApiSurface {
   openApiSpecsFound: number;
   /** Tier3 heuristics were enabled */
   tier3Enabled: boolean;
+  /** True when scan/size/time/endpoint caps omitted part of the repository surface */
+  truncated?: boolean;
+  /** Minimum count of omitted files or endpoints when truncated */
+  omittedCount?: number;
+  /** Budget or truncation warnings captured during discovery */
+  scanWarnings?: string[];
 }
 
 export interface DiscoverApiSurfaceOptions {
@@ -120,7 +126,11 @@ async function discoverFromOpenApi(
   let specsFound = 0;
 
   for (const file of specFiles) {
-    if (endpoints.length >= MAX_API_ENDPOINTS || tracker.isDeadlineExceeded()) break;
+    if (endpoints.length >= MAX_API_ENDPOINTS) {
+      tracker.markTruncated(1, 'maxApiEndpoints', `API endpoint cap (${MAX_API_ENDPOINTS}) reached during OpenAPI scan.`);
+      break;
+    }
+    if (tracker.isDeadlineExceeded()) break;
     const rel = toPosix(relative(repoPath, file));
 
     let raw: unknown;
@@ -197,7 +207,11 @@ async function discoverNextAppRouterEndpoints(
   );
 
   for (const file of routeFiles) {
-    if (endpoints.length >= MAX_API_ENDPOINTS || tracker.isDeadlineExceeded()) break;
+    if (endpoints.length >= MAX_API_ENDPOINTS) {
+      tracker.markTruncated(1, 'maxApiEndpoints', `API endpoint cap (${MAX_API_ENDPOINTS}) reached during route scan.`);
+      break;
+    }
+    if (tracker.isDeadlineExceeded()) break;
     const rel = toPosix(relative(repoPath, file));
     const content = await tracker.readBoundedTextFile(file);
     if (content === null) continue;
@@ -254,7 +268,11 @@ async function discoverNextPagesApiEndpoints(
   );
 
   for (const file of apiFiles) {
-    if (endpoints.length >= MAX_API_ENDPOINTS || tracker.isDeadlineExceeded()) break;
+    if (endpoints.length >= MAX_API_ENDPOINTS) {
+      tracker.markTruncated(1, 'maxApiEndpoints', `API endpoint cap (${MAX_API_ENDPOINTS}) reached during Pages API scan.`);
+      break;
+    }
+    if (tracker.isDeadlineExceeded()) break;
     const rel = toPosix(relative(repoPath, file));
     const name = basename(rel);
     if (name.startsWith('_')) continue;
@@ -334,7 +352,11 @@ async function discoverFastifyEndpoints(
   );
 
   for (const file of files) {
-    if (endpoints.length >= MAX_API_ENDPOINTS || tracker.isDeadlineExceeded()) break;
+    if (endpoints.length >= MAX_API_ENDPOINTS) {
+      tracker.markTruncated(1, 'maxApiEndpoints', `API endpoint cap (${MAX_API_ENDPOINTS}) reached during Fastify/Nest scan.`);
+      break;
+    }
+    if (tracker.isDeadlineExceeded()) break;
     const rel = toPosix(relative(repoPath, file));
     const content = await tracker.readBoundedTextFile(file);
     if (content === null) continue;
@@ -393,7 +415,11 @@ async function discoverTrpcEndpoints(
   );
 
   for (const file of trpcFiles) {
-    if (endpoints.length >= MAX_API_ENDPOINTS || tracker.isDeadlineExceeded()) break;
+    if (endpoints.length >= MAX_API_ENDPOINTS) {
+      tracker.markTruncated(1, 'maxApiEndpoints', `API endpoint cap (${MAX_API_ENDPOINTS}) reached during tRPC scan.`);
+      break;
+    }
+    if (tracker.isDeadlineExceeded()) break;
     const rel = toPosix(relative(repoPath, file));
     const content = await tracker.readBoundedTextFile(file);
     if (content === null) continue;
@@ -496,10 +522,17 @@ export async function discoverApiSurface(
     ? await discoverTrpcEndpoints(repoPath, tracker)
     : [];
 
-  const allEndpoints = deduplicateEndpoints([...tier1, ...tier2, ...tier3]).slice(
-    0,
-    MAX_API_ENDPOINTS
+  const deduped = deduplicateEndpoints([...tier1, ...tier2, ...tier3]).sort((a, b) =>
+    `${a.path}:${a.method}:${a.sourceFile}`.localeCompare(`${b.path}:${b.method}:${b.sourceFile}`)
   );
+  if (deduped.length > MAX_API_ENDPOINTS) {
+    tracker.markTruncated(
+      deduped.length - MAX_API_ENDPOINTS,
+      'maxApiEndpoints',
+      `API surface discovery found ${deduped.length} endpoints; capped at ${MAX_API_ENDPOINTS}.`
+    );
+  }
+  const allEndpoints = deduped.slice(0, MAX_API_ENDPOINTS);
 
   return {
     discoveredAt: new Date().toISOString(),
@@ -507,6 +540,13 @@ export async function discoverApiSurface(
     endpoints: allEndpoints,
     openApiSpecsFound: tier1Result.specsFound,
     tier3Enabled,
+    ...(tracker.truncated
+      ? {
+          truncated: true,
+          omittedCount: Math.max(1, tracker.omittedCount),
+        }
+      : {}),
+    ...(tracker.warnings.length > 0 ? { scanWarnings: [...tracker.warnings] } : {}),
   };
 }
 
@@ -518,13 +558,30 @@ export async function discoverApiSurface(
 export async function discoverApiSurfaceWithRepo(
   repoPath: string,
   repo: RepoAnalysis,
-  options: DiscoverApiSurfaceOptions = {}
+  options: DiscoverApiSurfaceOptions & { budgets?: RepoScanBudgetOptions } = {}
 ): Promise<ApiSurface> {
   const base = await discoverApiSurface(repoPath, options);
   const expressEndpoints = discoverExpressEndpoints(repo);
+  const merged = deduplicateEndpoints([...base.endpoints, ...expressEndpoints]).sort((a, b) =>
+    `${a.path}:${a.method}:${a.sourceFile}`.localeCompare(`${b.path}:${b.method}:${b.sourceFile}`)
+  );
+  const overflow = Math.max(0, merged.length - MAX_API_ENDPOINTS);
+  const truncated = Boolean(base.truncated || repo.truncated || overflow > 0);
+  const omittedCount = (base.omittedCount ?? 0) + (repo.omittedCount ?? 0) + overflow;
+  const warnings = [
+    ...new Set([
+      ...(base.scanWarnings ?? []),
+      ...(repo.scanWarnings ?? []),
+      ...(overflow > 0
+        ? [`API surface discovery merged ${merged.length} endpoints; capped at ${MAX_API_ENDPOINTS}.`]
+        : []),
+    ]),
+  ];
 
   return {
     ...base,
-    endpoints: deduplicateEndpoints([...base.endpoints, ...expressEndpoints]),
+    endpoints: merged.slice(0, MAX_API_ENDPOINTS),
+    ...(truncated ? { truncated: true, omittedCount: Math.max(1, omittedCount) } : {}),
+    ...(warnings.length > 0 ? { scanWarnings: warnings } : {}),
   };
 }

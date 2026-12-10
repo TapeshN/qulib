@@ -10,6 +10,8 @@ export type { LlmProvider } from './provider.interface.js';
 export type CallLlmConfigSlice = Pick<HarnessConfig, 'llmProvider' | 'llmModel' | 'llmBaseUrl' | 'noEgress'> & {
   telemetry?: import('../telemetry/telemetry.interface.js').TelemetrySink;
   telemetrySessionId?: string;
+  system?: string;
+  temperature?: number;
 };
 
 export async function callLLM(
@@ -23,8 +25,11 @@ export async function callLLM(
     llmBaseUrl: harness?.llmBaseUrl,
     noEgress: harness?.noEgress,
     telemetry: harness?.telemetry,
-    telemetrySessionId: harness?.telemetrySessionId,
-  }).call(prompt, tokenBudget);
+    sessionId: harness?.telemetrySessionId,
+  } as Parameters<typeof createProvider>[0]).call(prompt, tokenBudget, {
+    ...(harness?.system ? { system: harness.system } : {}),
+    ...(harness?.temperature !== undefined ? { temperature: harness.temperature } : {}),
+  });
 }
 
 export function generateScenariosFromTemplate(gaps: Gap[]): NeutralScenario[] {

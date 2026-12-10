@@ -7,6 +7,12 @@ import { launchBrowser } from '../explorers/browser.js';
 import { BUILT_IN_OAUTH_PROVIDERS } from './providers.js';
 import { assertHttpUrl, sanitizeUrlForOutput } from '../../security/url-safety.js';
 import {
+  assertAllowedBrowserTargetUrl,
+  installContextSecurityFirewall,
+  type BrowserNetworkPolicy,
+} from '../../security/network-policy.js';
+import {
+  loadAuthorizedStorageState,
   resolveAuthorizedStorageStatePath,
   type ValidateStorageStateFileOptions,
 } from '../../security/storage-state-guard.js';
@@ -450,16 +456,16 @@ export async function validateStorageState(
   url: string,
   storagePath: string,
   timeoutMs = 10000,
-  securityOptions: ValidateStorageStateFileOptions = {}
+  securityOptions: ValidateStorageStateFileOptions & { networkPolicy?: BrowserNetworkPolicy } = {}
 ): Promise<StorageStateValidationResult> {
   let expectedOrigin: string;
   try {
-    expectedOrigin = assertHttpUrl(url, 'target URL').origin;
-  } catch {
+    expectedOrigin = (await assertAllowedBrowserTargetUrl(url, securityOptions.networkPolicy, 'target URL')).origin;
+  } catch (err) {
     return {
       valid: false,
       reasonCode: 'unknown',
-      reason: 'target URL must be a valid http:// or https:// URL',
+      reason: err instanceof Error ? err.message : 'target URL must be a permitted http:// or https:// URL',
     };
   }
 
@@ -484,12 +490,15 @@ export async function validateStorageState(
     return preflight;
   }
 
+  let filteredState: Awaited<ReturnType<typeof loadAuthorizedStorageState>>['state'];
   try {
-    await resolveAuthorizedStorageStatePath(storageAbs, {
+    const loaded = await loadAuthorizedStorageState(storageAbs, {
       requireOwnerOnly: securityOptions.requireOwnerOnly,
       targetUrl: url,
       allowedOrigins: securityOptions.allowedOrigins,
+      strictAllEntriesApproved: securityOptions.strictAllEntriesApproved ?? true,
     });
+    filteredState = loaded.state;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return {
@@ -502,7 +511,13 @@ export async function validateStorageState(
   let hadUnauthorizedHttp = false;
   const browser = await launchBrowser();
   try {
-    const context = await browser.newContext({ storageState: storageAbs });
+    const context = await browser.newContext({
+      storageState: (filteredState ?? storageAbs) as never,
+    });
+    await installContextSecurityFirewall(context, {
+      readOnlyMode: true,
+      networkPolicy: securityOptions.networkPolicy,
+    });
     const page = await context.newPage();
     page.on('response', (res) => {
       const s = res.status();
@@ -542,13 +557,15 @@ export async function validateStorageState(
 export async function detectAuth(
   url: string,
   timeoutMs = 15000,
-  progress?: AnalyzeProgressSink
+  progress?: AnalyzeProgressSink,
+  networkPolicy?: BrowserNetworkPolicy
 ): Promise<DetectedAuth> {
-  const entryParsed = assertHttpUrl(url, 'url');
+  const entryParsed = await assertAllowedBrowserTargetUrl(url, networkPolicy, 'url');
   const safeEntryUrl = sanitizeUrlForOutput(url);
   const browser = await launchBrowser();
   try {
     const context = await browser.newContext();
+    await installContextSecurityFirewall(context, { readOnlyMode: true, networkPolicy });
     const page = await context.newPage();
 
     progress?.info(`detect_auth URL=${safeEntryUrl}`);

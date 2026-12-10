@@ -1,6 +1,11 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, posix, relative, resolve } from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const DEFAULT_GIT_DIFF_TIMEOUT_MS = 10_000;
+const MAX_GIT_DIFF_BUFFER_BYTES = 8 * 1024 * 1024;
 import {
   BlastRadiusResultSchema,
   type BlastRadiusResult,
@@ -32,17 +37,39 @@ export function validateGitDiffRef(diffRef: string): string {
   return trimmed;
 }
 
-export function resolveGitChangedFiles(repoPath: string, diffRef: string): string[] {
+export interface ResolveGitChangedFilesOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  gitBinary?: string;
+}
+
+export async function resolveGitChangedFiles(
+  repoPath: string,
+  diffRef: string,
+  options: ResolveGitChangedFilesOptions = {}
+): Promise<string[]> {
   const safeRef = validateGitDiffRef(diffRef);
-  const stdout = execFileSync(
-    'git',
-    ['-C', repoPath, 'diff', '--name-only', safeRef, '--'],
-    {
-      encoding: 'utf8',
-      maxBuffer: 16 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'pipe'],
+  const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_DIFF_TIMEOUT_MS;
+  let stdout: string;
+  try {
+    ({ stdout } = await execFileAsync(
+      options.gitBinary ?? 'git',
+      ['-C', repoPath, 'diff', '--name-only', safeRef, '--'],
+      {
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        killSignal: 'SIGKILL',
+        maxBuffer: MAX_GIT_DIFF_BUFFER_BYTES,
+        signal: options.signal,
+      }
+    ));
+  } catch (err) {
+    const procErr = err as { killed?: boolean; signal?: string; code?: string; message?: string };
+    if (procErr.killed || procErr.signal === 'SIGKILL' || procErr.code === 'ABORT_ERR') {
+      throw new Error(`git diff timed out or was cancelled after ${timeoutMs}ms`);
     }
-  );
+    throw err;
+  }
   return [
     ...new Set(
       stdout
@@ -197,6 +224,7 @@ export interface ComputeBlastRadiusOptions {
   repoAnalysis?: RepoAnalysis;
   apiSurface?: ApiSurface;
   budgets?: RepoScanBudgetOptions;
+  gitTimeoutMs?: number;
 }
 
 /**
@@ -215,7 +243,10 @@ export async function computeBlastRadius(
 
   const changedFiles = options.changedFiles
     ? [...new Set(options.changedFiles.map((f) => toPosix(f.trim())).filter(Boolean))]
-    : resolveGitChangedFiles(absRepo, diffRef);
+    : await resolveGitChangedFiles(absRepo, diffRef, {
+        timeoutMs: options.gitTimeoutMs,
+        signal: options.budgets?.signal,
+      });
 
   const repo = options.repoAnalysis ?? (await scanRepo(absRepo, options.budgets));
   const apiSurface =

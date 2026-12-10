@@ -6,10 +6,10 @@
  * the #143 bug-report judge core (pinned haiku, temp 0, delimitUntrusted).
  */
 
-import { readFile } from 'node:fs/promises';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, normalize, resolve } from 'node:path';
 import { createProvider } from '../../llm/provider-registry.js';
+import { readBoundedRegularFile } from '../../security/bounded-read.js';
 import type { LlmProvider } from '../../llm/provider.interface.js';
 import {
   DecisionForkSchema,
@@ -132,7 +132,10 @@ export async function validateForksPath(
 
 export async function loadDecisionForks(forksPath: string, allowedRoot?: string): Promise<DecisionFork[]> {
   const real = await validateForksPath(forksPath, allowedRoot);
-  const raw = await readFile(real, 'utf8');
+  const raw = await readBoundedRegularFile(real, {
+    maxBytes: MAX_FORKS_FILE_BYTES,
+    label: 'forksPath',
+  });
   const lines = raw.split(/\n/).filter((l) => l.trim().length > 0);
   if (lines.length > MAX_FORK_LINES) {
     throw new Error(`forks file exceeds maximum line count (${MAX_FORK_LINES})`);

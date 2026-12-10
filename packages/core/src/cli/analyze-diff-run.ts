@@ -31,11 +31,11 @@
  * Registered from cli/index.ts via `registerAnalyzeDiffCommand(program)` so this
  * command never edits index.ts beyond a single additive registration line.
  */
-import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { Command } from 'commander';
 import type { GapAnalysis } from '../schemas/gap-analysis.schema.js';
 import { GapAnalysisSchema } from '../schemas/gap-analysis.schema.js';
+import { readBoundedRegularFile, type BoundedReadOptions } from '../security/bounded-read.js';
 import { compareBaselines } from '../baseline/baseline.js';
 import type {
   BaselineDelta,
@@ -197,14 +197,21 @@ export function analyzeRunDiff(
  */
 export async function loadGapAnalysisFile(
   filePath: string,
-  cwd: string = process.cwd()
+  cwd: string = process.cwd(),
+  readOptions?: BoundedReadOptions
 ): Promise<GapAnalysis> {
   const abs = resolve(cwd, filePath);
   let raw: string;
   try {
-    raw = await readFile(abs, 'utf8');
-  } catch {
-    throw new Error(`analyze diff: could not read file: ${abs}`);
+    raw = await readBoundedRegularFile(abs, {
+      maxBytes: readOptions?.maxBytes ?? 10 * 1024 * 1024,
+      allowedRoots: readOptions?.allowedRoots,
+      label: readOptions?.label ?? 'qulib report.json',
+      requireOwnerOnly: readOptions?.requireOwnerOnly,
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`analyze diff: could not read file: ${abs} (${detail})`);
   }
   let parsed: unknown;
   try {

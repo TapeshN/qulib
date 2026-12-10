@@ -188,7 +188,13 @@ Log in manually in the opened window, press ENTER in the terminal, then reuse th
 qulib analyze --url https://app.example.com --auth-storage-state ./qulib-storage-state.json
 ```
 
-For MCP-driven workflows, run `auth init` on the machine where the MCP server runs, then pass `auth: { type: 'storage-state', path: '/absolute/path/to/qulib-storage-state.json' }` to `analyze_app`.
+For MCP-driven workflows, save the origin-filtered owner-only (`0600`) session file inside the MCP session directory (`~/.qulib/sessions`, or `QULIB_MCP_STORAGE_STATE_DIR`):
+
+```bash
+qulib auth init --base-url https://app.example.com --out ~/.qulib/sessions/app-session.json
+```
+
+Then pass the relative session handle `auth: { type: 'storage-state', path: 'app-session.json' }` to `qulib_analyze_app`. Arbitrary paths outside the configured session directory and mixed-origin session bundles are rejected.
 
 ### Detecting auth before you configure anything
 

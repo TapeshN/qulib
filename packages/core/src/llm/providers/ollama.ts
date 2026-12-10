@@ -2,6 +2,7 @@ import type { LlmCallOptions, LlmCallResult, LlmProvider } from '../provider.int
 import type { TelemetrySink } from '../../telemetry/telemetry.interface.js';
 import { emitTelemetry } from '../../telemetry/emit.js';
 import { isNoEgressActive } from '../provider-registry.js';
+import { redactSecretsInText } from '../../security/url-safety.js';
 
 export const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
 export const DEFAULT_OLLAMA_MODEL = 'qwen3.5:9b';
@@ -73,10 +74,12 @@ export class OllamaProvider implements LlmProvider {
       assertLoopbackBaseUrl(this.baseUrl, 'OllamaProvider.call');
     }
 
+    const safePrompt = redactSecretsInText(prompt);
+    const safeSystem = options?.system ? redactSecretsInText(options.system) : undefined;
     const started = Date.now();
     emitTelemetry(this.telemetry, 'llm.call.started', this.sessionId, {
       model: this.model,
-      promptLength: prompt.length,
+      promptLength: safePrompt.length,
       provider: this.name,
     });
 
@@ -85,14 +88,15 @@ export class OllamaProvider implements LlmProvider {
 
     try {
       const messages: Array<{ role: 'system' | 'user'; content: string }> = [];
-      if (options?.system) {
-        messages.push({ role: 'system', content: options.system });
+      if (safeSystem) {
+        messages.push({ role: 'system', content: safeSystem });
       }
-      messages.push({ role: 'user', content: prompt });
+      messages.push({ role: 'user', content: safePrompt });
 
       const response = await fetch(`${this.baseUrl}/api/chat`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
+        redirect: 'manual',
         signal: controller.signal,
         body: JSON.stringify({
           model: this.model,
@@ -105,6 +109,15 @@ export class OllamaProvider implements LlmProvider {
           },
         }),
       });
+
+      if (response.status >= 300 && response.status < 400) {
+        throw new Error(
+          `No-egress violation: OllamaProvider refuses HTTP redirect (${response.status}) to prevent prompt exfiltration.`
+        );
+      }
+      if (this.noEgress && response.url) {
+        assertLoopbackBaseUrl(response.url, 'OllamaProvider.response');
+      }
 
       if (!response.ok) {
         const errBody = await response.text();

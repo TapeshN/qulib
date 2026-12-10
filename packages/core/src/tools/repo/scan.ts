@@ -81,7 +81,10 @@ export async function scanRepo(repoPath: string, budgetOverrides?: RepoScanBudge
     { ignore: IGNORE_PATTERNS }
   );
   for (const file of appRouterFiles) {
-    if (routes.length >= MAX_REPO_ROUTES) break;
+    if (routes.length >= MAX_REPO_ROUTES) {
+      tracker.markTruncated(1, 'maxRepoRoutes', `Repository route cap (${MAX_REPO_ROUTES}) reached; remaining routes omitted.`);
+      break;
+    }
     const rel = toPosix(relative(repoPath, file));
     const routeSegment = rel
       .replace(/^(?:apps\/[^/]+\/)?(?:src\/)?app\/?/, '')
@@ -100,7 +103,10 @@ export async function scanRepo(repoPath: string, budgetOverrides?: RepoScanBudge
     { ignore: [...IGNORE_PATTERNS, '**/pages/api/**', '**/src/pages/api/**'] }
   );
   for (const file of pagesRouterFiles) {
-    if (routes.length >= MAX_REPO_ROUTES) break;
+    if (routes.length >= MAX_REPO_ROUTES) {
+      tracker.markTruncated(1, 'maxRepoRoutes', `Repository route cap (${MAX_REPO_ROUTES}) reached; remaining routes omitted.`);
+      break;
+    }
     const rel = toPosix(relative(repoPath, file));
     const name = basename(rel);
     if (name.startsWith('_')) continue;
@@ -124,7 +130,10 @@ export async function scanRepo(repoPath: string, budgetOverrides?: RepoScanBudge
     { ignore: IGNORE_PATTERNS }
   );
   for (const file of svelteAndAstroFiles) {
-    if (routes.length >= MAX_REPO_ROUTES) break;
+    if (routes.length >= MAX_REPO_ROUTES) {
+      tracker.markTruncated(1, 'maxRepoRoutes', `Repository route cap (${MAX_REPO_ROUTES}) reached; remaining routes omitted.`);
+      break;
+    }
     const rel = toPosix(relative(repoPath, file));
     const routeSegment = rel
       .replace(/^(?:apps\/[^/]+\/)?src\/(?:routes|pages)\/?/, '')
@@ -138,13 +147,20 @@ export async function scanRepo(repoPath: string, budgetOverrides?: RepoScanBudge
     ignore: IGNORE_PATTERNS,
   });
   for (const file of expressFiles) {
-    if (routes.length >= MAX_REPO_ROUTES || tracker.isDeadlineExceeded()) break;
+    if (routes.length >= MAX_REPO_ROUTES) {
+      tracker.markTruncated(1, 'maxRepoRoutes', `Repository route cap (${MAX_REPO_ROUTES}) reached; remaining routes omitted.`);
+      break;
+    }
+    if (tracker.isDeadlineExceeded()) break;
     const content = await tracker.readBoundedTextFile(file);
     if (content === null) continue;
     const rel = toPosix(relative(repoPath, file));
     const routeRegex = /router\.(get|post|put|delete|patch)\s*\(\s*['"`]([^'"`]+)/gi;
     for (const match of content.matchAll(routeRegex)) {
-      if (routes.length >= MAX_REPO_ROUTES) break;
+      if (routes.length >= MAX_REPO_ROUTES) {
+        tracker.markTruncated(1, 'maxRepoRoutes', `Repository route cap (${MAX_REPO_ROUTES}) reached; remaining routes omitted.`);
+        break;
+      }
       const method = match[1]?.toUpperCase() as 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
       const routePath = normalizeRoutePath(match[2] ?? '/');
       routes.push({ path: routePath, file: rel, method });
@@ -164,7 +180,11 @@ export async function scanRepo(repoPath: string, budgetOverrides?: RepoScanBudge
   );
   const testFiles: RepoAnalysis['testFiles'] = [];
   for (const file of [...new Set(testFilePaths)]) {
-    if (testFiles.length >= MAX_REPO_TEST_FILES || tracker.isDeadlineExceeded()) break;
+    if (testFiles.length >= MAX_REPO_TEST_FILES) {
+      tracker.markTruncated(1, 'maxRepoTestFiles', `Repository test-file cap (${MAX_REPO_TEST_FILES}) reached; remaining test files omitted.`);
+      break;
+    }
+    if (tracker.isDeadlineExceeded()) break;
     const content = await tracker.readBoundedTextFile(file);
     if (content === null) continue;
     const rel = toPosix(relative(repoPath, file));
@@ -192,7 +212,11 @@ export async function scanRepo(repoPath: string, budgetOverrides?: RepoScanBudge
   const missingTestIds: string[] = [];
   let interactiveTsxFilesScanned = 0;
   for (const file of tsxFiles) {
-    if (missingTestIds.length >= MAX_MISSING_TEST_IDS || tracker.isDeadlineExceeded()) break;
+    if (missingTestIds.length >= MAX_MISSING_TEST_IDS) {
+      tracker.markTruncated(1, 'maxMissingTestIds', `Missing test-id cap (${MAX_MISSING_TEST_IDS}) reached; remaining TSX files omitted.`);
+      break;
+    }
+    if (tracker.isDeadlineExceeded()) break;
     const content = await tracker.readBoundedTextFile(file);
     if (content === null) continue;
     const rel = toPosix(relative(repoPath, file));
@@ -213,12 +237,23 @@ export async function scanRepo(repoPath: string, budgetOverrides?: RepoScanBudge
     }
   }
 
-  const base: Omit<RepoAnalysis, 'framework' | 'automationMaturity'> = {
+  routes.sort((a, b) => `${a.path}:${a.method}:${a.file}`.localeCompare(`${b.path}:${b.method}:${b.file}`));
+  testFiles.sort((a, b) => a.file.localeCompare(b.file));
+
+  let framework: RepoAnalysis['framework'];
+  try {
+    framework = await detectFramework(repoPath, tracker);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    console.warn(`[qulib] framework detection failed for ${repoPath}: ${msg}`);
+  }
+
+  const base: Omit<RepoAnalysis, 'automationMaturity'> = {
     scannedAt: new Date().toISOString(),
     repoPath,
     routes,
     testFiles,
-    missingTestIds: [...new Set(missingTestIds)],
+    missingTestIds: [...new Set(missingTestIds)].sort(),
     interactiveTsxFilesScanned,
     cypressStructure: {
       detected: cypressRoot.length > 0,
@@ -230,18 +265,17 @@ export async function scanRepo(repoPath: string, budgetOverrides?: RepoScanBudge
       existingE2eFiles,
       existingComponentFiles,
     },
+    ...(framework ? { framework } : {}),
+    ...(tracker.truncated
+      ? {
+          truncated: true,
+          omittedCount: Math.max(1, tracker.omittedCount),
+        }
+      : {}),
+    ...(tracker.warnings.length > 0 ? { scanWarnings: [...tracker.warnings] } : {}),
   };
 
-  let parsed = RepoAnalysisSchema.parse(base);
-
-  try {
-    const framework = await detectFramework(repoPath);
-    parsed = RepoAnalysisSchema.parse({ ...parsed, framework });
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    console.warn(`[qulib] framework detection failed for ${repoPath}: ${msg}`);
-  }
-
+  const parsed = RepoAnalysisSchema.parse(base);
   const automationMaturity = computeAutomationMaturity(parsed);
   return RepoAnalysisSchema.parse({ ...parsed, automationMaturity });
 }

@@ -1,8 +1,10 @@
 import type { LlmCallOptions, LlmCallResult, LlmProvider } from '../provider.interface.js';
 import type { TelemetrySink } from '../../telemetry/telemetry.interface.js';
 import { emitTelemetry } from '../../telemetry/emit.js';
+import { redactSecretsInText } from '../../security/url-safety.js';
 
 const DEFAULT_MODEL = 'claude-haiku-4-5-20251001';
+const DEFAULT_ANTHROPIC_TIMEOUT_MS = 30_000;
 
 function estimateTokensFromChars(chars: number): number {
   return Math.max(0, Math.ceil(chars / 4));
@@ -10,6 +12,7 @@ function estimateTokensFromChars(chars: number): number {
 
 export type AnthropicProviderOptions = {
   model?: string;
+  timeoutMs?: number;
   telemetry?: TelemetrySink;
   sessionId?: string;
 };
@@ -17,11 +20,13 @@ export type AnthropicProviderOptions = {
 export class AnthropicProvider implements LlmProvider {
   readonly name = 'anthropic';
   readonly model: string;
+  private readonly timeoutMs: number;
   private readonly telemetry?: TelemetrySink;
   private readonly sessionId: string;
 
   constructor(options?: AnthropicProviderOptions) {
     this.model = options?.model ?? DEFAULT_MODEL;
+    this.timeoutMs = options?.timeoutMs ?? DEFAULT_ANTHROPIC_TIMEOUT_MS;
     this.telemetry = options?.telemetry;
     this.sessionId = options?.sessionId ?? 'anonymous';
   }
@@ -30,16 +35,23 @@ export class AnthropicProvider implements LlmProvider {
     const apiKey = process.env.ANTHROPIC_API_KEY;
     if (!apiKey) throw new Error('ANTHROPIC_API_KEY is not set');
 
+    const safePrompt = redactSecretsInText(prompt);
+    const safeSystem = options?.system ? redactSecretsInText(options.system) : undefined;
     const started = Date.now();
     emitTelemetry(this.telemetry, 'llm.call.started', this.sessionId, {
       model: this.model,
-      promptLength: prompt.length,
+      promptLength: safePrompt.length,
       provider: this.name,
     });
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 
     try {
       const response = await fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
+        redirect: 'error',
+        signal: controller.signal,
         headers: {
           'x-api-key': apiKey,
           'anthropic-version': '2023-06-01',
@@ -49,8 +61,8 @@ export class AnthropicProvider implements LlmProvider {
           model: this.model,
           max_tokens: maxOutputTokens,
           ...(options?.temperature !== undefined ? { temperature: options.temperature } : {}),
-          ...(options?.system ? { system: options.system } : {}),
-          messages: [{ role: 'user', content: prompt }],
+          ...(safeSystem ? { system: safeSystem } : {}),
+          messages: [{ role: 'user', content: safePrompt }],
         }),
       });
 
@@ -114,13 +126,23 @@ export class AnthropicProvider implements LlmProvider {
       if (err instanceof Error && err.message.startsWith('LLM call failed:')) {
         throw err;
       }
-      const msg = err instanceof Error ? err.message : String(err);
+      const isAbort = err instanceof Error && (err.name === 'AbortError' || controller.signal.aborted);
+      const msg = isAbort
+        ? `Anthropic LLM call timed out after ${this.timeoutMs}ms`
+        : err instanceof Error
+        ? err.message
+        : String(err);
       emitTelemetry(this.telemetry, 'llm.call.failed', this.sessionId, {
         model: this.model,
         error: msg.slice(0, 500),
         provider: this.name,
       });
+      if (isAbort) {
+        throw new Error(msg);
+      }
       throw err;
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

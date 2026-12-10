@@ -9,7 +9,12 @@ import type { AnalyzeProgressSink } from '../../harness/progress-log.js';
 import { launchBrowser } from '../explorers/browser.js';
 import { BUILT_IN_OAUTH_PROVIDERS, type OAuthProvider } from './providers.js';
 import { loadUserProviders } from './custom-providers.js';
-import { assertHttpUrl, sanitizeUrlForOutput } from '../../security/url-safety.js';
+import { sanitizeUrlForOutput } from '../../security/url-safety.js';
+import {
+  assertAllowedBrowserTargetUrl,
+  installContextSecurityFirewall,
+  type BrowserNetworkPolicy,
+} from '../../security/network-policy.js';
 
 type ProviderWithSource = OAuthProvider & { source: 'built-in' | 'user-local' };
 
@@ -260,13 +265,15 @@ async function probeUserLocalProviderClick(
 export async function exploreAuth(
   url: string,
   timeoutMs = 20000,
-  progress?: AnalyzeProgressSink
+  progress?: AnalyzeProgressSink,
+  networkPolicy?: BrowserNetworkPolicy
 ): Promise<AuthExploration> {
-  const entryParsed = assertHttpUrl(url, 'url');
+  const entryParsed = await assertAllowedBrowserTargetUrl(url, networkPolicy, 'url');
   const safeEntryUrl = sanitizeUrlForOutput(url);
   const browser = await launchBrowser();
   try {
     const context = await browser.newContext();
+    await installContextSecurityFirewall(context, { readOnlyMode: true, networkPolicy });
     const page = await context.newPage();
 
     progress?.info(`explore_auth URL=${safeEntryUrl}`);

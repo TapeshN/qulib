@@ -215,16 +215,73 @@ function describeSelector(pick: ResilientSelector | undefined): string {
  * path Cypress/Playwright resolve against their own configured baseUrl, not
  * a hard-coded origin that may not match the app under test.
  */
-function pathFromUrl(url: string): string {
+const SENSITIVE_QUERY_PARAM_RE =
+  /^(?:token|access_token|id_token|refresh_token|api[-_]?key|apikey|key|secret|password|passwd|sig|signature|auth|auth_token|code|magic_token|invite_token|jwt|session|session_id|sid|bearer)$/i;
+
+const SENSITIVE_SELECTOR_RE =
+  /(?:password|passwd|passcode|secret|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|otp|totp|cvv|cvc|ssn|pin[-_]?code|type\s*=\s*["']?password)/i;
+
+const SECRET_LIKE_VALUE_RE =
+  /^(?:Bearer\s+\S+|Basic\s+[A-Za-z0-9+/=]{8,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})$/i;
+
+export const RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER = '{{REDACTED_CREDENTIAL}}';
+
+function sanitizeQueryParams(searchParams: URLSearchParams): { search: string; redactedAny: boolean } {
+  const entries = [...searchParams.entries()];
+  if (entries.length === 0) return { search: '', redactedAny: false };
+  const next = new URLSearchParams();
+  let redactedAny = false;
+  for (const [k, v] of entries) {
+    if (SENSITIVE_QUERY_PARAM_RE.test(k) || SECRET_LIKE_VALUE_RE.test(v)) {
+      redactedAny = true;
+      continue;
+    }
+    next.append(k, v);
+  }
+  const rendered = next.toString();
+  return { search: rendered ? `?${rendered}` : '', redactedAny };
+}
+
+function sanitizeRecorderDisplayUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const { search } = sanitizeQueryParams(u.searchParams);
+    return `${u.protocol}//${u.host}${u.pathname}${search}`;
+  } catch {
+    return rawUrl.split('?')[0]!.split('#')[0]!;
+  }
+}
+
+function pathFromUrl(url: string): { path: string; redactedQuery: boolean } {
   try {
     const u = new URL(url);
-    const path = `${u.pathname}${u.search}`;
-    return path.length > 0 ? path : '/';
+    const { search, redactedAny } = sanitizeQueryParams(u.searchParams);
+    const path = `${u.pathname}${search}`;
+    return { path: path.length > 0 ? path : '/', redactedQuery: redactedAny || Boolean(u.username || u.password || u.hash) };
   } catch {
-    // Not an absolute URL. Keep it as a path rather than throwing — a
-    // malformed navigate URL is a warning-worthy oddity, not a hard failure.
-    return url.startsWith('/') ? url : `/${url}`;
+    const qIdx = url.indexOf('?');
+    const cleanBase = (qIdx >= 0 ? url.slice(0, qIdx) : url).split('#')[0]!;
+    if (qIdx >= 0) {
+      const rawQuery = url.slice(qIdx + 1).split('#')[0]!;
+      const { search, redactedAny } = sanitizeQueryParams(new URLSearchParams(rawQuery));
+      const base = cleanBase.startsWith('/') ? cleanBase : `/${cleanBase}`;
+      return { path: `${base}${search}`, redactedQuery: redactedAny };
+    }
+    return { path: cleanBase.startsWith('/') ? cleanBase : `/${cleanBase}`, redactedQuery: url.includes('#') };
   }
+}
+
+function isSensitiveRecorderField(allSelectors: string[][] | undefined, pickedSelector: string, value: string): boolean {
+  if (SENSITIVE_SELECTOR_RE.test(pickedSelector)) return true;
+  if (allSelectors) {
+    for (const group of allSelectors) {
+      for (const sel of group) {
+        if (SENSITIVE_SELECTOR_RE.test(sel)) return true;
+      }
+    }
+  }
+  if (value && SECRET_LIKE_VALUE_RE.test(value.trim())) return true;
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -294,9 +351,10 @@ export function importRecorderFlow(raw: unknown): RecorderImportResult {
   const pushAssertedEvents = (step: RecorderStep, index: number): void => {
     for (const event of step.assertedEvents ?? []) {
       if (event.type === 'navigation' && event.url) {
+        const safeEventUrl = sanitizeRecorderDisplayUrl(event.url);
         steps.push({
           action: 'assert-visible',
-          description: `Expect navigation to complete: ${event.url}${event.title ? ` ("${event.title}")` : ''}`,
+          description: `Expect navigation to complete: ${safeEventUrl}${event.title ? ` ("${event.title}")` : ''}`,
         });
       } else if (event.type === 'navigation') {
         warnings.push(`step ${index}: assertedEvents navigation had no url — skipped assertion`);
@@ -333,9 +391,18 @@ export function importRecorderFlow(raw: unknown): RecorderImportResult {
           warnings.push(`navigate step at index ${index} has no url — skipped`);
           break;
         }
-        const path = pathFromUrl(url);
+        const { path, redactedQuery } = pathFromUrl(url);
+        if (redactedQuery) {
+          warnings.push(
+            `navigate step at index ${index}: stripped credential/token URL components before rendering generated test source`
+          );
+        }
         if (targetPath === undefined) targetPath = path;
-        steps.push({ action: 'navigate', target: path, description: `Navigate to ${url}` });
+        steps.push({
+          action: 'navigate',
+          target: path,
+          description: `Navigate to ${sanitizeRecorderDisplayUrl(url)}`,
+        });
         break;
       }
 
@@ -364,7 +431,14 @@ export function importRecorderFlow(raw: unknown): RecorderImportResult {
           break;
         }
         lastTarget = pick.selector;
-        const value = step.value ?? '';
+        const rawValue = step.value ?? '';
+        const sensitiveField = isSensitiveRecorderField(step.selectors, pick.selector, rawValue);
+        const value = sensitiveField ? RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER : rawValue;
+        if (sensitiveField && rawValue.length > 0) {
+          warnings.push(
+            `change step at index ${index}: redacted sensitive input value for ${describeSelector(pick)} — replace ${RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER} with an environment-variable fixture`
+          );
+        }
         steps.push({
           action: 'type',
           target: pick.selector,

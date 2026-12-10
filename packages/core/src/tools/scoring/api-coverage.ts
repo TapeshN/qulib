@@ -113,8 +113,31 @@ export function computeApiCoverage(
   apiSurface: ApiSurface
 ): ApiCoverageResult {
   const endpoints = apiSurface.endpoints;
+  const isIncomplete = Boolean(apiSurface.truncated || repo.truncated);
+  const totalOmitted = (apiSurface.omittedCount ?? 0) + (repo.omittedCount ?? 0);
+  const incompleteWarnings = [
+    ...new Set([...(apiSurface.scanWarnings ?? []), ...(repo.scanWarnings ?? [])]),
+  ];
 
-  // Not applicable when there are no API endpoints
+  if (endpoints.length === 0 && isIncomplete) {
+    const reason = `Repository or API discovery truncated (${Math.max(1, totalOmitted)} item(s) omitted); refusing to score partial inventory as complete coverage.`;
+    const dim: AutomationMaturityDimension = {
+      dimension: 'api-test-coverage',
+      score: 0,
+      weight: W_API_COVERAGE,
+      evidence: [reason, ...incompleteWarnings],
+      recommendations: [
+        'Scope scan to a narrower subpackage or raise scan budgets so complete API surface inventory can be witnessed.',
+      ],
+      applicability: 'unknown' as AutomationMaturityApplicability,
+      reason,
+      guidance:
+        'Incomplete repository/API inventories fail closed as unknown so release gates never treat truncated subsets as full coverage.',
+    };
+    return { dimension: dim, endpointCoverage: [], untestedHighSeverityCount: 0, untestedMediumSeverityCount: 0 };
+  }
+
+  // Not applicable when there are genuinely no API endpoints in a complete scan
   if (endpoints.length === 0) {
     const dim: AutomationMaturityDimension = {
       dimension: 'api-test-coverage',
@@ -191,17 +214,28 @@ export function computeApiCoverage(
     ? ` (${apiSurface.openApiSpecsFound} OpenAPI spec(s) parsed — Tier1 high-confidence)`
     : '';
 
+  const incompleteReason = isIncomplete
+    ? `Repository or API discovery hit scan/size/endpoint budget limits (${Math.max(1, totalOmitted)} item(s) omitted); refusing to score partial inventory as complete coverage.`
+    : undefined;
+
   const dim: AutomationMaturityDimension = {
     dimension: 'api-test-coverage',
-    score,
+    score: isIncomplete ? 0 : score,
     weight: W_API_COVERAGE,
     evidence: [
-      `${coveredCount}/${endpoints.length} API endpoints appear covered by test files${specNote}.`,
+      ...(incompleteReason ? [incompleteReason, ...incompleteWarnings] : []),
+      `${coveredCount}/${endpoints.length} retained API endpoints appear covered by test files${specNote}.`,
       ...evidence.slice(0, 10),
       ...(evidence.length > 10 ? [`… and ${evidence.length - 10} more endpoint(s)`] : []),
     ],
-    recommendations,
-    applicability: 'applicable',
+    recommendations: isIncomplete
+      ? [
+          'Scope scan to a narrower subpackage or raise scan budgets so complete API surface inventory can be witnessed.',
+          ...recommendations,
+        ]
+      : recommendations,
+    applicability: isIncomplete ? 'unknown' : 'applicable',
+    ...(incompleteReason ? { reason: incompleteReason } : {}),
   };
 
   return { dimension: dim, endpointCoverage, untestedHighSeverityCount, untestedMediumSeverityCount };

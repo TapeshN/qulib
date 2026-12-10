@@ -2,6 +2,7 @@ import type { Page } from '@playwright/test';
 import type { AuthPath } from '../schemas/config.schema.js';
 import { BUILT_IN_OAUTH_PROVIDERS } from '../tools/auth/providers.js';
 import { waitForReturnToOrigin } from '../tools/auth/detect.js';
+import { assertEffectiveFormActionsApproved } from '../tools/auth/apply.js';
 import {
   assertApprovedAuthOrigin,
   assertHttpUrl,
@@ -59,6 +60,28 @@ export async function runAutomatedAuthLogin(params: {
   const { chromium } = await import('@playwright/test');
   const browser = await chromium.launch({ headless: !params.headed });
   const context = await browser.newContext();
+  let abortedCrossOriginSubmit: string | null = null;
+  await context.route('**/*', async (route) => {
+    const req = route.request();
+    const method = req.method().toUpperCase();
+    const resourceType = req.resourceType();
+    try {
+      const u = new URL(req.url());
+      if (
+        ((method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') || resourceType === 'document') &&
+        (u.protocol === 'http:' || u.protocol === 'https:') &&
+        !approvedOrigins.has(u.origin)
+      ) {
+        abortedCrossOriginSubmit = u.origin;
+        await route.abort('accessdenied');
+        return;
+      }
+    } catch {
+      await route.abort('accessdenied');
+      return;
+    }
+    await route.continue();
+  });
   const page = await context.newPage();
   let confirmed = false;
   try {
@@ -86,6 +109,16 @@ export async function runAutomatedAuthLogin(params: {
 
     for (const field of params.path.requirements.fields) {
       assertApprovedAuthOrigin(page.url(), approvedOrigins, `before filling field "${field.name}"`);
+      const nameJsonCheck = JSON.stringify(field.name);
+      await assertEffectiveFormActionsApproved(
+        page,
+        {
+          username: `input[name=${nameJsonCheck}], select[name=${nameJsonCheck}]`,
+          submit: 'button[type="submit"], input[type="submit"]',
+        },
+        approvedOrigins,
+        `before filling field "${field.name}"`
+      );
       const val = params.credentials[field.name];
       const nameJson = JSON.stringify(field.name);
       const inputByName = `input[name=${nameJson}]`;
@@ -115,11 +148,22 @@ export async function runAutomatedAuthLogin(params: {
     }
 
     assertApprovedAuthOrigin(page.url(), approvedOrigins, 'before login submit');
+    await assertEffectiveFormActionsApproved(
+      page,
+      { submit: 'button[type="submit"], input[type="submit"]' },
+      approvedOrigins,
+      'before login submit'
+    );
     const preSubmit = page.url();
     try {
       await page.locator('button[type="submit"]').first().click({ timeout: 8000 });
     } catch {
       await page.locator('input[type="password"]').first().press('Enter');
+    }
+    if (abortedCrossOriginSubmit) {
+      throw new Error(
+        `Refusing credential submission: login attempted to submit or redirect to unapproved origin "${abortedCrossOriginSubmit}".`
+      );
     }
 
     if (params.successUrlContains && params.successUrlContains.trim().length > 0) {

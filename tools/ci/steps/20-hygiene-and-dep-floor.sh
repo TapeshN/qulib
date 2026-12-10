@@ -16,4 +16,4 @@ node --import tsx/esm --test \
   packages/core/src/__tests__/security-hardening.test.ts \
   packages/mcp/src/__tests__/security-hardening.test.ts
 
-ci_summary "vocabulary hygiene + dep floors + 13/13 Daybreak security boundary controls PASS"
+ci_summary "vocabulary hygiene + dep floors + 28/28 Daybreak security boundary controls PASS"

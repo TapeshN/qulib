@@ -1,6 +1,7 @@
 import type { TestAdapter } from './adapter.interface.js';
 import type { NeutralScenario, GeneratedTest, TestStep } from '../schemas/gap-analysis.schema.js';
 import { sanitizeForComment } from './comment-safety.js';
+import { isSafeScenarioNetworkTarget } from '../security/scenario-sanitizer.js';
 
 function slugify(title: string): string {
   return title
@@ -14,8 +15,13 @@ function renderStep(step: TestStep): string {
   const v = step.value != null ? JSON.stringify(step.value) : null;
 
   switch (step.action) {
-    case 'navigate':
-      return `    await page.goto(${JSON.stringify(step.target ?? step.value ?? '/')});`;
+    case 'navigate': {
+      const navTarget = step.target ?? step.value ?? '/';
+      if (!isSafeScenarioNetworkTarget(navTarget)) {
+        return `    // QUARANTINED unsafe external/non-relative navigate target: ${sanitizeForComment(navTarget)}`;
+      }
+      return `    await page.goto(${JSON.stringify(navTarget)});`;
+    }
     case 'click':
       return t ? `    await page.locator(${t}).click();` : `    // click: ${sanitizeForComment(step.description)}`;
     case 'type':
@@ -58,8 +64,13 @@ function renderStep(step: TestStep): string {
         : `    // assert-count: ${sanitizeForComment(step.description)}`;
     case 'wait':
       return `    await page.waitForTimeout(${parseInt(step.value ?? '1000', 10)});`;
-    case 'api-call':
-      return `    expect((await page.request.get(${JSON.stringify(step.target ?? step.value ?? '/')})).status()).toBe(200);`;
+    case 'api-call': {
+      const apiTarget = step.target ?? step.value ?? '/';
+      if (!isSafeScenarioNetworkTarget(apiTarget)) {
+        return `    // QUARANTINED unsafe external/non-relative api-call target: ${sanitizeForComment(apiTarget)}`;
+      }
+      return `    expect((await page.request.get(${JSON.stringify(apiTarget)})).status()).toBe(200);`;
+    }
     default:
       return `    // TODO: ${sanitizeForComment(step.description)}`;
   }
@@ -102,7 +113,11 @@ function renderRecipeStep(step: TestStep, scenario: NeutralScenario): string | n
 
   // seed / rbac / api-health: method-aware and status-aware request assertions
   if (step.action === 'api-call') {
-    const urlLit = JSON.stringify(step.target ?? '/');
+    const rawTarget = step.target ?? '/';
+    if (!isSafeScenarioNetworkTarget(rawTarget)) {
+      return `    // QUARANTINED unsafe external/non-relative api-call target: ${sanitizeForComment(rawTarget)}`;
+    }
+    const urlLit = JSON.stringify(rawTarget);
     if (step.value === 'POST') {
       return `    expect([200, 201, 204]).toContain((await page.request.post(${urlLit})).status());`;
     }

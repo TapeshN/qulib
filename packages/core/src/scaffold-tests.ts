@@ -1,13 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import { analyzeApp } from './analyze.js';
 import { createAdapter } from './adapters/adapter-factory.js';
 import { validateGeneratedTests, type SpecValidationReport } from './adapters/validate-specs.js';
 import { expandRecipes } from './recipes/index.js';
-import type { NeutralScenario, GeneratedTest } from './schemas/gap-analysis.schema.js';
+import { NeutralScenarioSchema, type NeutralScenario, type GeneratedTest } from './schemas/gap-analysis.schema.js';
+import type { Route } from './schemas/route-inventory.schema.js';
 import type { AdapterType } from './schemas/config.schema.js';
 import type { AnalyzeProgressSink } from './harness/progress-log.js';
 import type { TelemetrySink } from './telemetry/telemetry.interface.js';
 import type { RecipeId, RecipeConfig } from './schemas/recipe.schema.js';
 import { assertHttpUrl, sanitizeUrlForOutput } from './security/url-safety.js';
+import type { BrowserNetworkPolicy } from './security/network-policy.js';
 
 export const MAX_SCAFFOLD_SCENARIOS = 60;
 export const MAX_SCAFFOLD_GENERATED_CODE_BYTES = 512 * 1024;
@@ -30,6 +33,10 @@ export interface ScaffoldOptions {
    * Only consulted when `recipes` is non-empty.
    */
   recipeConfig?: RecipeConfig;
+  /**
+   * Optional SSRF / destination allowlist enforced when `scaffoldTests` crawls `url`.
+   */
+  networkPolicy?: BrowserNetworkPolicy;
 }
 
 export interface ProjectConfig {
@@ -129,6 +136,58 @@ function buildPlaywrightProjectConfig(url: string): ProjectConfig {
   };
 }
 
+function buildDiscoveredRouteSmokeScenarios(
+  routes: Route[],
+  framework: Extract<AdapterType, 'cypress-e2e' | 'playwright'>
+): NeutralScenario[] {
+  const seenPaths = new Set<string>();
+  const out: NeutralScenario[] = [];
+
+  for (const route of routes) {
+    if (out.length >= 10) break;
+    const status = route.statusCode ?? 0;
+    if (status < 200 || status >= 400) continue;
+    if (!route.path.startsWith('/') || seenPaths.has(route.path)) continue;
+    seenPaths.add(route.path);
+
+    const hasMainLandmark = Boolean(route.semanticElements?.some((el) => el.tag === 'main'));
+    const primarySelector = hasMainLandmark ? 'main' : 'body';
+    const titleSuffix = route.pageTitle ? ` (${route.pageTitle})` : '';
+
+    out.push(
+      NeutralScenarioSchema.parse({
+        id: randomUUID(),
+        title: `Route smoke — ${route.path}`,
+        description: `Verify discovered route ${route.path}${titleSuffix} renders cleanly`,
+        targetPath: route.path,
+        steps: [
+          {
+            action: 'navigate',
+            target: route.path,
+            description: `Navigate to ${route.path}`,
+          },
+          {
+            action: 'assert-visible',
+            target: primarySelector,
+            description: `Assert ${primarySelector} landmark is visible on ${route.path}`,
+          },
+        ],
+        tags: ['route-smoke'],
+        recommendations: [
+          {
+            adapter: framework,
+            reason: 'Derived from healthy crawled route inventory',
+            confidence: 'high',
+          },
+        ],
+        sourceGapIds: [],
+      })
+    );
+  }
+
+  return out;
+}
+
 export async function scaffoldTests(
   url: string,
   options: ScaffoldOptions = {}
@@ -166,11 +225,17 @@ export async function scaffoldTests(
         explorer: 'playwright',
         defaultAdapter: framework,
         adapters: [framework],
+        ...(options.networkPolicy ? { networkPolicy: options.networkPolicy } : {}),
       },
       progressLog: options.progressLog,
       telemetry: options.telemetry,
     });
-    scenarios = result.gapAnalysis.scenarios;
+    scenarios =
+      result.gapAnalysis.scenarios.length > 0
+        ? result.gapAnalysis.scenarios
+        : result.status !== 'blocked'
+          ? buildDiscoveredRouteSmokeScenarios(result.routeInventory.routes, framework)
+          : [];
   }
 
   // Expand any requested recipes and append their scenarios (additive — never replace).

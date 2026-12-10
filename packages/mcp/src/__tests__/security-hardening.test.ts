@@ -1,9 +1,27 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { summarizeAnalyzeResult } from '../summarize-analyze-result.js';
 import { resolveJourneyScenarios, MAX_MCP_JOURNEYS } from '../journey-input.js';
-import { handleValidateSpec } from '../index.js';
-import { HttpUrlSchema, computeProvenanceScore, type AnalyzeResult } from '@qulib/core';
+import {
+  handleAnalyzeApp,
+  handleQulibDiff,
+  handleScaffoldTests,
+  handleValidateSpec,
+} from '../index.js';
+import {
+  JUDGE_MAX_CALLS_ENV,
+  JUDGE_MAX_CONCURRENT_ENV,
+  resetJudgeRateLimiter,
+} from '../rate-limit.js';
+import {
+  HttpUrlSchema,
+  RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER,
+  computeProvenanceScore,
+  type AnalyzeResult,
+} from '@qulib/core';
 
 describe('MCP boundary security hardening (Daybreak scan remediations)', () => {
   it('enforces HttpUrlSchema across deployed-app URLs and strips credentials/bodySnippets in summarizeAnalyzeResult', () => {
@@ -114,5 +132,130 @@ describe('MCP boundary security hardening (Daybreak scan remediations)', () => {
     );
     assert.equal(ps.shipGate, 'no-ship');
     assert.equal(ps.wsr, 0);
+  });
+
+  it('Pass-2 [1, 4, 6, 14]: blocks MCP SSRF targets by default, redacts Recorder secrets in MCP scaffold output, confines qulib_diff to QULIB_MCP_ALLOWED_ROOTS, and charges validate_spec by projected requirement calls', async () => {
+    // [1] MCP handleAnalyzeApp rejects loopback and cloud-metadata SSRF targets by default
+    const loopbackResp = await handleAnalyzeApp({
+      url: 'http://127.0.0.1:9090/internal-admin',
+      enableLlmScenarios: false,
+    });
+    assert.ok(loopbackResp.content[0].text.includes('QULIB_SCAN_FAILED'));
+    assert.ok(loopbackResp.content[0].text.includes('Network policy violation'));
+
+    const metaResp = await handleAnalyzeApp({
+      url: 'http://169.254.169.254/latest/meta-data/',
+      enableLlmScenarios: false,
+    });
+    assert.ok(metaResp.content[0].text.includes('cloud metadata'));
+
+    // [4] MCP handleScaffoldTests redacts captured Recorder passwords and URL tokens before returning generated code
+    const prevTier = process.env.TAP_TIER;
+    process.env.TAP_TIER = 'enterprise';
+    try {
+      const scaffoldResp = await handleScaffoldTests({
+        url: 'https://app.example.com',
+        framework: 'playwright',
+        journeys: [
+          {
+            title: 'Recorded Login',
+            steps: [
+              { type: 'navigate', url: 'https://app.example.com/login?access_token=mcp_url_secret_111' },
+              { type: 'change', selectors: [['#password']], value: 'McpRecordedPassword!999' },
+            ],
+          },
+        ],
+      });
+      const text = scaffoldResp.content[0].text;
+      assert.ok(!text.includes('McpRecordedPassword!999'));
+      assert.ok(!text.includes('mcp_url_secret_111'));
+      assert.ok(text.includes(RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER));
+    } finally {
+      if (prevTier === undefined) delete process.env.TAP_TIER;
+      else process.env.TAP_TIER = prevTier;
+    }
+
+    // [6] MCP handleQulibDiff enforces QULIB_MCP_ALLOWED_ROOTS and regular-file checks
+    const work = await mkdtemp(join(tmpdir(), 'qulib-mcp-roots-'));
+    const prevRoots = process.env.QULIB_MCP_ALLOWED_ROOTS;
+    try {
+      const allowedRoot = join(work, 'allowed');
+      const outsideRoot = join(work, 'outside');
+      await mkdir(allowedRoot, { recursive: true });
+      await mkdir(outsideRoot, { recursive: true });
+      const outsideFile = join(outsideRoot, 'report.json');
+      await writeFile(outsideFile, '{}', 'utf8');
+
+      process.env.QULIB_MCP_ALLOWED_ROOTS = allowedRoot;
+      const diffDenied = await handleQulibDiff({ from: outsideFile, to: outsideFile });
+      assert.ok(diffDenied.content[0].text.includes('QULIB_DIFF_FAILED'));
+      assert.ok(diffDenied.content[0].text.includes('outside configured allowed filesystem roots'));
+
+      const devNullDenied = await handleQulibDiff({ from: '/dev/null', to: '/dev/null' });
+      assert.ok(devNullDenied.content[0].text.includes('QULIB_DIFF_FAILED'));
+    } finally {
+      if (prevRoots === undefined) delete process.env.QULIB_MCP_ALLOWED_ROOTS;
+      else process.env.QULIB_MCP_ALLOWED_ROOTS = prevRoots;
+      await rm(work, { recursive: true, force: true });
+    }
+
+    // [14] MCP handleValidateSpec charges projected requirement count (e.g. 25 calls > 20/min budget) before execution
+    const prevMax = process.env[JUDGE_MAX_CALLS_ENV];
+    const prevConc = process.env[JUDGE_MAX_CONCURRENT_ENV];
+    const prevKey = process.env.ANTHROPIC_API_KEY;
+    const prevTier2 = process.env.TAP_TIER;
+    process.env[JUDGE_MAX_CALLS_ENV] = '20';
+    process.env[JUDGE_MAX_CONCURRENT_ENV] = '2';
+    delete process.env.ANTHROPIC_API_KEY;
+    process.env.TAP_TIER = 'enterprise';
+    resetJudgeRateLimiter();
+    try {
+      const batch25 = Array.from({ length: 25 }, (_, i) => ({
+        id: `req-${i + 1}`,
+        text: `Requirement ${i + 1}`,
+      }));
+      const batchDenied = await handleValidateSpec(
+        {
+          requirements: batch25,
+          observed: { summary: 'Observed app summary' },
+          enableLlmJudge: true,
+        },
+        { sessionId: 'quota-test-session' }
+      );
+      assert.ok(batchDenied.content[0].text.includes('QULIB_RATE_LIMITED'));
+
+      // Smaller batch of 15 succeeds, then follow-up batch of 10 in same session exceeds remaining 5 -> QULIB_RATE_LIMITED
+      const batch15 = batch25.slice(0, 15);
+      const batch10 = batch25.slice(0, 10);
+      const ok15 = await handleValidateSpec(
+        {
+          requirements: batch15,
+          observed: { summary: 'Observed app summary' },
+          enableLlmJudge: true,
+        },
+        { sessionId: 'quota-test-session-2' }
+      );
+      assert.ok(!ok15.content[0].text.includes('QULIB_RATE_LIMITED'));
+
+      const denied10 = await handleValidateSpec(
+        {
+          requirements: batch10,
+          observed: { summary: 'Observed app summary' },
+          enableLlmJudge: true,
+        },
+        { sessionId: 'quota-test-session-2' }
+      );
+      assert.ok(denied10.content[0].text.includes('QULIB_RATE_LIMITED'));
+    } finally {
+      if (prevMax === undefined) delete process.env[JUDGE_MAX_CALLS_ENV];
+      else process.env[JUDGE_MAX_CALLS_ENV] = prevMax;
+      if (prevConc === undefined) delete process.env[JUDGE_MAX_CONCURRENT_ENV];
+      else process.env[JUDGE_MAX_CONCURRENT_ENV] = prevConc;
+      if (prevKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = prevKey;
+      if (prevTier2 === undefined) delete process.env.TAP_TIER;
+      else process.env.TAP_TIER = prevTier2;
+      resetJudgeRateLimiter();
+    }
   });
 });

@@ -11,10 +11,12 @@
  * // The package boundary decision: core = runtime QA analysis, analyzer = static repo intelligence.
  */
 
-import { access, readFile } from 'node:fs/promises';
+import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { FrameworkDetectionSchema, type FrameworkDetectionResult } from '../../schemas/repo-analysis.schema.js';
+import { readBoundedRegularFile } from '../../security/bounded-read.js';
+import type { RepoScanBudgetTracker } from './bounded-fs.js';
 
 async function fileExists(repoPath: string, rel: string): Promise<boolean> {
   try {
@@ -37,13 +39,26 @@ function depNames(pkg: PkgJson): Set<string> {
   ]);
 }
 
-export async function detectFramework(repoPath: string): Promise<FrameworkDetectionResult> {
+export async function detectFramework(
+  repoPath: string,
+  tracker?: RepoScanBudgetTracker
+): Promise<FrameworkDetectionResult> {
   const evidence: string[] = [];
   const testFrameworks = new Set<FrameworkDetectionResult['testFrameworks'][number]>();
 
   let pkg: PkgJson = {};
   try {
-    const raw = await readFile(join(repoPath, 'package.json'), 'utf8');
+    const pkgPath = join(repoPath, 'package.json');
+    const raw = tracker
+      ? await tracker.readBoundedTextFile(pkgPath)
+      : await readBoundedRegularFile(pkgPath, {
+          maxBytes: 1024 * 1024,
+          allowedRoots: [repoPath],
+          label: 'package.json',
+        });
+    if (raw === null) {
+      throw new Error('package.json skipped by repository scan budget');
+    }
     pkg = JSON.parse(raw) as PkgJson;
     evidence.push('read package.json');
   } catch {

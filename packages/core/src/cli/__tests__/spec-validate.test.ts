@@ -2,11 +2,11 @@
  * CLI subprocess tests for `qulib validate`.
  * These tests are OFFLINE — no live URLs; they only use local fixtures.
  *
- * Exit-code contract for --fail-on-violation:
- *   'violates'             → exit 1
- *   'partial'              → exit 1
- *   'insufficient-evidence' → exit 0  (not a violation; no judge was run)
- *   'conforms'             → exit 0
+ * Exit-code contract for --fail-on-violation (fail-closed three-state gate):
+ *   'violates'              → exit 1 (GATE: FAIL)
+ *   'partial'               → exit 1 (GATE: FAIL)
+ *   'insufficient-evidence' → exit 2 (GATE: UNKNOWN; or exit 0 GATE: ADVISORY-SKIP with --allow-insufficient-evidence)
+ *   'conforms'              → exit 0 (GATE: PASS)
  */
 
 import test from 'node:test';
@@ -95,21 +95,39 @@ test('qulib validate --spec --report --json (no key): emits valid JSON with insu
 });
 
 // ---------------------------------------------------------------------------
-// --fail-on-violation: insufficient-evidence should NOT set exit 1
+// --fail-on-violation: fail-closed on insufficient-evidence unless explicitly opted out
 // ---------------------------------------------------------------------------
 
-test('qulib validate --fail-on-violation with insufficient-evidence exits 0', async () => {
+test('qulib validate --fail-on-violation with insufficient-evidence fails closed (exit 2, GATE: UNKNOWN)', async () => {
   const { code, stdout } = await runCli([
     'validate',
     '--spec', SPEC_FILE,
     '--report', REPORT_FILE,
     '--fail-on-violation',
   ]);
-  // insufficient-evidence is NOT a violation — gate should pass
-  assert.equal(code, 0, `Expected exit 0 for insufficient-evidence. Got ${code}. stdout: ${stdout}`);
+  assert.equal(code, 2, `Expected fail-closed exit 2 for insufficient-evidence. Got ${code}. stdout: ${stdout}`);
   assert.ok(
-    stdout.includes('GATE: PASS'),
-    `Expected "GATE: PASS" in stdout. Got: ${stdout}`
+    stdout.includes('GATE: UNKNOWN'),
+    `Expected "GATE: UNKNOWN" in stdout. Got: ${stdout}`
+  );
+  assert.ok(
+    !stdout.includes('GATE: PASS'),
+    `Must never emit GATE: PASS on insufficient-evidence. Got: ${stdout}`
+  );
+});
+
+test('qulib validate --fail-on-violation --allow-insufficient-evidence exits 0 with GATE: ADVISORY-SKIP', async () => {
+  const { code, stdout } = await runCli([
+    'validate',
+    '--spec', SPEC_FILE,
+    '--report', REPORT_FILE,
+    '--fail-on-violation',
+    '--allow-insufficient-evidence',
+  ]);
+  assert.equal(code, 0, `Expected exit 0 with --allow-insufficient-evidence. Got ${code}. stdout: ${stdout}`);
+  assert.ok(
+    stdout.includes('GATE: ADVISORY-SKIP'),
+    `Expected "GATE: ADVISORY-SKIP" in stdout. Got: ${stdout}`
   );
 });
 

@@ -1,8 +1,8 @@
-import { readFile, mkdir } from 'fs/promises';
 import { existsSync } from 'fs';
 import { join, resolve, isAbsolute } from 'path';
 import { ZodError } from 'zod';
 import type { ZodSchema } from 'zod';
+import { readBoundedRegularFile } from '../security/bounded-read.js';
 import { safeWriteFileWithinRoot } from '../security/safe-write.js';
 
 export function resolveScanStateBaseDir(outputDir?: string): string {
@@ -36,7 +36,6 @@ export class StateManager {
   }
 
   async readState<T>(filename: string, schema: ZodSchema<T>): Promise<T> {
-    await mkdir(this.stateDir, { recursive: true });
     const filepath = join(this.stateDir, filename);
     if (!existsSync(filepath)) {
       throw new Error(`State file missing: ${filename} (${filepath})`);
@@ -44,7 +43,11 @@ export class StateManager {
 
     let parsedJson: unknown;
     try {
-      const raw = await readFile(filepath, 'utf8');
+      const raw = await readBoundedRegularFile(filepath, {
+        maxBytes: 10 * 1024 * 1024,
+        allowedRoots: [this.stateDir],
+        label: `state file ${filename}`,
+      });
       parsedJson = JSON.parse(raw);
     } catch (error) {
       if (error instanceof SyntaxError) {

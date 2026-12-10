@@ -69,9 +69,10 @@ test('importRecorderFlow: real on-disk fixture converts to a valid NeutralScenar
   // Password) — Recorder cannot tell a <select>/checkbox/radio from a text
   // input, so every change step is warned about, never silently guessed at
   // with false confidence.
-  assert.equal(warnings.length, 3);
+  assert.equal(warnings.length, 4);
   assert.ok(warnings.some((w) => w.includes('setViewport step at index 0 is informational only')));
   assert.equal(warnings.filter((w) => w.includes('may be a non-text-input element')).length, 2);
+  assert.ok(warnings.some((w) => w.includes('redacted sensitive input value')));
 
   const actions = scenario.steps.map((s) => s.action);
   assert.deepEqual(actions, [
@@ -104,7 +105,7 @@ test('importRecorderFlow: real on-disk fixture converts to a valid NeutralScenar
 
   const typePasswordStep = scenario.steps[5]!;
   assert.equal(typePasswordStep.target, 'aria/Password');
-  assert.equal(typePasswordStep.value, 'correct-horse-battery');
+  assert.equal(typePasswordStep.value, '{{REDACTED_CREDENTIAL}}');
 
   const keyDownStep = scenario.steps[6]!;
   assert.equal(keyDownStep.action, 'key-press');

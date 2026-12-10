@@ -15,16 +15,17 @@ import {
   sanitizeHeadersForRetention,
   sanitizeUrlForOutput,
 } from '../../security/url-safety.js';
-
-function crawlHostKey(hostname: string): string {
-  return hostname.replace(/^www\./i, '').toLowerCase();
-}
+import {
+  assertAllowedBrowserTargetUrl,
+  installContextSecurityFirewall,
+} from '../../security/network-policy.js';
 
 function isInternalHref(href: string, baseUrlStr: string): boolean {
   try {
     const u = new URL(href);
     const base = new URL(baseUrlStr);
-    return u.protocol === base.protocol && crawlHostKey(u.hostname) === crawlHostKey(base.hostname);
+    // Strict full-origin equality (scheme + exact hostname + exact port)
+    return (u.protocol === 'http:' || u.protocol === 'https:') && u.origin === base.origin;
   } catch {
     return false;
   }
@@ -92,14 +93,25 @@ async function settlePageForSpa(page: Page, timeoutMs: number): Promise<void> {
 
 export class PlaywrightExplorer implements AppExplorer {
   async explore(baseUrl: string, config: HarnessConfig, artifacts?: RunArtifactsOptions): Promise<RouteInventory> {
-    assertHttpUrl(baseUrl, 'baseUrl');
+    await assertAllowedBrowserTargetUrl(baseUrl, config.networkPolicy, 'baseUrl');
     const safeBaseUrl = sanitizeUrlForOutput(baseUrl);
     const progress = artifacts?.progressLog;
     const browser = await launchBrowser();
 
     let context: BrowserContext;
     try {
-      context = await createAuthenticatedContext(browser, config.auth, config.timeoutMs, baseUrl);
+      context = await createAuthenticatedContext(
+        browser,
+        config.auth,
+        config.timeoutMs,
+        baseUrl,
+        config.networkPolicy
+      );
+      // Install context-wide destination & readOnlyMode mutation firewall BEFORE any crawl page loads
+      await installContextSecurityFirewall(context, {
+        readOnlyMode: config.readOnlyMode,
+        networkPolicy: config.networkPolicy,
+      });
     } catch (err) {
       await browser.close();
       throw new Error(

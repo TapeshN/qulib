@@ -40,7 +40,7 @@ import { detectAuth } from '../tools/auth/detect.js';
 import { exploreAuth } from '../tools/auth/explore.js';
 import {
   assertExactlyOneCredentialSource,
-  parseCredentialsJsonString,
+  loadOwnerOnlyCredentialsFile,
   resolveAuthLoginConfig,
 } from './auth-login-resolve.js';
 import { runAutomatedAuthLogin } from './auth-login-run.js';
@@ -142,19 +142,19 @@ function redactConfigForLog(config: HarnessConfig): Record<string, unknown> {
   return base;
 }
 
-function mergeAuthFromCli(
+async function mergeAuthFromCli(
   config: HarnessConfig,
   options: {
     authStorageState?: string;
     authFormLogin?: boolean;
     loginUrl?: string;
     username?: string;
-    password?: string;
+    authCredentialsFile?: string;
     usernameSelector?: string;
     passwordSelector?: string;
     submitSelector?: string;
   }
-): HarnessConfig {
+): Promise<HarnessConfig> {
   if (options.authStorageState && options.authFormLogin) {
     throw new Error('Use either --auth-storage-state or --auth-form-login, not both.');
   }
@@ -165,10 +165,27 @@ function mergeAuthFromCli(
     };
   }
   if (options.authFormLogin) {
+    const credFile = options.authCredentialsFile ?? process.env.QULIB_AUTH_CREDENTIALS_FILE;
+    let resolvedUsername = options.username ?? process.env.QULIB_AUTH_USERNAME;
+    let resolvedPassword = process.env.QULIB_AUTH_PASSWORD;
+
+    if (credFile && credFile.trim()) {
+      const credsFromFile = await loadOwnerOnlyCredentialsFile(credFile);
+      resolvedUsername = resolvedUsername ?? credsFromFile.username ?? credsFromFile.email;
+      resolvedPassword = credsFromFile.password ?? resolvedPassword;
+    }
+
+    if (!resolvedPassword) {
+      throw new Error(
+        'Form login requires credentials supplied outside process argv: pass --auth-credentials-file <owner-only-0600-json-path> ' +
+          '(or set QULIB_AUTH_CREDENTIALS_FILE / QULIB_AUTH_PASSWORD).'
+      );
+    }
+
     const parsed = FormLoginCliSchema.parse({
       loginUrl: options.loginUrl,
-      username: options.username,
-      password: options.password,
+      username: resolvedUsername,
+      password: resolvedPassword,
       usernameSelector: options.usernameSelector,
       passwordSelector: options.passwordSelector,
       submitSelector: options.submitSelector,
@@ -202,7 +219,7 @@ async function runAnalyze(options: {
   authFormLogin?: boolean;
   loginUrl?: string;
   username?: string;
-  password?: string;
+  authCredentialsFile?: string;
   usernameSelector?: string;
   passwordSelector?: string;
   submitSelector?: string;
@@ -221,7 +238,7 @@ async function runAnalyze(options: {
   // no longer sets a default on the flag so we can distinguish the two cases).
   const configFileExplicit = options.configFile !== undefined;
   const baseConfig = await loadConfigFile(options.configFile ?? 'qulib.config.ts', configFileExplicit);
-  const authMerged = mergeAuthFromCli(baseConfig, options);
+  const authMerged = await mergeAuthFromCli(baseConfig, options);
   let priorityPaths: string[] | undefined;
   if (options.repo && options.diff) {
     const br = await computeBlastRadius(resolve(process.cwd(), options.repo), {
@@ -360,10 +377,13 @@ program
     '--auth-storage-state <path>',
     'Path to a storage state JSON file (use after `qulib auth init`)'
   )
-  .option('--auth-form-login', 'Use form-login; requires --login-url, credentials, and selectors', false)
+  .option('--auth-form-login', 'Use form-login; requires --login-url, --auth-credentials-file, and selectors', false)
   .option('--login-url <url>', 'Form login page URL (required with --auth-form-login)')
-  .option('--username <user>', 'Form login username')
-  .option('--password <secret>', 'Form login password')
+  .option('--username <user>', 'Optional form login username override (when not inside --auth-credentials-file)')
+  .option(
+    '--auth-credentials-file <path>',
+    'Path to owner-only (chmod 600) JSON file {"username":"...","password":"..."} (keeps secrets out of shell history and process argv)'
+  )
   .option('--username-selector <sel>', 'Selector for username field')
   .option('--password-selector <sel>', 'Selector for password field')
   .option('--submit-selector <sel>', 'Selector for submit control')
@@ -397,7 +417,7 @@ program
       authFormLogin,
       loginUrl,
       username: options.username,
-      password: options.password,
+      authCredentialsFile: options.authCredentialsFile,
       usernameSelector: options.usernameSelector,
       passwordSelector: options.passwordSelector,
       submitSelector: options.submitSelector,
@@ -405,6 +425,7 @@ program
       llmProvider: options.llmProvider as 'anthropic' | 'ollama' | undefined,
       llmModel: options.llmModel as string | undefined,
       llmBaseUrl: options.llmBaseUrl as string | undefined,
+      diff: options.diff as string | undefined,
     });
   });
 
@@ -556,10 +577,9 @@ authCmd
   .requiredOption('--base-url <url>', 'The base URL of the app to log into')
   .option('--auth-path <id>', 'Specific authOption id to use (e.g. "nq-login") when multiple form-login paths exist')
   .option(
-    '--credentials <json>',
-    'JSON object mapping field name → value, e.g. \'{"username":"a","password":"b","hidden.datasource":"NYC"}\''
+    '--credentials-file <path>',
+    'Path to an owner-only (chmod 600) JSON file with the credentials object (or set QULIB_AUTH_CREDENTIALS_FILE)'
   )
-  .option('--credentials-file <path>', 'Path to a JSON file with the credentials object (keeps secrets out of shell history)')
   .option('--out <path>', 'Output file path for the storage state JSON', './qulib-storage-state.json')
   .option(
     '--success-url-contains <substring>',
@@ -571,23 +591,15 @@ authCmd
     async (options: {
       baseUrl: string;
       authPath?: string;
-      credentials?: string;
       credentialsFile?: string;
       out: string;
       successUrlContains?: string;
       timeout: string;
       headed?: boolean;
     }) => {
-      assertExactlyOneCredentialSource(options.credentials, options.credentialsFile);
-      const fs = await import('node:fs/promises');
-      let credentials: Record<string, string>;
-      if (options.credentialsFile && options.credentialsFile.trim()) {
-        const p = resolve(options.credentialsFile.trim());
-        const raw = await fs.readFile(p, 'utf8');
-        credentials = parseCredentialsJsonString(raw);
-      } else {
-        credentials = parseCredentialsJsonString(options.credentials!.trim());
-      }
+      const effectiveCredFile = options.credentialsFile ?? process.env.QULIB_AUTH_CREDENTIALS_FILE;
+      assertExactlyOneCredentialSource(undefined, effectiveCredFile);
+      const credentials = await loadOwnerOnlyCredentialsFile(effectiveCredFile!);
 
       const timeoutMs = parseInt(options.timeout, 10);
       const detection = await detectAuth(options.baseUrl, timeoutMs);

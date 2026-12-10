@@ -18,7 +18,8 @@ import type { AnalyzeProgressSink } from './harness/progress-log.js';
 import type { TelemetrySink } from './telemetry/telemetry.interface.js';
 import { emitTelemetry, redactUrlForTelemetry } from './telemetry/emit.js';
 import { isNoEgressActive } from './llm/provider-registry.js';
-import { assertHttpUrl, sanitizeUrlForOutput } from './security/url-safety.js';
+import { sanitizeUrlForOutput } from './security/url-safety.js';
+import { assertAllowedBrowserTargetUrl } from './security/network-policy.js';
 
 export type AnalyzeStatus = 'complete' | 'blocked' | 'partial';
 
@@ -62,7 +63,7 @@ function logScanEnd(progress: AnalyzeProgressSink | undefined, result: AnalyzeRe
 }
 
 export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult> {
-  assertHttpUrl(options.url, 'url');
+  await assertAllowedBrowserTargetUrl(options.url, options.config.networkPolicy, 'url');
   const safeTargetUrl = sanitizeUrlForOutput(options.url);
   const writeArtifacts = options.writeArtifacts ?? false;
   const noEgress = isNoEgressActive(options.config.noEgress);
@@ -102,6 +103,8 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
         allowedRootDir: effectiveConfig.auth.allowedRootDir,
         requireOwnerOnly: effectiveConfig.auth.requireOwnerOnly,
         allowedOrigins: effectiveConfig.auth.allowedOrigins,
+        strictAllEntriesApproved: effectiveConfig.auth.strictAllEntriesApproved ?? true,
+        networkPolicy: effectiveConfig.networkPolicy,
       }
     );
 
@@ -169,7 +172,7 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
 
       const emptyAuthRoutes = RouteInventorySchema.parse({
         scannedAt: new Date().toISOString(),
-        baseUrl: options.url,
+        baseUrl: safeTargetUrl,
         routes: [],
         pagesSkipped: 0,
         budgetExceeded: false,
@@ -203,7 +206,12 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
   let detectedAuth: DetectedAuth | undefined;
   let authWall = false;
   if (!effectiveConfig.auth && !options.skipAuthDetection) {
-    detectedAuth = await detectAuth(options.url, effectiveConfig.timeoutMs, progress);
+    detectedAuth = await detectAuth(
+      options.url,
+      effectiveConfig.timeoutMs,
+      progress,
+      effectiveConfig.networkPolicy
+    );
     authWall = Boolean(detectedAuth.hasAuth);
     if (detectedAuth.hasAuth) {
       emitTelemetry(effectiveTelemetry, 'auth.detected', sessionId, {

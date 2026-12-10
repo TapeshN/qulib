@@ -9,8 +9,9 @@
 // Today: all tools are equally trusted. Future: read-only tools (detect_auth, explore_auth)
 // vs. write-capable tools (analyze_app with writeArtifacts) should carry different trust levels.
 
+import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { isAbsolute, normalize, resolve } from 'node:path';
+import { isAbsolute, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -40,6 +41,8 @@ import {
   sanitizeUrlForOutput,
   defaultMcpStorageStateRoot,
   isOperatorNoEgressEnforced,
+  buildMcpBrowserNetworkPolicy,
+  parseAllowedFilesystemRootsEnv,
 } from '@qulib/core';
 import type {
   AnalyzeDiffResult,
@@ -158,6 +161,37 @@ const ScoreAutomationInputSchema = z.object({
     .describe('When true, includes all dimension detail. Default false returns top recommendations only.'),
 });
 
+function assertWithinConfiguredMcpRoots(absPath: string, label: string): void {
+  const allowedRoots = parseAllowedFilesystemRootsEnv();
+  if (!allowedRoots || allowedRoots.length === 0) return;
+
+  let canonicalTarget: string;
+  try {
+    canonicalTarget = realpathSync(absPath);
+  } catch {
+    canonicalTarget = resolve(absPath);
+  }
+
+  for (const root of allowedRoots) {
+    if (resolve(root) === '/') {
+      throw new Error('QULIB_MCP_ALLOWED_ROOTS must not contain filesystem root "/"');
+    }
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = realpathSync(root);
+    } catch {
+      continue;
+    }
+    if (canonicalRoot === '/') {
+      throw new Error('QULIB_MCP_ALLOWED_ROOTS must not resolve to filesystem root "/"');
+    }
+    if (canonicalTarget === canonicalRoot || canonicalTarget.startsWith(canonicalRoot + sep)) {
+      return;
+    }
+  }
+  throw new Error(`${label} must reside within configured QULIB_MCP_ALLOWED_ROOTS`);
+}
+
 function validateAbsoluteRepoPath(repoPath: string): string {
   const norm = normalize(repoPath.trim());
   if (!norm || norm === '.' || norm.includes('..')) {
@@ -166,7 +200,22 @@ function validateAbsoluteRepoPath(repoPath: string): string {
   if (!isAbsolute(norm)) {
     throw new Error('repoPath must be an absolute path on the MCP host');
   }
-  return resolve(norm);
+  const abs = resolve(norm);
+  assertWithinConfiguredMcpRoots(abs, 'repoPath');
+  return abs;
+}
+
+function willInvokeCloudLlm(opts: {
+  enabled: boolean;
+  noEgress?: boolean;
+  llmProvider?: string;
+  requireApiKey?: boolean;
+}): boolean {
+  if (!opts.enabled) return false;
+  if (isOperatorNoEgressEnforced() || opts.noEgress === true) return false;
+  if (opts.llmProvider === 'ollama') return false;
+  if (opts.requireApiKey !== false && !process.env.ANTHROPIC_API_KEY?.trim()) return false;
+  return true;
 }
 
 const mcpServer = new McpServer(
@@ -210,7 +259,7 @@ async function handleExploreAuth({
 }): Promise<{ content: [{ type: 'text'; text: string }] }> {
   try {
     log.info(`explore_auth url=${sanitizeUrlForOutput(url)} timeoutMs=${timeoutMs ?? 20000}`);
-    const result = await exploreAuth(url, timeoutMs, mcpProgressLog);
+    const result = await exploreAuth(url, timeoutMs, mcpProgressLog, buildMcpBrowserNetworkPolicy());
     log.info(`explore_auth done authRequired=${result.authRequired} paths=${result.authPaths.length}`);
     return {
       content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
@@ -252,7 +301,7 @@ async function handleDetectAuth({
 }): Promise<{ content: [{ type: 'text'; text: string }] }> {
   try {
     log.info(`detect_auth url=${sanitizeUrlForOutput(url)} timeoutMs=${timeoutMs ?? 15000}`);
-    const result = await detectAuth(url, timeoutMs, mcpProgressLog);
+    const result = await detectAuth(url, timeoutMs, mcpProgressLog, buildMcpBrowserNetworkPolicy());
     const providerSummary =
       result.oauthButtons.length > 0
         ? result.oauthButtons.map((b) => b.provider).join(', ')
@@ -293,7 +342,11 @@ mcpServer.registerTool(
 
 type AnalyzeInput = z.infer<typeof AnalyzeInputSchema>;
 
-async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type: 'text'; text: string }] }> {
+export async function handleAnalyzeApp(
+  input: AnalyzeInput,
+  extra?: { sessionId?: string }
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  let releaseConcurrency: (() => void) | null = null;
   try {
     if (input.noEgress === false && isOperatorNoEgressEnforced()) {
       return toolError(
@@ -301,6 +354,24 @@ async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type
         'Host operator policy QULIB_NO_EGRESS is active; per-request noEgress=false is not permitted.',
         undefined
       );
+    }
+
+    if (
+      willInvokeCloudLlm({
+        enabled: input.enableLlmScenarios !== false,
+        noEgress: input.noEgress,
+        llmProvider: input.llmProvider,
+      })
+    ) {
+      const limited = enforceJudgeRateLimit('qulib_analyze_app', extra, 1);
+      if (limited) return limited;
+      releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
+      if (!releaseConcurrency) {
+        return toolError(
+          'QULIB_RATE_LIMITED',
+          'Maximum concurrent cloud LLM operations reached. Retry shortly.'
+        );
+      }
     }
 
     const successIndicator =
@@ -330,6 +401,7 @@ async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type
               path: input.auth.path,
               allowedRootDir: defaultMcpStorageStateRoot(),
               requireOwnerOnly: true,
+              strictAllEntriesApproved: true,
               ...(input.auth.allowedOrigins && { allowedOrigins: input.auth.allowedOrigins }),
             }
           : undefined;
@@ -350,6 +422,7 @@ async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type
       explorer: 'playwright',
       defaultAdapter: 'playwright',
       adapters: ['playwright'],
+      networkPolicy: buildMcpBrowserNetworkPolicy(),
       ...(authConfig && { auth: authConfig }),
       ...(input.noEgress !== undefined && { noEgress: input.noEgress }),
       ...(input.llmProvider && { llmProvider: input.llmProvider }),
@@ -382,6 +455,8 @@ async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type
     const msg = err instanceof Error ? err.message : String(err);
     log.error(`analyze_app failed: ${msg}`);
     return toolError('QULIB_SCAN_FAILED', msg, safeErrorDetail(err));
+  } finally {
+    releaseConcurrency?.();
   }
 }
 
@@ -433,6 +508,8 @@ mcpServer.registerTool(
               topRecommendations: maturity.topRecommendations,
               repoPath: maturity.repoPath,
               computedAt: maturity.computedAt,
+              ...(maturity.truncated ? { truncated: maturity.truncated, omittedCount: maturity.omittedCount } : {}),
+              ...(maturity.scanWarnings ? { scanWarnings: maturity.scanWarnings } : {}),
             };
       return {
         content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
@@ -494,13 +571,16 @@ const ScaffoldTestsInputSchema = z.object({
     ),
 });
 
-export async function handleScaffoldTests({
-  url,
-  framework,
-  maxPagesToScan,
-  recipes,
-  journeys,
-}: z.infer<typeof ScaffoldTestsInputSchema>): Promise<{ content: [{ type: 'text'; text: string }] }> {
+export async function handleScaffoldTests(
+  {
+    url,
+    framework,
+    maxPagesToScan,
+    recipes,
+    journeys,
+  }: z.infer<typeof ScaffoldTestsInputSchema>,
+  extra?: { sessionId?: string }
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
   const entitlementCtx = resolveEntitlementContext();
   if (!tierAllows(entitlementCtx.tier, 'scaffold_tests')) {
     const notice = buildEntitlementNotice(entitlementCtx, 'scaffold_tests');
@@ -521,6 +601,19 @@ export async function handleScaffoldTests({
     }
   }
 
+  let releaseConcurrency: (() => void) | null = null;
+  if (!journeyScenarios && willInvokeCloudLlm({ enabled: true })) {
+    const limited = enforceJudgeRateLimit('qulib_scaffold_tests', extra, 1);
+    if (limited) return limited;
+    releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
+    if (!releaseConcurrency) {
+      return toolError(
+        'QULIB_RATE_LIMITED',
+        'Maximum concurrent cloud LLM operations reached. Retry shortly.'
+      );
+    }
+  }
+
   try {
     const recipesLog = recipes && recipes.length > 0 ? ` recipes=[${recipes.join(',')}]` : '';
     const journeysLog = journeyScenarios ? ` journeys=${journeyScenarios.scenarios.length}` : '';
@@ -530,6 +623,7 @@ export async function handleScaffoldTests({
       maxPagesToScan: maxPagesToScan ?? 10,
       progressLog: mcpProgressLog,
       telemetry: telemetrySink,
+      networkPolicy: buildMcpBrowserNetworkPolicy(),
       ...(recipes && recipes.length > 0 && { recipes }),
       ...(journeyScenarios && { scenarios: journeyScenarios.scenarios }),
     });
@@ -562,6 +656,8 @@ export async function handleScaffoldTests({
     const msg = err instanceof Error ? err.message : String(err);
     log.error(`qulib_scaffold_tests failed: ${msg}`);
     return toolError('QULIB_SCAFFOLD_FAILED', msg, safeErrorDetail(err));
+  } finally {
+    releaseConcurrency?.();
   }
 }
 
@@ -617,6 +713,19 @@ mcpServer.registerTool(
         dimension: coverageResult.dimension,
         untestedHighSeverityCount: coverageResult.untestedHighSeverityCount,
         untestedMediumSeverityCount: coverageResult.untestedMediumSeverityCount,
+        ...(apiSurfaceResult.truncated || repo.truncated
+          ? {
+              truncated: true,
+              omittedCount: (apiSurfaceResult.omittedCount ?? 0) + (repo.omittedCount ?? 0),
+            }
+          : {}),
+        ...(apiSurfaceResult.scanWarnings || repo.scanWarnings
+          ? {
+              scanWarnings: [
+                ...new Set([...(apiSurfaceResult.scanWarnings ?? []), ...(repo.scanWarnings ?? [])]),
+              ],
+            }
+          : {}),
       };
 
       if (includeEndpointDetail === true) {
@@ -755,6 +864,7 @@ mcpServer.registerTool(
           explorer: 'playwright',
           defaultAdapter: 'playwright',
           adapters: ['playwright'],
+          networkPolicy: buildMcpBrowserNetworkPolicy(),
           ...(blastRadiusResult && blastRadiusResult.affectedRoutes.length > 0
             ? { priorityPaths: blastRadiusResult.affectedRoutes }
             : {}),
@@ -937,7 +1047,7 @@ mcpServer.registerTool(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       log.error(`qulib_score_provenance failed: ${msg}`);
-      return toolError('QULIB_PROVENANCE_FAILED', msg, err instanceof Error ? err.stack : undefined);
+      return toolError('QULIB_PROVENANCE_FAILED', msg, safeErrorDetail(err));
     }
   }
 );
@@ -959,9 +1069,18 @@ export async function handleQulibDiff(input: {
   try {
     const fromPath = validateAbsoluteGapAnalysisPath(input.from);
     const toPath = validateAbsoluteGapAnalysisPath(input.to);
+    const allowedRoots = parseAllowedFilesystemRootsEnv();
     log.info(`qulib_diff from=${fromPath} to=${toPath}`);
-    const fromGap = await loadGapAnalysisFile(fromPath);
-    const toGap = await loadGapAnalysisFile(toPath);
+    const fromGap = await loadGapAnalysisFile(fromPath, process.cwd(), {
+      allowedRoots,
+      maxBytes: 10 * 1024 * 1024,
+      label: 'from report.json',
+    });
+    const toGap = await loadGapAnalysisFile(toPath, process.cwd(), {
+      allowedRoots,
+      maxBytes: 10 * 1024 * 1024,
+      label: 'to report.json',
+    });
     const result: AnalyzeDiffResult = analyzeRunDiff(fromGap, toGap, {
       fromLabel: input.labelFrom,
       toLabel: input.labelTo,
@@ -1118,15 +1237,16 @@ const SCORE_BUG_REPORT_DESCRIPTION =
  */
 function enforceJudgeRateLimit(
   toolName: string,
-  extra?: { sessionId?: string }
+  extra?: { sessionId?: string },
+  cost = 1
 ): { content: [{ type: 'text'; text: string }] } | null {
-  const decision = getJudgeRateLimiter().tryConsume(sessionKey(extra));
+  const decision = getJudgeRateLimiter().tryConsume(sessionKey(extra), cost);
   if (decision.allowed) return null;
   const retryAfterSec = Math.ceil(decision.retryAfterMs / 1000);
-  log.warn(`${toolName} rate-limited: limit=${decision.limit}/min retryAfterMs=${decision.retryAfterMs}`);
+  log.warn(`${toolName} rate-limited: cost=${cost} limit=${decision.limit}/min retryAfterMs=${decision.retryAfterMs}`);
   return toolError(
     'QULIB_RATE_LIMITED',
-    `Judge call rate limit exceeded (${decision.limit}/min). Retry in ${retryAfterSec}s.`
+    `Judge/LLM call rate limit exceeded (requested ${cost} call(s), limit ${decision.limit}/min). Retry in ${retryAfterSec}s.`
   );
 }
 
@@ -1294,7 +1414,8 @@ const VALIDATE_SPEC_DESCRIPTION =
   'Requirement text and observed summary are UNTRUSTED — prompt-injection hardened. Read-only; no network egress beyond the pinned judge.';
 
 export async function handleValidateSpec(
-  input: z.infer<typeof ValidateSpecInputSchema>
+  input: z.infer<typeof ValidateSpecInputSchema>,
+  extra?: { sessionId?: string }
 ): Promise<{ content: [{ type: 'text'; text: string }] }> {
   if (input.noEgress === false && isOperatorNoEgressEnforced()) {
     return toolError(
@@ -1310,6 +1431,27 @@ export async function handleValidateSpec(
     entitlementNotice = buildEntitlementNotice(entitlementCtx, 'validate_spec_deep');
     effectiveInput = { ...input, enableLlmJudge: false };
     log.warn(`qulib_validate_spec entitlement-shallow tier=${entitlementCtx.tier}`);
+  }
+
+  let releaseConcurrency: (() => void) | null = null;
+  if (
+    willInvokeCloudLlm({
+      enabled: effectiveInput.enableLlmJudge === true,
+      noEgress: effectiveInput.noEgress,
+      llmProvider: effectiveInput.llmProvider,
+      requireApiKey: false,
+    })
+  ) {
+    const projectedCalls = Math.max(1, effectiveInput.requirements.length);
+    const limited = enforceJudgeRateLimit('qulib_validate_spec', extra, projectedCalls);
+    if (limited) return limited;
+    releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
+    if (!releaseConcurrency) {
+      return toolError(
+        'QULIB_RATE_LIMITED',
+        'Maximum concurrent cloud LLM operations reached. Retry shortly.'
+      );
+    }
   }
 
   try {
@@ -1345,6 +1487,8 @@ export async function handleValidateSpec(
     // in the client-visible detail (it discloses server filesystem paths).
     log.error(`qulib_validate_spec failed: ${err instanceof Error ? err.stack : msg}`);
     return toolError('QULIB_VALIDATE_SPEC_FAILED', msg, undefined);
+  } finally {
+    releaseConcurrency?.();
   }
 }
 

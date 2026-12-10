@@ -53,6 +53,9 @@ export const AutomationMaturitySchema = z.object({
   dimensions: z.array(AutomationMaturityDimensionSchema),
   topRecommendations: z.array(z.string()),
   scoreFormula: z.string().optional(),
+  truncated: z.boolean().optional(),
+  omittedCount: z.number().int().min(0).optional(),
+  scanWarnings: z.array(z.string()).optional(),
 });
 
 export type AutomationMaturityApplicability = z.infer<typeof AutomationMaturityApplicabilitySchema>;

@@ -1,19 +1,23 @@
 import glob from 'fast-glob';
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
+import { readBoundedRegularFile } from '../../security/bounded-read.js';
 
 export interface RepoScanBudgetOptions {
   maxDepth?: number;
   maxFilesPerGlob?: number;
+  maxEntriesVisited?: number;
   maxTotalFilesRead?: number;
   maxFileBytes?: number;
   maxAggregateBytes?: number;
   maxScanDurationMs?: number;
+  signal?: AbortSignal;
 }
 
-export const DEFAULT_REPO_SCAN_BUDGETS: Required<RepoScanBudgetOptions> = {
+export const DEFAULT_REPO_SCAN_BUDGETS: Required<Omit<RepoScanBudgetOptions, 'signal'>> = {
   maxDepth: 12,
   maxFilesPerGlob: 2000,
+  maxEntriesVisited: 15_000,
   maxTotalFilesRead: 3500,
   maxFileBytes: 1024 * 1024, // 1 MiB per source/test/OpenAPI file
   maxAggregateBytes: 32 * 1024 * 1024, // 32 MiB total across one repo scan
@@ -21,23 +25,40 @@ export const DEFAULT_REPO_SCAN_BUDGETS: Required<RepoScanBudgetOptions> = {
 };
 
 /**
- * Stateful first-party work budget enforced across all recursive globs and file
- * reads during a repository scan (`scanRepo`, `discoverApiSurface`, `computeBlastRadius`).
+ * Stateful first-party work budget enforced across all streaming directory globs
+ * and bounded descriptor file reads during a repository scan (`scanRepo`,
+ * `discoverApiSurface`, `computeBlastRadius`).
  */
 export class RepoScanBudgetTracker {
-  readonly budgets: Required<RepoScanBudgetOptions>;
+  readonly budgets: Required<Omit<RepoScanBudgetOptions, 'signal'>>;
+  readonly signal?: AbortSignal;
   readonly repoRootAbs: string;
   private canonicalRepoRoot: string | null = null;
   private readonly startedAt: number;
   filesRead = 0;
+  entriesVisited = 0;
   aggregateBytesRead = 0;
+  truncated = false;
+  omittedCount = 0;
   readonly warnings: string[] = [];
   private readonly recordedWarningKeys = new Set<string>();
 
   constructor(repoPath: string, overrides?: RepoScanBudgetOptions) {
     this.repoRootAbs = resolve(repoPath);
-    this.budgets = { ...DEFAULT_REPO_SCAN_BUDGETS, ...(overrides ?? {}) };
+    const { signal, ...numericOverrides } = overrides ?? {};
+    this.signal = signal;
+    this.budgets = { ...DEFAULT_REPO_SCAN_BUDGETS, ...numericOverrides };
     this.startedAt = Date.now();
+  }
+
+  markTruncated(omittedDelta = 1, key?: string, warning?: string): void {
+    this.truncated = true;
+    if (omittedDelta > 0) {
+      this.omittedCount += omittedDelta;
+    }
+    if (key && warning) {
+      this.recordWarningOnce(key, warning);
+    }
   }
 
   private recordWarningOnce(key: string, message: string): void {
@@ -48,7 +69,16 @@ export class RepoScanBudgetTracker {
   }
 
   isDeadlineExceeded(): boolean {
+    if (this.signal?.aborted) {
+      this.truncated = true;
+      this.recordWarningOnce(
+        'aborted',
+        'Repository scan cancelled via AbortSignal; returning partial bounded inventory.'
+      );
+      return true;
+    }
     if (Date.now() - this.startedAt > this.budgets.maxScanDurationMs) {
+      this.truncated = true;
       this.recordWarningOnce(
         'deadline',
         `Repository scan time budget (${this.budgets.maxScanDurationMs}ms) reached; returning partial bounded inventory.`
@@ -65,11 +95,21 @@ export class RepoScanBudgetTracker {
     return this.canonicalRepoRoot;
   }
 
-  async boundedGlob(patterns: string[], options: { ignore?: string[]; onlyDirectories?: boolean; absolute?: boolean; deep?: number } = {}): Promise<string[]> {
+  /**
+   * Incremental streaming glob that enforces wall-clock deadlines, AbortSignal,
+   * aggregate `maxEntriesVisited`, and per-glob `maxFilesPerGlob` DURING traversal
+   * rather than materializing an unbounded match array first.
+   */
+  async boundedGlob(
+    patterns: string[],
+    options: { ignore?: string[]; onlyDirectories?: boolean; absolute?: boolean; deep?: number } = {}
+  ): Promise<string[]> {
     if (this.isDeadlineExceeded()) {
+      this.omittedCount += 1;
       return [];
     }
-    const matches = await glob(patterns, {
+
+    const stream = glob.stream(patterns, {
       cwd: this.repoRootAbs,
       onlyFiles: !options.onlyDirectories,
       onlyDirectories: Boolean(options.onlyDirectories),
@@ -79,36 +119,81 @@ export class RepoScanBudgetTracker {
       deep: Math.min(options.deep ?? this.budgets.maxDepth, this.budgets.maxDepth),
       ignore: options.ignore ?? [],
     });
-    if (matches.length > this.budgets.maxFilesPerGlob) {
-      this.recordWarningOnce(
-        `glob:${patterns[0] ?? 'pattern'}`,
-        `Repository glob matched ${matches.length} entries; capped at ${this.budgets.maxFilesPerGlob}.`
-      );
-      return matches.slice(0, this.budgets.maxFilesPerGlob);
+
+    const destroyStream = () => {
+      const destroyable = stream as unknown as { destroy?: () => void };
+      if (typeof destroyable.destroy === 'function') {
+        destroyable.destroy();
+      }
+    };
+
+    const onAbort = () => destroyStream();
+    this.signal?.addEventListener('abort', onAbort, { once: true });
+
+    const matches: string[] = [];
+    try {
+      for await (const rawEntry of stream) {
+        if (this.isDeadlineExceeded()) {
+          this.omittedCount += 1;
+          destroyStream();
+          break;
+        }
+        this.entriesVisited += 1;
+        if (this.entriesVisited > this.budgets.maxEntriesVisited) {
+          this.markTruncated(
+            1,
+            'maxEntriesVisited',
+            `Repository traversal visited more than ${this.budgets.maxEntriesVisited} entries; stopping enumeration early.`
+          );
+          destroyStream();
+          break;
+        }
+        if (matches.length >= this.budgets.maxFilesPerGlob) {
+          this.markTruncated(
+            1,
+            `glob:${patterns[0] ?? 'pattern'}`,
+            `Repository glob reached cap of ${this.budgets.maxFilesPerGlob} entries; stopping enumeration early.`
+          );
+          destroyStream();
+          break;
+        }
+        matches.push(typeof rawEntry === 'string' ? rawEntry : rawEntry.toString('utf8'));
+      }
+    } catch {
+      if (this.signal?.aborted) {
+        this.isDeadlineExceeded();
+      }
+    } finally {
+      this.signal?.removeEventListener('abort', onAbort);
     }
+
+    matches.sort();
     return matches;
   }
 
   /**
    * Safely reads a repository file if and only if:
    * - Total scan time, file-count, and aggregate-byte budgets are within limits
-   * - Target is a regular file (not a symlink) contained within `realpath(repoPath)`
-   * - File byte length <= `maxFileBytes`
+   * - Target is a regular file (not a symlink/FIFO/device) contained within `realpath(repoPath)`
+   * - File byte length <= `maxFileBytes` (verified on opened descriptor via `O_NOFOLLOW`)
    * Returns `null` when skipped due to any budget or containment rule.
    */
   async readBoundedTextFile(absFilePath: string): Promise<string | null> {
     if (this.isDeadlineExceeded()) {
+      this.omittedCount += 1;
       return null;
     }
     if (this.filesRead >= this.budgets.maxTotalFilesRead) {
-      this.recordWarningOnce(
+      this.markTruncated(
+        1,
         'maxTotalFilesRead',
         `Repository scan file-read budget (${this.budgets.maxTotalFilesRead} files) reached; remaining files skipped.`
       );
       return null;
     }
     if (this.aggregateBytesRead >= this.budgets.maxAggregateBytes) {
-      this.recordWarningOnce(
+      this.markTruncated(
+        1,
         'maxAggregateBytes',
         `Repository scan aggregate byte budget (${this.budgets.maxAggregateBytes} bytes) reached; remaining files skipped.`
       );
@@ -125,23 +210,26 @@ export class RepoScanBudgetTracker {
       return null;
     }
     if (st.size > this.budgets.maxFileBytes) {
-      this.recordWarningOnce(
+      this.markTruncated(
+        1,
         `oversized:${absFilePath}`,
         `Skipped oversized repository file (${st.size} bytes > ${this.budgets.maxFileBytes} limit).`
       );
       return null;
     }
     if (this.aggregateBytesRead + st.size > this.budgets.maxAggregateBytes) {
-      this.recordWarningOnce(
+      this.markTruncated(
+        1,
         'maxAggregateBytes',
         `Repository scan aggregate byte budget (${this.budgets.maxAggregateBytes} bytes) reached; remaining files skipped.`
       );
       return null;
     }
 
-    const rootReal = await this.ensureCanonicalRoot();
+    let rootReal: string;
     let fileReal: string;
     try {
+      rootReal = await this.ensureCanonicalRoot();
       fileReal = await realpath(absFilePath);
     } catch {
       return null;
@@ -152,7 +240,11 @@ export class RepoScanBudgetTracker {
 
     let content: string;
     try {
-      content = await readFile(fileReal, 'utf8');
+      content = await readBoundedRegularFile(absFilePath, {
+        maxBytes: this.budgets.maxFileBytes,
+        allowedRoots: [rootReal],
+        label: 'repository file',
+      });
     } catch {
       return null;
     }

@@ -1,6 +1,7 @@
-import { chmod, lstat, readFile, realpath, stat } from 'node:fs/promises';
+import { chmod, lstat, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { readBoundedRegularFile } from './bounded-read.js';
 import { safeWriteFileWithinRoot } from './safe-write.js';
 import { assertHttpUrl } from './url-safety.js';
 
@@ -8,8 +9,11 @@ export interface StorageStateCookie {
   name: string;
   value: string;
   domain: string;
-  path?: string;
-  [key: string]: unknown;
+  path: string;
+  expires: number;
+  httpOnly: boolean;
+  secure: boolean;
+  sameSite: 'Strict' | 'Lax' | 'None';
 }
 
 export interface StorageStateOriginEntry {
@@ -18,23 +22,20 @@ export interface StorageStateOriginEntry {
 }
 
 export interface RawPlaywrightStorageState {
-  cookies: StorageStateCookie[];
+  cookies: Array<{ name: string; value: string; domain: string; [key: string]: unknown }>;
   origins: StorageStateOriginEntry[];
 }
 
 export interface ValidateStorageStateFileOptions {
-  /**
-   * When set (always enforced in MCP), the storage-state file's canonical realpath
-   * MUST reside inside this directory. Bare session handles (e.g. `staging-admin`)
-   * resolve to `<allowedRootDir>/<handle>.json`.
-   */
   allowedRootDir?: string;
-  /** Reject group/world-accessible permissions on POSIX (`(mode & 0o077) !== 0`). */
   requireOwnerOnly?: boolean;
-  /** Target URL whose host/origin must match at least one cookie or origin in the state file. */
   targetUrl?: string;
-  /** Additional approved origins (e.g. separate auth subdomains). */
   allowedOrigins?: string[];
+  /**
+   * When true (default in MCP and strict imports), rejects the storage-state file
+   * if ANY cookie domain or localStorage origin is outside the approved target set.
+   */
+  strictAllEntriesApproved?: boolean;
 }
 
 export function defaultMcpStorageStateRoot(env: NodeJS.ProcessEnv = process.env): string {
@@ -52,11 +53,10 @@ function cookieDomainMatchesHost(cookieDomain: string, host: string): boolean {
   return cleanHost === cleanCookie || cleanHost.endsWith(`.${cleanCookie}`);
 }
 
-export function storageStateMatchesApprovedTargets(
-  parsed: { cookies?: unknown[]; origins?: Array<{ origin?: string; localStorage?: unknown[] }> },
+function buildApprovedTargetSets(
   targetUrl: string,
   allowedOrigins?: string[]
-): boolean {
+): { approvedHosts: Set<string>; approvedOrigins: Set<string> } {
   const approvedHosts = new Set<string>();
   const approvedOrigins = new Set<string>();
 
@@ -71,32 +71,125 @@ export function storageStateMatchesApprovedTargets(
       approvedHosts.add(u.hostname.toLowerCase());
     }
   }
+  return { approvedHosts, approvedOrigins };
+}
 
-  const cookies = Array.isArray(parsed.cookies) ? parsed.cookies : [];
-  for (const c of cookies) {
-    const dom = typeof (c as { domain?: unknown })?.domain === 'string' ? (c as { domain: string }).domain : '';
+export function inspectAndFilterStorageState(
+  parsed: { cookies?: unknown[]; origins?: Array<{ origin?: string; localStorage?: unknown[] }> },
+  targetUrl: string,
+  allowedOrigins?: string[]
+): {
+  hasTargetEntry: boolean;
+  allEntriesApproved: boolean;
+  unapprovedCookieDomains: string[];
+  unapprovedOrigins: string[];
+  filtered: RawPlaywrightStorageState;
+} {
+  const { approvedHosts, approvedOrigins } = buildApprovedTargetSets(targetUrl, allowedOrigins);
+
+  const rawCookies = Array.isArray(parsed.cookies) ? parsed.cookies : [];
+  const filteredCookies: RawPlaywrightStorageState['cookies'] = [];
+  const unapprovedCookieDomains: string[] = [];
+
+  for (const c of rawCookies) {
+    const obj = c as { name?: unknown; value?: unknown; domain?: unknown; [k: string]: unknown };
+    const dom = typeof obj?.domain === 'string' ? obj.domain : '';
+    let matched = false;
     for (const h of approvedHosts) {
-      if (cookieDomainMatchesHost(dom, h)) return true;
+      if (cookieDomainMatchesHost(dom, h)) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched && typeof obj?.name === 'string' && typeof obj?.value === 'string') {
+      filteredCookies.push({
+        path: '/',
+        expires: -1,
+        httpOnly: false,
+        secure: false,
+        sameSite: 'Lax',
+        ...obj,
+        name: obj.name,
+        value: obj.value,
+        domain: dom,
+      });
+    } else {
+      unapprovedCookieDomains.push(dom || '<missing-domain>');
     }
   }
 
-  const origins = Array.isArray(parsed.origins) ? parsed.origins : [];
-  for (const entry of origins) {
+  const rawOrigins = Array.isArray(parsed.origins) ? parsed.origins : [];
+  const filteredOrigins: StorageStateOriginEntry[] = [];
+  const unapprovedOrigins: string[] = [];
+
+  for (const entry of rawOrigins) {
     const orig = typeof entry?.origin === 'string' ? entry.origin.toLowerCase() : '';
-    if (approvedOrigins.has(orig)) return true;
+    if (approvedOrigins.has(orig)) {
+      const ls = Array.isArray(entry?.localStorage)
+        ? entry.localStorage.filter(
+            (item): item is { name: string; value: string } =>
+              typeof (item as { name?: unknown })?.name === 'string' &&
+              typeof (item as { value?: unknown })?.value === 'string'
+          )
+        : [];
+      filteredOrigins.push({ origin: entry!.origin!, localStorage: ls });
+    } else {
+      unapprovedOrigins.push(entry?.origin || '<missing-origin>');
+    }
   }
 
-  return false;
+  const hasTargetEntry =
+    filteredCookies.length > 0 ||
+    filteredOrigins.some((o) => o.localStorage.length > 0 || filteredOrigins.length > 0);
+  const allEntriesApproved =
+    unapprovedCookieDomains.length === 0 && unapprovedOrigins.length === 0;
+
+  return {
+    hasTargetEntry:
+      filteredCookies.length > 0 ||
+      filteredOrigins.reduce((n, o) => n + o.localStorage.length, 0) > 0,
+    allEntriesApproved,
+    unapprovedCookieDomains,
+    unapprovedOrigins,
+    filtered: {
+      cookies: filteredCookies,
+      origins: filteredOrigins,
+    },
+  };
 }
 
-/**
- * Resolves, confines, permission-checks, and target-binds a Playwright storage-state
- * file BEFORE Playwright ever loads its cookies or localStorage.
- */
+export function storageStateMatchesApprovedTargets(
+  parsed: { cookies?: unknown[]; origins?: Array<{ origin?: string; localStorage?: unknown[] }> },
+  targetUrl: string,
+  allowedOrigins?: string[],
+  strictAllEntriesApproved = true
+): boolean {
+  const res = inspectAndFilterStorageState(parsed, targetUrl, allowedOrigins);
+  if (!res.hasTargetEntry) return false;
+  if (strictAllEntriesApproved && !res.allEntriesApproved) return false;
+  return true;
+}
+
 export async function resolveAuthorizedStorageStatePath(
   rawPathOrHandle: string,
   options: ValidateStorageStateFileOptions = {}
 ): Promise<string> {
+  const { resolvedPath } = await loadAuthorizedStorageState(rawPathOrHandle, {
+    ...options,
+    allowParseDeferredWhenTargetUnset: true,
+  });
+  return resolvedPath;
+}
+
+/**
+ * Resolves, confines, verifies ownership/0600 permissions, rejects mixed-origin bundles
+ * (when `strictAllEntriesApproved !== false`), and returns an in-memory origin-filtered
+ * Playwright `storageState` object so Playwright NEVER loads unapproved entries from disk.
+ */
+export async function loadAuthorizedStorageState(
+  rawPathOrHandle: string,
+  options: ValidateStorageStateFileOptions & { allowParseDeferredWhenTargetUnset?: boolean } = {}
+): Promise<{ resolvedPath: string; state: RawPlaywrightStorageState | undefined }> {
   const trimmed = rawPathOrHandle.trim();
   if (!trimmed) {
     throw new Error('Storage-state path or handle must be non-empty.');
@@ -105,7 +198,6 @@ export async function resolveAuthorizedStorageStatePath(
   let candidateAbs: string;
   if (options.allowedRootDir) {
     const rootAbs = resolve(options.allowedRootDir);
-    // Support opaque session handles (`staging-user`) without raw filesystem paths
     if (!trimmed.includes('/') && !trimmed.includes('\\') && /^[A-Za-z0-9._-]+$/.test(trimmed) && !trimmed.startsWith('.')) {
       const fileName = trimmed.endsWith('.json') ? trimmed : `${trimmed}.json`;
       candidateAbs = join(rootAbs, fileName);
@@ -167,29 +259,55 @@ export async function resolveAuthorizedStorageStatePath(
     }
   }
 
-  if (options.targetUrl) {
-    const raw = await readFile(candidateAbs, 'utf8');
-    let parsed: { cookies?: unknown[]; origins?: Array<{ origin?: string; localStorage?: unknown[] }> };
-    try {
-      parsed = JSON.parse(raw) as typeof parsed;
-    } catch {
-      throw new Error('Storage-state file is not valid JSON.');
-    }
-    if (!storageStateMatchesApprovedTargets(parsed, options.targetUrl, options.allowedOrigins)) {
-      throw new Error(
-        'Security violation: storage-state file contains no cookies or localStorage matching the target origin.'
-      );
-    }
+  if (!options.targetUrl && options.allowParseDeferredWhenTargetUnset) {
+    return { resolvedPath: candidateAbs, state: undefined };
   }
 
-  return candidateAbs;
+  const raw = await readBoundedRegularFile(candidateAbs, {
+    maxBytes: 2 * 1024 * 1024,
+    label: 'storage-state file',
+  });
+  let parsed: { cookies?: unknown[]; origins?: Array<{ origin?: string; localStorage?: unknown[] }> };
+  try {
+    parsed = JSON.parse(raw) as typeof parsed;
+  } catch {
+    throw new Error('Storage-state file is not valid JSON.');
+  }
+
+  if (!options.targetUrl) {
+    return {
+      resolvedPath: candidateAbs,
+      state: {
+        cookies: (Array.isArray(parsed.cookies) ? parsed.cookies : []) as RawPlaywrightStorageState['cookies'],
+        origins: (Array.isArray(parsed.origins) ? parsed.origins : []) as StorageStateOriginEntry[],
+      },
+    };
+  }
+
+  const inspected = inspectAndFilterStorageState(parsed, options.targetUrl, options.allowedOrigins);
+  if (!inspected.hasTargetEntry) {
+    throw new Error(
+      'Security violation: storage-state file contains no cookies or localStorage matching the target origin.'
+    );
+  }
+  const strictAll = options.strictAllEntriesApproved !== false;
+  if (strictAll && !inspected.allEntriesApproved) {
+    const details = [
+      ...(inspected.unapprovedCookieDomains.length > 0
+        ? [`cookie domains: ${inspected.unapprovedCookieDomains.slice(0, 3).join(', ')}`]
+        : []),
+      ...(inspected.unapprovedOrigins.length > 0
+        ? [`origins: ${inspected.unapprovedOrigins.slice(0, 3).join(', ')}`]
+        : []),
+    ].join('; ');
+    throw new Error(
+      `Security violation: mixed-origin storage-state rejected — file contains unapproved entries (${details}).`
+    );
+  }
+
+  return { resolvedPath: candidateAbs, state: inspected.filtered };
 }
 
-/**
- * Filters an in-memory Playwright `context.storageState()` snapshot down to ONLY
- * approved target origins/domains (stripping upstream IdP and unrelated third-party
- * cookies/localStorage) and writes it atomically with `0o600` owner-only permissions.
- */
 export async function filterAndSaveStorageState(
   rawState: RawPlaywrightStorageState,
   options: {
@@ -204,49 +322,23 @@ export async function filterAndSaveStorageState(
   droppedOrigins: number;
   droppedCookies: number;
 }> {
-  const approvedOrigins = new Set<string>();
-  const approvedHosts = new Set<string>();
-
-  const targetParsed = assertHttpUrl(options.targetUrl, 'baseUrl');
-  approvedOrigins.add(targetParsed.origin.toLowerCase());
-  approvedHosts.add(targetParsed.hostname.toLowerCase());
-
-  if (options.allowedOrigins) {
-    for (const raw of options.allowedOrigins) {
-      const u = assertHttpUrl(raw, 'allowedOrigin');
-      approvedOrigins.add(u.origin.toLowerCase());
-      approvedHosts.add(u.hostname.toLowerCase());
-    }
-  }
-
+  const inspected = inspectAndFilterStorageState(rawState, options.targetUrl, options.allowedOrigins);
   const rawCookies = Array.isArray(rawState.cookies) ? rawState.cookies : [];
-  const filteredCookies = rawCookies.filter((cookie) => {
-    const dom = typeof cookie?.domain === 'string' ? cookie.domain : '';
-    for (const host of approvedHosts) {
-      if (cookieDomainMatchesHost(dom, host)) return true;
-    }
-    return false;
-  });
-
   const rawOrigins = Array.isArray(rawState.origins) ? rawState.origins : [];
-  const filteredOrigins = rawOrigins.filter((entry) => {
-    const orig = typeof entry?.origin === 'string' ? entry.origin.toLowerCase() : '';
-    return approvedOrigins.has(orig);
-  });
 
   const outAbs = resolve(options.outPath);
   const parentDir = dirname(outAbs);
   const fileName = basename(outAbs);
 
-  const payload: RawPlaywrightStorageState = {
-    cookies: filteredCookies,
-    origins: filteredOrigins,
-  };
-
-  const savedPath = await safeWriteFileWithinRoot(parentDir, fileName, JSON.stringify(payload, null, 2), {
-    mode: 0o600,
-    dirMode: 0o700,
-  });
+  const savedPath = await safeWriteFileWithinRoot(
+    parentDir,
+    fileName,
+    JSON.stringify(inspected.filtered, null, 2),
+    {
+      mode: 0o600,
+      dirMode: 0o700,
+    }
+  );
 
   await chmod(savedPath, 0o600);
   if (process.platform !== 'win32') {
@@ -258,9 +350,9 @@ export async function filterAndSaveStorageState(
 
   return {
     savedPath,
-    keptOrigins: filteredOrigins.map((o) => o.origin),
-    keptCookies: filteredCookies.length,
-    droppedOrigins: rawOrigins.length - filteredOrigins.length,
-    droppedCookies: rawCookies.length - filteredCookies.length,
+    keptOrigins: inspected.filtered.origins.map((o) => o.origin),
+    keptCookies: inspected.filtered.cookies.length,
+    droppedOrigins: rawOrigins.length - inspected.filtered.origins.length,
+    droppedCookies: rawCookies.length - inspected.filtered.cookies.length,
   };
 }
