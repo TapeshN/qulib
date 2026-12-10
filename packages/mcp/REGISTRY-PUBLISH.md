@@ -13,12 +13,8 @@
   `server.json.version` === `server.json.packages[0].version` === `package.json.version` === `0.14.1`,
   and `server.json.packages[0].identifier` === `@qulib/mcp`.
 
-## Namespace decision — CONFIRM BEFORE PUBLISHING
-The `mcpName` namespace `io.github.tapeshn/qulib` must match the GitHub account you
-authenticate `mcp-publisher` with in Step 3. The registry normalizes the `io.github.<login>`
-segment to **lowercase**, so `io.github.tapeshn` corresponds to GitHub login `TapeshN`.
-If you publish under a different GitHub account, change `mcpName` (package.json) AND
-`name` (server.json) to match its login (lowercased) first — they must stay identical.
+## Namespace note (case-sensitive)
+The `mcpName` namespace `io.github.TapeshN/qulib` must match the exact case of the GitHub login (`TapeshN`) you authenticate `mcp-publisher` with in Step 3 (`io.github.TapeshN/*`). Keep `package.json.mcpName` and `server.json.name` identical.
 
 ## Step 1 — republish the npm package (operator; needs npm auth)
 The registry pulls the package from npm and verifies the `mcpName` field is present, so
@@ -30,7 +26,7 @@ cd packages/mcp
 npm publish --access public         # publishes @qulib/mcp@0.14.1 (needs `npm login`)
 ```
 Verify: `npm view @qulib/mcp version` → `0.14.1`, and
-`npm view @qulib/mcp mcpName` → `io.github.tapeshn/qulib`.
+`npm view @qulib/mcp mcpName` → `io.github.TapeshN/qulib`.
 
 ## Step 2 — install the publisher CLI (one-time)
 ```bash
@@ -54,7 +50,7 @@ mcp-publisher publish               # reads ./server.json
 ```
 
 ## After publish
-- Confirm the listing resolves at the registry (search `io.github.tapeshn/qulib`).
+- Confirm the listing resolves at the registry (search `io.github.TapeshN/qulib`).
 - Tag the release: `git tag v0.14.1 && git push origin v0.14.1`.
 - Update the qulib board (#3): move the registry issue to Done.
 - Future releases: bump `version` in BOTH `package.json` and `server.json` together

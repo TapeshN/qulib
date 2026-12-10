@@ -1,7 +1,7 @@
 {
   "name": "@qulib/mcp",
-  "version": "0.15.1",
-  "mcpName": "io.github.tapeshn/qulib",
+  "version": "0.15.2",
+  "mcpName": "io.github.TapeshN/qulib",
   "description": "MCP server for Qulib \u2014 AI-callable release confidence. Thirteen canonical tools: fused verdict, provenance grading, PR blast radius, live-app scan, automation maturity, API coverage, test scaffold, run diff, spec conformance, prompt-leakage check, decision scoring, and auth discovery.",
   "license": "MIT",
   "author": "Tapesh Nagarwal",
@@ -35,7 +35,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.0",
-    "@qulib/core": "0.15.1",
+    "@qulib/core": "0.15.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {

@@ -13,7 +13,7 @@ On npm: **`@qulib/core`** (engine + CLI `qulib`) and **`@qulib/mcp`** (MCP serve
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![CI](https://github.com/TapeshN/qulib/actions/workflows/ci.yml/badge.svg)](https://github.com/TapeshN/qulib/actions/workflows/ci.yml)
 
-**Status:** [`@qulib/core`](https://www.npmjs.com/package/@qulib/core) and [`@qulib/mcp`](https://www.npmjs.com/package/@qulib/mcp) **v0.15.1** are live on npm with SLSA OIDC provenance — featuring dual-viewport layout geometry auditing, bounded mutation-safe stateful UI exploration, PR `git diff` blast-radius mapping (`qulib blast-radius`), accessibility-tree selector vs. structural drift attribution, local `--no-egress` Ollama inference, cryptographic HMAC provenance receipts, and DNS-pinned SSRF/auth security hardening. See [`CHANGELOG.md`](./CHANGELOG.md), [`SECURITY.md`](./SECURITY.md), and [`roadmap.json`](./roadmap.json) for the path to v1.0.0.
+**Status:** [`@qulib/core`](https://www.npmjs.com/package/@qulib/core) and [`@qulib/mcp`](https://www.npmjs.com/package/@qulib/mcp) **v0.15.2** are live on npm with SLSA OIDC provenance — featuring dual-viewport layout geometry auditing, bounded mutation-safe stateful UI exploration, PR `git diff` blast-radius mapping (`qulib blast-radius`), accessibility-tree selector vs. structural drift attribution, local `--no-egress` Ollama inference, cryptographic HMAC provenance receipts, and DNS-pinned SSRF/auth security hardening. See [`CHANGELOG.md`](./CHANGELOG.md), [`SECURITY.md`](./SECURITY.md), and [`roadmap.json`](./roadmap.json) for the path to v1.0.0.
 
 ---
 
@@ -267,7 +267,7 @@ jobs:
         with:
           url: https://your-app.example.com
           fail-on: fail         # fail (default) | warn | never
-          qulib-version: 0.15.1 # pin a version for reproducible CI
+          qulib-version: 0.15.2 # pin a version for reproducible CI
 ```
 
 ### Option B — reusable workflow (whole job in one line)

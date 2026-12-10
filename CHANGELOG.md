@@ -11,6 +11,14 @@ Entries for **0.3.1 and earlier** were reconstructed from git tags (`v0.1.1` …
 
 ---
 
+## [0.15.2] — 2026-12-10
+
+### Fixed
+
+- **Official MCP Registry namespace & schema alignment (`packages/mcp/package.json`, `packages/mcp/server.json`):** Updated `mcpName` / `server.json.name` to case-exact `io.github.TapeshN/qulib` (matching GitHub login case enforced by `registry.modelcontextprotocol.io`) and shortened `server.json.description` to 97 characters (`<= 100` schema limit), enabling verified publication to the official MCP Registry.
+
+---
+
 ## [0.15.1] — 2026-12-10
 
 ### Documentation

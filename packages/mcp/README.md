@@ -1,6 +1,6 @@
 # @qulib/mcp
 
-**AI-callable release confidence over Model Context Protocol (`io.github.tapeshn/qulib`).**
+**AI-callable release confidence over Model Context Protocol (`io.github.TapeshN/qulib`).**
 
 [![npm @qulib/mcp](https://img.shields.io/npm/v/@qulib/mcp?label=%40qulib%2Fmcp)](https://www.npmjs.com/package/@qulib/mcp)
 [![npm @qulib/core](https://img.shields.io/npm/v/@qulib/core?label=%40qulib%2Fcore)](https://www.npmjs.com/package/@qulib/core)
