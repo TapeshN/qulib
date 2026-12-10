@@ -1,18 +1,34 @@
 # @qulib/mcp
 
-**@qulib/mcp** is an MCP server that exposes Qulib so AI clients can analyze a deployed URL for release confidence, accessibility, broken links, console noise, and prioritized gaps (CLI entry `qulib-mcp`).
+**AI-callable release confidence over Model Context Protocol (`io.github.tapeshn/qulib`).**
 
-## Setup
+[![npm @qulib/mcp](https://img.shields.io/npm/v/@qulib/mcp?label=%40qulib%2Fmcp)](https://www.npmjs.com/package/@qulib/mcp)
+[![npm @qulib/core](https://img.shields.io/npm/v/@qulib/core?label=%40qulib%2Fcore)](https://www.npmjs.com/package/@qulib/core)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/TapeshN/qulib/blob/main/LICENSE)
+[![CI](https://github.com/TapeshN/qulib/actions/workflows/ci.yml/badge.svg)](https://github.com/TapeshN/qulib/actions/workflows/ci.yml)
 
-To enable LLM-powered scenario generation, add your Anthropic API key to the
-`env` block in your MCP host config (Claude Desktop, Claude Code, Cursor, etc.):
+`@qulib/mcp` exposes Qulib's release-confidence engine (CLI entry `qulib-mcp`) so Claude Code, Claude Desktop, Cursor, and other MCP hosts can evaluate deployed web apps, map PR blast radius, audit rendered layout geometry and WCAG accessibility, validate specs, and scaffold Playwright/Cypress tests — all behind fail-closed host security boundaries.
+
+---
+
+## Quick install
+
+### Claude Code
+
+```bash
+claude mcp add qulib --scope user npx -y @qulib/mcp
+```
+
+### Claude Desktop / Cursor / Windsurf
+
+Add Qulib under `mcpServers` in your client config (`claude_desktop_config.json` or editor MCP settings):
 
 ```json
 {
   "mcpServers": {
     "qulib": {
       "command": "npx",
-      "args": ["@qulib/mcp"],
+      "args": ["-y", "@qulib/mcp"],
       "env": {
         "ANTHROPIC_API_KEY": "sk-ant-..."
       }
@@ -21,212 +37,165 @@ To enable LLM-powered scenario generation, add your Anthropic API key to the
 }
 ```
 
-Without this key, qulib still runs but uses built-in template scenarios only.
-Your key is never stored by qulib — it is read from your local config at runtime.
-
-After updating this config, restart your MCP host (Claude Desktop / Claude Code / Cursor) so the new environment variables are picked up.
-
-For verbose server-side stderr logs while troubleshooting host wiring, add:
-
-```json
-{
-  "mcpServers": {
-    "qulib": {
-      "command": "npx",
-      "args": ["@qulib/mcp"],
-      "env": {
-        "ANTHROPIC_API_KEY": "sk-ant-...",
-        "QULIB_DEBUG": "1"
-      }
-    }
-  }
-}
-```
-
-## MCP tools
-
-| Tool | Purpose |
-|---|---|
-| **`qulib_score_confidence`** | **Flagship.** Fuses evidence from `qulib_analyze_app`, `qulib_score_automation`, `qulib_score_api`, and optional `diffRef` blast-radius mapping into one verdict: **ship / caution / hold / block** with a 0–100 confidence score, L1–L5 level, per-source contributions, honesty notes, and recommended next checks. Pass `url` and/or `repoPath`. |
-| **`qulib_score_provenance`** | Grades evidence provenance (`verified` / `observed` / `inferred` / `claimed`) with HMAC-SHA256 collector receipt verification (`requireReceipts: true`). |
-| **`qulib_map_blast_radius`** | Static reverse-import PR blast-radius mapper: maps a `git diff` (or `changedFiles`) in `repoPath` to exact affected UI routes, affected API endpoints, and untested changed routes. |
-| `qulib_analyze_app` | Live-app quality scan: release confidence (0–100), axe-core a11y, rendered layout geometry, bounded stateful UI exploration, broken links, console errors, prioritized gaps. Default payload is summary-first; pass `includeFullReport: true` for all scenarios. Optional form-login / storage-state auth. *(Canonical form; legacy alias `analyze_app` kept for backwards compatibility.)* |
-| `qulib_score_automation` | Score a local repo's test-automation maturity across six dimensions (test coverage breadth, framework adoption, test-id hygiene, CI integration, auth test coverage, component test ratio) — plus a conditional 7th dimension (API coverage) when API endpoints are detected. Returns overall 0–100, level (L1–L5), and top recommendations. Each dimension carries `applicability`; score normalizes over applicable dimensions only. |
-| `qulib_score_api` | Discover API endpoints in a repo and score their test coverage. Tier1=OpenAPI specs, Tier2=framework routes (Next.js, Express, Fastify, NestJS), Tier3=heuristic opt-in (tRPC). Returns an api-test-coverage dimension score with per-endpoint evidence. |
-| `qulib_scaffold_tests` | Generate a ready-to-run test scaffold (config + spec files) by crawling a deployed URL. Returns `generatedTests` and `projectConfig` so an agent can write files directly. Pass `recipes` (e.g. `["auth","a11y"]`) to append proven test patterns. Pass `journeys` to scaffold from pre-recorded flows instead of crawling — each entry is auto-detected as a Chrome DevTools Recorder export (`{ title, steps: [...] }`, exported from DevTools → Recorder panel → "Export as JSON") or an already-shaped qulib scenario; Recorder selector fallback chains are resolved preferring aria/text selectors over brittle css/xpath. A Recorder step with no NeutralScenario equivalent is skipped with a warning surfaced in `journeyWarnings`; a `change` step is additionally warned as a possible `<select>`, checkbox, OR radio (Recorder cannot tell any of them from a text input — `.type()`/`.fill()` throw against all three; hand-edit that step's action to `"select"` or `"click"` after confirming against the real page); a `keyDown` converts to a framework-neutral `key-press` step that each adapter renders in its own idiom (Cypress: real `{key}` syntax only for its documented special-sequence whitelist, else a safe comment; Playwright: `press()`, faithful for any key) — a key Cypress cannot render is warned about by name. A journeys[] entry whose every step is unmappable produces zero convertible steps — it is excluded from `scenarioCount`/`testCount` entirely and reported instead in a distinct `rejectedJourneys` field (`[{ index, id, title, reason }]`), so a useless stub never reads as a successful conversion. Supported frameworks: `cypress-e2e` (default) and `playwright` — both fully implemented. |
-| **`qulib_diff`** | Structured diff between two `analyze_app` report files (`from` vs `to`) — added/resolved findings, severity shifts, and confidence delta. |
-| **`qulib_validate_spec`** | Spec-grounded conformance grading (`conforms` / `partial` / `violates` / `insufficient-evidence`) of observed app behavior against supplied PRD requirements. |
-| **`qulib_detect_prompt_leakage`** | Scans a route payload (`path`, `bodySnippet`, optional `headers`) for accidentally exposed AI system prompts or internal instruction blocks. |
-| **`qulib_score_bug_report`** *(opt-in: `QULIB_ENABLE_EVAL_TOOLS=1`)* | LLM-as-judge of a learner bug report against a planted-bug target. Returns `matched`, `matchConfidence` (0–1), rubric scores (coverage/severity/repro/evidence, 0–25 each), actionable `feedback`, and `scoringPath` (`llm-judge` or `deterministic-fallback`). Learner report is untrusted input with prompt-injection hardening. Read-only. |
-| **`qulib_score_decisions`** | Pivotal-decision evaluation: scores whether an agent made the senior-correct call at decision forks (block/pass, stop/continue, escalate/proceed). Reads a JSONL `forksPath`; returns per-fork `decisionQuality`, `seniorCorrect`, `rationale`, and aggregates. Deterministic by default; optional LLM refinement with `enableLlmJudge`. Fork log text is untrusted. Read-only. |
-| `qulib_explore_auth` | List all sign-in paths (OAuth, SSO, forms, magic link) and what the agent must collect before `qulib_analyze_app`. Prefer on unfamiliar apps. *(Canonical form; legacy alias `explore_auth` kept for backwards compatibility.)* |
-| `qulib_detect_auth` | Single-pass auth pattern guess with a recommendation. Lighter than `qulib_explore_auth`. *(Canonical form; legacy alias `detect_auth` kept for backwards compatibility.)* |
-| `analyze_app` | Legacy alias for `qulib_analyze_app`. Identical behavior; kept for backwards compatibility through v1.0. |
-| `explore_auth` | Legacy alias for `qulib_explore_auth`. Identical behavior; kept for backwards compatibility through v1.0. |
-| `detect_auth` | Legacy alias for `qulib_detect_auth`. Identical behavior; kept for backwards compatibility through v1.0. |
-
-**Example — flagship confidence call:**
-
-```
-qulib_score_confidence({ url: "https://example.com", repoPath: "/path/to/repo" })
-```
-
-Returns a verdict like:
-
-```json
-{
-  "releaseConfidence": {
-    "verdict": "caution",
-    "confidenceScore": 54,
-    "level": 3,
-    "label": "Moderate confidence — proceed with known risks",
-    "topRisks": ["Low crawl coverage (2 pages)", "No CI integration detected"],
-    "recommendedNextChecks": ["Add CI pipeline", "Increase crawl depth"],
-    "honestyNotes": ["API coverage: not_applicable (no API endpoints found — excluded from score)"]
-  }
-}
-```
-
-### `analyze_app` detail
-
-- **Default payload:** `summary`, `topGaps`, `costIntelligenceSummary`, `nextDeterministicChecks`, small previews.
-- **`includeFullReport: true`** — full `gapAnalysis` (all scenarios) and full `repoInventory`.
-- **`agentSummary: true`** — compact gate-decision payload (`pass`/`warn`/`fail`) for CI orchestrators.
-- Optional harness overrides: **`llmMaxOutputTokensPerCall`**, **`llmTokenBudget`** (legacy), **`testGenerationLimit`**, **`enableLlmScenarios`**.
-
-Returns: release confidence score (0–100), accessibility violations (axe-core, WCAG 2 A/AA), broken links, console errors and coverage warnings, prioritized gaps with severity.
-
-Supports authenticated scanning via owner-only (`0600`) Playwright `storage-state` session handles (`~/.qulib/sessions`) or host-local opaque `credentialsHandle` form-login profiles (`~/.qulib/credentials`, requires `QULIB_MCP_ALLOW_FORM_LOGIN=1`). Primary passwords are never accepted in MCP tool schemas or model arguments. If auth is required but not configured, the scan stops early with `mode: auth-required` and guidance in `detectedAuth` / the decision log.
-
-## Install for Claude Code
-
-```bash
-claude mcp add qulib --scope user npx -y @qulib/mcp
-```
-
-## Install for Claude Desktop / Cursor
-
-Add this under `mcpServers` in `claude_desktop_config.json` (Claude Desktop) or your editor MCP settings (Cursor), adjusting paths if your client uses a different layout:
-
-```json
-{
-  "mcpServers": {
-    "qulib": {
-      "command": "npx",
-      "args": ["-y", "@qulib/mcp"]
-    }
-  }
-}
-```
-
-## One-time browser setup
-
-qulib uses Playwright under the hood. After your MCP host first runs the qulib server, you'll need to install Chromium:
+- **No API key required:** Omit `ANTHROPIC_API_KEY` to run all deterministic crawls, layout geometry audits, axe-core checks, PR blast-radius mapping, and template test scaffolding — or set `"QULIB_NO_EGRESS": "1"` and pass `llmProvider: "ollama"` for 100% local loopback inference.
+- **One-time browser setup:** Qulib uses Playwright Chromium under the hood. Run once on the MCP host:
 
 ```bash
 npx playwright install chromium
 ```
 
-This is a one-time step. You'll only need to do it again if Playwright's browser version is bumped in a future qulib release.
+Restart your MCP host after updating config or environment variables.
 
-If you skip this step, the first tool call will return a clear error telling you to run the command.
-
-## Agentic auth exploration (`explore_auth`)
-
-On unfamiliar apps, call **`explore_auth`** before **`analyze_app`**. The response lists each sign-in path (curated public OAuth/SSO, password forms, magic-link wording, and **heuristic** unknown buttons such as tenant-specific SSO). Each path includes **`requirements`** (e.g. storage-state vs credentials) and **`suggestedAgentBehavior`**.
-
-When the model sees **`unrecognizedButtons`**, it can ask the user to register a label on the **MCP host** with the CLI:
-
-`qulib auth providers add --id <kebab-id> --label "..." --pattern "..."` — patterns are saved under **`~/.qulib/providers.json`** and merged with the built-in list on the next `explore_auth` / `explore-auth`. Nothing is auto-written without an explicit `providers add`.
-
-## Compact vs full `analyze_app` response
-
-| | Default (`includeFullReport` omitted or false) | `includeFullReport: true` |
-|--|--|--|
-| Size | Small: top gaps, cost summary, next checks, `repoInventorySummary` (counts only) | Full `gapAnalysis` (all scenarios) and full `repoInventory` (test files, missing test IDs) |
-| When to use | Routine agent turns, chat context limits | Deep dives, exporting full scenario JSON |
-
-Example (full):
-
-```json
-{ "url": "https://example.com", "includeFullReport": true }
-```
-
-Example (tighter LLM envelope from MCP):
-
-```json
-{
-  "url": "https://example.com",
-  "llmMaxOutputTokensPerCall": 2048,
-  "testGenerationLimit": 5,
-  "enableLlmScenarios": true
-}
-```
+---
 
 ## Example usage
 
-Ask Claude:
+Ask your agent:
 
-> "Use Qulib to analyze https://example.com and tell me if it's ready to ship."
+> "Use Qulib to evaluate `https://staging.example.com` against my repo at `/path/to/repo` (`origin/main`) and tell me if it's ready to ship."
 
-Claude will call `analyze_app({ url: "https://example.com" })` and reason about the result.
+The agent calls `qulib_score_confidence({ url: "https://staging.example.com", repoPath: "/path/to/repo", diffRef: "origin/main" })` and receives a fused verdict:
 
-## Authenticated scanning
+```json
+{
+  "releaseConfidence": {
+    "verdict": "caution",
+    "confidenceScore": 64,
+    "level": 3,
+    "label": "Moderate confidence — proceed with known risks",
+    "topRisks": [
+      "2 PR-affected routes have no matching E2E test coverage",
+      "1 clipped button at 390×844 mobile viewport"
+    ],
+    "recommendedNextChecks": [
+      "Add Playwright coverage for /checkout",
+      "Fix horizontal overflow on /pricing"
+    ],
+    "honestyNotes": [
+      "API coverage: applicable (12 endpoints discovered, 9 covered)"
+    ]
+  }
+}
+```
 
-### Form login (automated via opaque local credential handle)
+---
 
-Primary passwords never enter MCP tool schemas or LLM context. Instead, save credentials once on the MCP host in an owner-only (`chmod 600`) JSON file under `~/.qulib/credentials/` (or `QULIB_MCP_CREDENTIALS_DIR`):
+## MCP tool catalog (13 canonical tools)
+
+| Tool | Purpose |
+|---|---|
+| **`qulib_score_confidence`** | **Flagship.** Fuses `qulib_analyze_app`, `qulib_score_automation`, `qulib_score_api`, and optional `diffRef` blast radius into one `ship` / `caution` / `hold` / `block` verdict (`0–100`, `L1`–`L5`, honesty notes). |
+| **`qulib_analyze_app`** | Live-app QA scan: dual-viewport layout geometry (`1440×900` + `390×844`), bounded mutation-safe stateful UI explorer, axe-core WCAG 2 A/AA, broken links, silent `5xx` capture, and prioritized gaps. |
+| **`qulib_map_blast_radius`** | Static reverse-import `git diff` mapper: maps changed files in `repoPath` to affected UI routes, affected APIs, and untested changed routes. |
+| **`qulib_score_automation`** | Scores a local repository's test-automation maturity (`0–100`, `L1`–`L5`) across 6–7 applicable dimensions. |
+| **`qulib_score_api`** | Discovers API endpoints (OpenAPI, Next.js, Express, Fastify, NestJS, optional tRPC) and scores test coverage. |
+| **`qulib_scaffold_tests`** | Generates ready-to-run `playwright` or `cypress-e2e` suites from live crawls, 7 built-in recipes, or pre-recorded Chrome DevTools Recorder `journeys`. |
+| **`qulib_validate_spec`** | Grades observed app behavior against supplied PRD/requirements (`conforms` / `partial` / `violates` / `insufficient-evidence`). |
+| **`qulib_diff`** | Structured diff between two saved `report.json` files — added/resolved gaps, severity changes, semantic vs. selector drift, and confidence delta. |
+| **`qulib_score_provenance`** | Grades evidence provenance with HMAC-SHA256 cryptographic receipt verification (`requireReceipts: true`) and Witnessed-State Ratio (`WSR`). |
+| **`qulib_detect_prompt_leakage`** | Scans a captured route payload (`path`, `bodySnippet`, `headers`) for accidentally exposed AI system prompts or internal instructions. |
+| **`qulib_score_decisions`** | Scores pivotal agent decision forks from a JSONL log (`forksPath`, confined to allowed roots) — deterministic by default with optional LLM refinement. |
+| **`qulib_explore_auth`** | Enumerates all sign-in paths (OAuth, SSO, forms, magic link) with sanitized labels and `suggestedAgentBehavior`. |
+| **`qulib_detect_auth`** | Fast single-pass auth pattern detection with a recommended auth setup. |
+| **`qulib_score_bug_report`** *(opt-in)* | Enabled only when `QULIB_ENABLE_EVAL_TOOLS=1`: grades a learner bug report against a planted-bug target (`matched`, 4-part rubric, feedback). |
+
+*Legacy aliases `analyze_app`, `explore_auth`, and `detect_auth` remain available for backwards compatibility through `v1.0`.*
+
+---
+
+## Tool behavior notes
+
+### `qulib_analyze_app` response modes
+
+| Mode | When to use | Payload shape |
+|---|---|---|
+| **Default** *(compact)* | Routine agent turns, small context windows | `summary`, `topGaps`, `costIntelligenceSummary`, `nextDeterministicChecks`, `repoInventorySummary` |
+| **`includeFullReport: true`** | Deep dives, full scenario export | Complete `gapAnalysis` and `repoInventory` (all sensitive fields scrubbed) |
+| **`agentSummary: true`** | CI orchestrators & automated gates | Compact versioned `{ schemaVersion: 1, gate, coverageStatus, topRisks, honestyNotes }` |
+
+### `qulib_scaffold_tests` recipes & Recorder journeys
+
+- Supports both **`playwright`** and **`cypress-e2e`** frameworks.
+- Pass `recipes` (e.g. `["auth", "a11y", "nav", "forms", "rbac", "api-health"]`) to append deterministic test patterns.
+- Pass `journeys` to scaffold directly from **Chrome DevTools Recorder** JSON exports or `NeutralScenario` objects without crawling. Unmappable steps surface in `journeyWarnings`, zero-step flows are excluded into `rejectedJourneys`, sensitive inputs are replaced with `{{REDACTED_CREDENTIAL}}`, and generated specs pass a TypeScript AST injection gate.
+
+---
+
+## Authenticated scanning (zero raw passwords in MCP)
+
+Primary passwords are **never** accepted in MCP tool schemas or model arguments.
+
+### Option 1 — Playwright `storage-state` (OAuth, SSO, MFA, magic links)
+
+Capture a session locally via [`@qulib/core`](https://www.npmjs.com/package/@qulib/core) into the MCP session directory (`~/.qulib/sessions` or `QULIB_MCP_STORAGE_STATE_DIR`):
+
+```bash
+npx @qulib/core auth init \
+  --base-url https://staging.example.com \
+  --out ~/.qulib/sessions/staging-session.json
+```
+
+Then pass the relative filename handle to `qulib_analyze_app`:
+
+```json
+{
+  "url": "https://staging.example.com",
+  "auth": {
+    "type": "storage-state",
+    "path": "staging-session.json"
+  }
+}
+```
+
+Path traversal, symlinks, non-`0600` files, and mixed-origin session bundles outside approved origins are rejected fail-closed.
+
+### Option 2 — Opaque local `credentialsHandle` (automated form login)
+
+Store credentials once on the MCP host in an owner-only (`chmod 600`) JSON file under `~/.qulib/credentials/` (or `QULIB_MCP_CREDENTIALS_DIR`) with an **immutable `allowedOrigins` binding**:
 
 ```bash
 mkdir -p -m 700 ~/.qulib/credentials
 cat <<'EOF' > ~/.qulib/credentials/staging-app.json
-{ "username": "qa@staging.example.com", "password": "<secret>", "allowedOrigins": ["https://staging.example.com"] }
+{
+  "username": "qa@staging.example.com",
+  "password": "<secret>",
+  "allowedOrigins": ["https://staging.example.com"]
+}
 EOF
 chmod 600 ~/.qulib/credentials/staging-app.json
 ```
 
-Start the MCP host with `QULIB_MCP_ALLOW_FORM_LOGIN=1` (and optionally `QULIB_MCP_ALLOWED_AUTH_ORIGINS=https://sso.example.com` if login redirects to a separate IdP), then ask Claude using the opaque handle:
+Enable form login on the MCP host with `QULIB_MCP_ALLOW_FORM_LOGIN=1` (and optionally `QULIB_MCP_ALLOWED_AUTH_ORIGINS=https://sso.example.com` for separate IdP redirects), then ask your agent to use `credentialsHandle: "staging-app"`. The server resolves the handle strictly on the host, enforces `POST`-only login forms, enters origin-only egress lockdown before credential entry, and never exposes passwords to the LLM.
 
-> "Use Qulib to scan my staging app at https://staging.example.com using credentialsHandle `staging-app` on `/login` with selectors `[data-testid='email']`, `[data-testid='password']`, and `[data-testid='submit']`."
+---
 
-The stdio MCP server resolves `staging-app` strictly inside `~/.qulib/credentials/` without ever exposing the password to the model, enters origin-only egress lockdown before credential entry, and aborts any unapproved cross-origin requests.
+## Security & host governance
 
-### OAuth, SSO, magic link, or anything that cannot be scripted
+`@qulib/mcp` runs fail-closed by default: private/loopback/RFC1918 and cloud-metadata SSRF targets are blocked, browser traffic is DNS-pinned in `readOnlyMode: true`, Service Workers and WebSockets are blocked, and local `stdio` runs unlock all OSS tools out of the box (hosted tier checks activate only when `QULIB_HOSTED_MODE=1` or `TAP_TIER` is set).
 
-OAuth and similar flows need human consent on the provider domain; Qulib does not automate them. Use the **CLI** (same machine as the browser):
+| Environment variable | Default | Purpose |
+|---|---|---|
+| `QULIB_NO_EGRESS` | unset | Set to `1` to enforce a monotonic local-only floor (blocks cloud LLM calls; pair with loopback Ollama). |
+| `QULIB_MCP_ALLOW_PRIVATE_TARGETS` | unset (`false`) | Set to `1` to permit scanning loopback/RFC1918 targets (cloud metadata remains unconditionally blocked). |
+| `QULIB_ALLOWED_TARGET_ORIGINS` | unset | Comma-separated origin allowlist restricting which HTTP(S) targets the browser may contact. |
+| `QULIB_MCP_ALLOW_MUTATIONS` | unset (`false`) | Set to `1` to allow callers to pass `readOnlyMode: false`. |
+| `QULIB_MCP_ALLOW_FORM_LOGIN` | unset (`false`) | Set to `1` to allow host-local `credentialsHandle` form-login flows. |
+| `QULIB_MCP_ALLOWED_AUTH_ORIGINS` | unset | Host-owned origin allowlist for cross-origin IdP login / storage-state sessions. |
+| `QULIB_MCP_ALLOWED_ROOTS` | unset | Colon/comma-separated canonical filesystem roots confining repo scans, `qulib_diff`, and `qulib_score_decisions`. |
+| `QULIB_MCP_ALLOWED_ANTHROPIC_MODELS` | Haiku / Sonnet defaults | Host-owned comma-separated allowlist of permitted Anthropic model IDs. |
+| `QULIB_MCP_MAX_OUTPUT_TOKENS_PER_CALL` | `4096` | Monotonic ceiling on per-call LLM output tokens. |
+| `QULIB_JUDGE_MAX_CALLS_PER_MIN` | `20` | Cost-weighted sliding-window rate limit for LLM-capable MCP tools. |
+| `QULIB_ENABLE_EVAL_TOOLS` | unset | Set to `1` to register optional `qulib_score_bug_report` eval tool. |
+| `QULIB_DEBUG` | unset | Set to `1` for verbose redacted stderr diagnostics. |
 
-```bash
-qulib auth init --base-url https://app.example.com
-```
+Full security architecture: [SECURITY.md](https://github.com/TapeshN/qulib/blob/main/SECURITY.md).
 
-Log in manually in the opened window, press ENTER in the terminal, then reuse the saved JSON with:
+---
 
-```bash
-qulib analyze --url https://app.example.com --auth-storage-state ./qulib-storage-state.json
-```
+## Links & license
 
-For MCP-driven workflows, save the origin-filtered owner-only (`0600`) session file inside the MCP session directory (`~/.qulib/sessions`, or `QULIB_MCP_STORAGE_STATE_DIR`):
-
-```bash
-qulib auth init --base-url https://app.example.com --out ~/.qulib/sessions/app-session.json
-```
-
-Then pass the relative session handle `auth: { type: 'storage-state', path: 'app-session.json' }` to `qulib_analyze_app`. Arbitrary paths outside the configured session directory and mixed-origin session bundles are rejected.
-
-### Detecting auth before you configure anything
-
-> "Use qulib's `detect_auth` tool on https://app.example.com — what auth pattern does it use and what should I do next?"
-
-The tool returns `type`, `oauthButtons`, `recommendation`, and related fields so the agent can explain options honestly.
-
-## Known limitations
-
-Qulib discovers routes by following **same-site** links from pages it visits; it is not a full multi-site crawler (no sitemap-first mode, no unbounded domain expansion). Treat the route list as a sample of what was reachable within `maxPagesToScan` and `maxDepth`.
-
-## Repository
-
-Source and issues: **[github.com/TapeshN/qulib](https://github.com/TapeshN/qulib)**.
-
-## License
-
-MIT
+- **Repository & docs:** [github.com/TapeshN/qulib](https://github.com/TapeshN/qulib)
+- **Core engine & CLI:** [`@qulib/core`](https://www.npmjs.com/package/@qulib/core)
+- **Changelog:** [CHANGELOG.md](https://github.com/TapeshN/qulib/blob/main/CHANGELOG.md)
+- **Security policy:** [SECURITY.md](https://github.com/TapeshN/qulib/blob/main/SECURITY.md)
+- **License:** MIT

@@ -11,6 +11,14 @@ Entries for **0.3.1 and earlier** were reconstructed from git tags (`v0.1.1` …
 
 ---
 
+## [0.15.1] — 2026-12-10
+
+### Documentation
+
+- **Public npm & GitHub README overhaul (`README.md`, `packages/core/README.md`, `packages/mcp/README.md`):** Rewrote the `@qulib/core` and `@qulib/mcp` package READMEs for clear public onboarding on npmjs.com, showcasing all `v0.15.x` frontier capabilities (dual-viewport layout geometry auditing, bounded mutation-safe stateful UI explorer, PR `git diff` blast-radius mapping, semantic vs. selector-drift attribution, strict local `--no-egress` Ollama mode, fail-closed 3-state `qulib validate`, Chrome DevTools Recorder journey interchange, programmatic TypeScript API, and host-governance security controls) with full GitHub links, concise tables, and verified CLI/API examples.
+
+---
+
 ## [0.15.0] — 2026-12-10
 
 ### Added
