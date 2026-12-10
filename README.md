@@ -189,14 +189,15 @@ npx @qulib/core validate --spec requirements.md --report output/report.json
 # With live analysis from a URL (and the LLM judge enabled):
 npx @qulib/core validate --spec requirements.md --url https://example.com --enable-llm-judge
 
-# Gate CI — exit 1 when verdict is 'violates' or 'partial':
+# Gate CI — exit 1 on 'violates'/'partial', exit 2 on 'insufficient-evidence':
 npx @qulib/core validate --spec requirements.md --report output/report.json --fail-on-violation
 ```
 
 - `--spec <file>`: a text or markdown file; each non-heading, non-empty line becomes a requirement (strips leading `- `, `* `, `N. `).
 - `--report <file>` or `--url <url>`: source for the observed app behavior summary.
-- `--enable-llm-judge`: grade with the pinned LLM judge (requires `ANTHROPIC_API_KEY`). Without this, all requirements return `unknown` (honest — no fabricated verdicts).
-- `--fail-on-violation`: exit 1 on `violates` or `partial` verdicts. `insufficient-evidence` does **not** trigger the gate.
+- `--enable-llm-judge`: grade with the pinned LLM judge (requires `ANTHROPIC_API_KEY`, or `--llm-provider ollama`). Without this, all requirements return `unknown` (honest — no fabricated verdicts).
+- `--fail-on-violation`: fail-closed CI gate — exits `1` on `violates` or `partial` verdicts and exits `2` (`GATE: UNKNOWN`) on `insufficient-evidence` unless `--allow-insufficient-evidence` is explicitly passed.
+- `--allow-insufficient-evidence`: permit `insufficient-evidence` to exit `0` when paired with `--fail-on-violation`.
 - `--json`: emit the full `SpecConformanceResult` on stdout (stderr for the gate line).
 
 **Cost doctor** (after a normal analyze that wrote `output/report.json`):
@@ -231,7 +232,9 @@ The agent will call **`qulib_score_confidence`** for the fused release verdict, 
 | Tool | What it tells you |
 |------|-------------------|
 | **`qulib_score_confidence`** | Fused **ship / caution / hold / block** verdict (0–100 score) from all evidence sources. Start here. |
-| `qulib_analyze_app` | Live-app gaps — a11y, broken links, console errors, release confidence. |
+| **`qulib_score_provenance`** | Cryptographic HMAC-verified witness provenance grade (`verified` / `observed` / `inferred` / `claimed`) across evidence items. |
+| **`qulib_map_blast_radius`** | Static reverse-import PR blast-radius mapper: maps a `git diff` to affected UI routes, API endpoints, and untested changed routes. |
+| `qulib_analyze_app` | Live-app gaps — a11y, layout geometry, stateful UI probes, broken links, console errors, release confidence. |
 | `qulib_score_automation` | Repo test-maturity from L1 (none) to L5 (advanced), across 6–7 scored dimensions. |
 | `qulib_score_api` | API endpoint discovery + test coverage: are your routes exercised? |
 | `qulib_scaffold_tests` | Ready-to-run Cypress spec + config, generated from a live crawl. |

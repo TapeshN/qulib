@@ -21,6 +21,7 @@ export interface BrowserNetworkPolicy {
 const CLOUD_METADATA_HOSTS = new Set([
   '169.254.169.254',
   '169.254.170.2',
+  '168.63.129.16',
   '100.100.100.200',
   'fd00:ec2::254',
   'metadata.google.internal',
@@ -55,12 +56,14 @@ function parseIpv4Octets(ip: string): [number, number, number, number] | null {
 }
 
 export function isCloudMetadataIpOrHost(hostOrIp: string): boolean {
-  const clean = hostOrIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const clean = hostOrIp.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (CLOUD_METADATA_HOSTS.has(clean)) return true;
   const v4 = parseIpv4Octets(clean);
   if (v4) {
     const [a, b, c, d] = v4;
     if (a === 169 && b === 254 && c === 169 && d === 254) return true;
+    if (a === 169 && b === 254 && c === 170 && d === 2) return true;
+    if (a === 168 && b === 63 && c === 129 && d === 16) return true;
     if (a === 100 && b === 100 && c === 100 && d === 200) return true;
   }
   const v6 = expandIpv6Groups(clean);
@@ -78,9 +81,11 @@ export function isCloudMetadataIpOrHost(hostOrIp: string): boolean {
     ) {
       return true;
     }
-    // IPv4-mapped ::ffff:169.254.169.254 or ::ffff:100.100.100.200
+    // IPv4-mapped ::ffff:169.254.169.254, ::ffff:169.254.170.2, ::ffff:168.63.129.16, ::ffff:100.100.100.200
     if (v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0xffff) {
       if (v6[6] === 0xa9fe && v6[7] === 0xa9fe) return true;
+      if (v6[6] === 0xa9fe && v6[7] === 0xaa02) return true;
+      if (v6[6] === 0xa83f && v6[7] === 0x8110) return true;
       if (v6[6] === 0x6464 && v6[7] === 0x64c8) return true;
     }
   }
@@ -250,9 +255,10 @@ export async function installContextSecurityFirewall(
   options: {
     readOnlyMode?: boolean;
     networkPolicy?: BrowserNetworkPolicy;
+    onReadOnlyAbort?: (url: string, method: string) => void;
   }
 ): Promise<void> {
-  const dnsApprovalCache = new Map<string, boolean>();
+  const blockedOrigins = new Set<string>();
 
   await context.route('**/*', async (route) => {
     const req = route.request();
@@ -261,6 +267,7 @@ export async function installContextSecurityFirewall(
     const resourceType = req.resourceType();
 
     if (options.readOnlyMode && method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+      options.onReadOnlyAbort?.(reqUrl, method);
       await route.abort('blockedbyclient');
       return;
     }
@@ -286,20 +293,19 @@ export async function installContextSecurityFirewall(
     }
 
     const originKey = parsed.origin;
-    const cached = dnsApprovalCache.get(originKey);
-    if (cached === false) {
+    if (blockedOrigins.has(originKey)) {
       await route.abort('accessdenied');
       return;
     }
-    if (cached === undefined) {
-      try {
-        await assertAllowedBrowserTargetUrl(reqUrl, options.networkPolicy, 'browser request');
-        dnsApprovalCache.set(originKey, true);
-      } catch {
-        dnsApprovalCache.set(originKey, false);
-        await route.abort('accessdenied');
-        return;
-      }
+
+    // Re-evaluate destination policy on every request (do not cache positive DNS approvals)
+    // so TTL=0 DNS rebinding on subsequent fetch/XHR/navigation calls cannot bypass checks.
+    try {
+      await assertAllowedBrowserTargetUrl(reqUrl, options.networkPolicy, 'browser request');
+    } catch {
+      blockedOrigins.add(originKey);
+      await route.abort('accessdenied');
+      return;
     }
 
     await route.continue();

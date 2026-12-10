@@ -37,6 +37,10 @@ export interface ScaffoldOptions {
    * Optional SSRF / destination allowlist enforced when `scaffoldTests` crawls `url`.
    */
   networkPolicy?: BrowserNetworkPolicy;
+  /**
+   * Abort non-GET/HEAD/OPTIONS requests during live crawl (default true).
+   */
+  readOnlyMode?: boolean;
 }
 
 export interface ProjectConfig {
@@ -136,8 +140,8 @@ function buildPlaywrightProjectConfig(url: string): ProjectConfig {
   };
 }
 
-function buildDiscoveredRouteSmokeScenarios(
-  routes: Route[],
+export function buildDiscoveredRouteSmokeScenarios(
+  routes: Array<Pick<Route, 'path' | 'statusCode' | 'pageTitle' | 'semanticElements'>>,
   framework: Extract<AdapterType, 'cypress-e2e' | 'playwright'>
 ): NeutralScenario[] {
   const seenPaths = new Set<string>();
@@ -219,7 +223,7 @@ export async function scaffoldTests(
         llmTokenBudget: 4096,
         testGenerationLimit: 10,
         enableLlmScenarios: true,
-        readOnlyMode: true,
+        readOnlyMode: options.readOnlyMode ?? true,
         requireHumanReview: false,
         failOnConsoleError: false,
         explorer: 'playwright',
@@ -230,11 +234,15 @@ export async function scaffoldTests(
       progressLog: options.progressLog,
       telemetry: options.telemetry,
     });
+    const fallbackRoutes =
+      result.routeInventory.routes.length > 0
+        ? result.routeInventory.routes
+        : (result.publicSurface?.pages ?? []);
     scenarios =
       result.gapAnalysis.scenarios.length > 0
         ? result.gapAnalysis.scenarios
         : result.status !== 'blocked'
-          ? buildDiscoveredRouteSmokeScenarios(result.routeInventory.routes, framework)
+          ? buildDiscoveredRouteSmokeScenarios(fallbackRoutes, framework)
           : [];
   }
 

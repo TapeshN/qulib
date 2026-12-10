@@ -15,11 +15,12 @@
  * and is registered from cli/index.ts via registerScoreBugReportCommand(program).
  */
 import { resolve } from 'node:path';
-import { stat, readFile } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import type { Command } from 'commander';
 import { scoreBugReport } from '../tools/scoring/bug-report-score.js';
 import { anthropicKeyPresent, noteLlmFallback } from './llm-fallback-note.js';
 import type { BugReportScoreResult } from '../schemas/bug-report-score.schema.js';
+import { readBoundedRegularFile } from '../security/bounded-read.js';
 
 /** Maximum file size accepted for the --input JSON (1 MiB). */
 const MAX_INPUT_FILE_BYTES = 1 * 1024 * 1024;
@@ -59,18 +60,18 @@ export function registerScoreBugReportCommand(program: Command): void {
       async (options: { input: string; json?: boolean }) => {
         const inputPath = resolve(options.input);
 
-        // Validate: must be a regular file of sane size
-        let fileStat: Awaited<ReturnType<typeof stat>>;
+        // Validate: must be a regular non-symlink file of sane size
+        let fileStat: Awaited<ReturnType<typeof lstat>>;
         try {
-          fileStat = await stat(inputPath);
+          fileStat = await lstat(inputPath);
         } catch {
           console.error(`[qulib] score-bug-report: cannot access input file: ${inputPath}`);
           process.exitCode = 1;
           return;
         }
 
-        if (!fileStat.isFile()) {
-          console.error(`[qulib] score-bug-report: --input must be a regular file: ${inputPath}`);
+        if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+          console.error(`[qulib] score-bug-report: --input must be a regular file (symlinks rejected): ${inputPath}`);
           process.exitCode = 1;
           return;
         }
@@ -84,10 +85,13 @@ export function registerScoreBugReportCommand(program: Command): void {
           return;
         }
 
-        // Read and parse JSON
+        // Read bounded regular file (O_NOFOLLOW + descriptor re-verification) and parse JSON
         let raw: string;
         try {
-          raw = await readFile(inputPath, 'utf8');
+          raw = await readBoundedRegularFile(inputPath, {
+            maxBytes: MAX_INPUT_FILE_BYTES,
+            label: '--input file',
+          });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           console.error(`[qulib] score-bug-report: failed to read input file: ${msg}`);

@@ -37,6 +37,7 @@ export class RepoScanBudgetTracker {
   private readonly startedAt: number;
   filesRead = 0;
   entriesVisited = 0;
+  private readonly visitedPaths = new Set<string>();
   aggregateBytesRead = 0;
   truncated = false;
   omittedCount = 0;
@@ -129,6 +130,13 @@ export class RepoScanBudgetTracker {
 
     const onAbort = () => destroyStream();
     this.signal?.addEventListener('abort', onAbort, { once: true });
+    const remainingMs = Math.max(1, this.budgets.maxScanDurationMs - (Date.now() - this.startedAt));
+    const deadlineTimer = setTimeout(() => {
+      this.isDeadlineExceeded();
+      this.omittedCount += 1;
+      destroyStream();
+    }, remainingMs);
+    deadlineTimer.unref?.();
 
     const matches: string[] = [];
     try {
@@ -138,7 +146,11 @@ export class RepoScanBudgetTracker {
           destroyStream();
           break;
         }
-        this.entriesVisited += 1;
+        const entryStr = typeof rawEntry === 'string' ? rawEntry : rawEntry.toString('utf8');
+        if (!this.visitedPaths.has(entryStr)) {
+          this.visitedPaths.add(entryStr);
+          this.entriesVisited = this.visitedPaths.size;
+        }
         if (this.entriesVisited > this.budgets.maxEntriesVisited) {
           this.markTruncated(
             1,
@@ -157,13 +169,14 @@ export class RepoScanBudgetTracker {
           destroyStream();
           break;
         }
-        matches.push(typeof rawEntry === 'string' ? rawEntry : rawEntry.toString('utf8'));
+        matches.push(entryStr);
       }
     } catch {
       if (this.signal?.aborted) {
         this.isDeadlineExceeded();
       }
     } finally {
+      clearTimeout(deadlineTimer);
       this.signal?.removeEventListener('abort', onAbort);
     }
 

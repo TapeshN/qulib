@@ -22,7 +22,7 @@ export interface StorageStateOriginEntry {
 }
 
 export interface RawPlaywrightStorageState {
-  cookies: Array<{ name: string; value: string; domain: string; [key: string]: unknown }>;
+  cookies: StorageStateCookie[];
   origins: StorageStateOriginEntry[];
 }
 
@@ -46,11 +46,39 @@ export function defaultMcpStorageStateRoot(env: NodeJS.ProcessEnv = process.env)
   return join(homedir(), '.qulib', 'sessions');
 }
 
+const MULTI_TENANT_PUBLIC_SUFFIXES = new Set([
+  'vercel.app',
+  'netlify.app',
+  'github.io',
+  'pages.dev',
+  'herokuapp.com',
+  'run.app',
+  'cloudfront.net',
+  'azurewebsites.net',
+  'onrender.com',
+  'fly.dev',
+  'workers.dev',
+  'web.app',
+  'firebaseapp.com',
+  'amplifyapp.com',
+  'supabase.co',
+]);
+
+function normalizeSameSite(raw: unknown): 'Strict' | 'Lax' | 'None' {
+  if (raw === 'Strict' || raw === 'Lax' || raw === 'None') return raw;
+  return 'Lax';
+}
+
 function cookieDomainMatchesHost(cookieDomain: string, host: string): boolean {
-  const cleanCookie = cookieDomain.trim().toLowerCase().replace(/^\.+/, '');
-  const cleanHost = host.trim().toLowerCase();
+  const cleanCookie = cookieDomain.trim().toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '');
+  const cleanHost = host.trim().toLowerCase().replace(/\.+$/, '');
   if (!cleanCookie || !cleanHost) return false;
-  return cleanHost === cleanCookie || cleanHost.endsWith(`.${cleanCookie}`);
+  if (cleanHost === cleanCookie) return true;
+  // Block TLD superdomain cookies (e.g. ".com", ".app", ".internal") and shared multi-tenant PaaS suffixes
+  const labels = cleanCookie.split('.').filter(Boolean);
+  if (labels.length < 2) return false;
+  if (MULTI_TENANT_PUBLIC_SUFFIXES.has(cleanCookie)) return false;
+  return cleanHost.endsWith(`.${cleanCookie}`);
 }
 
 function buildApprovedTargetSets(
@@ -88,33 +116,69 @@ export function inspectAndFilterStorageState(
   const { approvedHosts, approvedOrigins } = buildApprovedTargetSets(targetUrl, allowedOrigins);
 
   const rawCookies = Array.isArray(parsed.cookies) ? parsed.cookies : [];
-  const filteredCookies: RawPlaywrightStorageState['cookies'] = [];
+  const filteredCookies: StorageStateCookie[] = [];
   const unapprovedCookieDomains: string[] = [];
 
   for (const c of rawCookies) {
-    const obj = c as { name?: unknown; value?: unknown; domain?: unknown; [k: string]: unknown };
-    const dom = typeof obj?.domain === 'string' ? obj.domain : '';
-    let matched = false;
-    for (const h of approvedHosts) {
-      if (cookieDomainMatchesHost(dom, h)) {
-        matched = true;
-        break;
+    const obj = c as {
+      name?: unknown;
+      value?: unknown;
+      domain?: unknown;
+      url?: unknown;
+      path?: unknown;
+      expires?: unknown;
+      httpOnly?: unknown;
+      secure?: unknown;
+      sameSite?: unknown;
+    };
+    let resolvedDomain = typeof obj?.domain === 'string' ? obj.domain.trim() : '';
+    let resolvedPath = typeof obj?.path === 'string' && obj.path ? obj.path : '/';
+    let defaultSecure = false;
+    let urlOriginApproved = true;
+
+    if (!resolvedDomain && typeof obj?.url === 'string' && obj.url.trim()) {
+      try {
+        const cookieUrl = assertHttpUrl(obj.url.trim(), 'cookie.url');
+        resolvedDomain = cookieUrl.hostname.toLowerCase();
+        if (!(typeof obj?.path === 'string' && obj.path)) {
+          resolvedPath = cookieUrl.pathname || '/';
+        }
+        defaultSecure = cookieUrl.protocol === 'https:';
+        urlOriginApproved =
+          approvedOrigins.has(cookieUrl.origin.toLowerCase()) ||
+          [...approvedHosts].some((h) => cookieDomainMatchesHost(resolvedDomain, h));
+      } catch {
+        urlOriginApproved = false;
       }
     }
+
+    let matched = false;
+    if (resolvedDomain && urlOriginApproved) {
+      for (const h of approvedHosts) {
+        if (cookieDomainMatchesHost(resolvedDomain, h)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+
     if (matched && typeof obj?.name === 'string' && typeof obj?.value === 'string') {
+      // Pick ONLY explicit StorageStateCookie fields so unvalidated properties (url, partitionKey, etc.)
+      // never pass through or conflict with domain+path in Playwright's addCookies.
       filteredCookies.push({
-        path: '/',
-        expires: -1,
-        httpOnly: false,
-        secure: false,
-        sameSite: 'Lax',
-        ...obj,
         name: obj.name,
         value: obj.value,
-        domain: dom,
+        domain: resolvedDomain,
+        path: resolvedPath,
+        expires: typeof obj.expires === 'number' && Number.isFinite(obj.expires) ? obj.expires : -1,
+        httpOnly: typeof obj.httpOnly === 'boolean' ? obj.httpOnly : false,
+        secure: typeof obj.secure === 'boolean' ? obj.secure : defaultSecure,
+        sameSite: normalizeSameSite(obj.sameSite),
       });
     } else {
-      unapprovedCookieDomains.push(dom || '<missing-domain>');
+      unapprovedCookieDomains.push(
+        resolvedDomain || (typeof obj?.url === 'string' ? obj.url : '<missing-domain>')
+      );
     }
   }
 
@@ -124,23 +188,21 @@ export function inspectAndFilterStorageState(
 
   for (const entry of rawOrigins) {
     const orig = typeof entry?.origin === 'string' ? entry.origin.toLowerCase() : '';
+    const ls = Array.isArray(entry?.localStorage)
+      ? entry.localStorage.filter(
+          (item): item is { name: string; value: string } =>
+            typeof (item as { name?: unknown })?.name === 'string' &&
+            typeof (item as { value?: unknown })?.value === 'string'
+        )
+      : [];
     if (approvedOrigins.has(orig)) {
-      const ls = Array.isArray(entry?.localStorage)
-        ? entry.localStorage.filter(
-            (item): item is { name: string; value: string } =>
-              typeof (item as { name?: unknown })?.name === 'string' &&
-              typeof (item as { value?: unknown })?.value === 'string'
-          )
-        : [];
       filteredOrigins.push({ origin: entry!.origin!, localStorage: ls });
-    } else {
+    } else if (ls.length > 0 || !orig) {
+      // Ignore harmless empty third-party origin placeholders (`localStorage: []`) emitted by Chromium
       unapprovedOrigins.push(entry?.origin || '<missing-origin>');
     }
   }
 
-  const hasTargetEntry =
-    filteredCookies.length > 0 ||
-    filteredOrigins.some((o) => o.localStorage.length > 0 || filteredOrigins.length > 0);
   const allEntriesApproved =
     unapprovedCookieDomains.length === 0 && unapprovedOrigins.length === 0;
 

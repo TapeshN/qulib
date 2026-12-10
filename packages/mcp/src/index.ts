@@ -35,9 +35,11 @@ import {
   detectPromptLeakage,
   scoreBugReport,
   scoreDecisions,
+  loadDecisionForks,
   validateSpecConformance,
   computeBlastRadius,
   HttpUrlSchema,
+  isLoopbackUrl,
   sanitizeUrlForOutput,
   defaultMcpStorageStateRoot,
   isOperatorNoEgressEnforced,
@@ -131,6 +133,10 @@ const StorageStateMcpAuthSchema = z.object({
   allowedOrigins: z.array(HttpUrlSchema).max(20).optional(),
 });
 
+const LoopbackHttpUrlSchema = HttpUrlSchema.refine((u) => isLoopbackUrl(u), {
+  message: 'llmBaseUrl must be a loopback HTTP(S) URL (127.0.0.1, localhost, or ::1)',
+});
+
 const AnalyzeInputSchema = z.object({
   url: HttpUrlSchema,
   maxPagesToScan: z.number().int().min(1).max(50).optional(),
@@ -147,10 +153,16 @@ const AnalyzeInputSchema = z.object({
   llmMaxOutputTokensPerCall: z.number().int().positive().max(32768).optional(),
   testGenerationLimit: z.number().int().positive().max(50).optional(),
   enableLlmScenarios: z.boolean().optional(),
+  readOnlyMode: z
+    .boolean()
+    .optional()
+    .describe(
+      'Abort non-GET/HEAD/OPTIONS browser requests during exploration (default true). Setting false requires host operator QULIB_MCP_ALLOW_MUTATIONS=1.'
+    ),
   noEgress: z.boolean().optional().describe('Enforce local-only execution (blocks cloud LLM calls and non-loopback endpoints; monotonic with host QULIB_NO_EGRESS).'),
   llmProvider: z.enum(['anthropic', 'ollama']).optional().describe('LLM provider for scenario generation (anthropic | ollama).'),
   llmModel: z.string().max(256).optional().describe('Optional LLM model override (e.g. qwen3.5:9b).'),
-  llmBaseUrl: HttpUrlSchema.optional().describe('Optional loopback base URL for local Ollama.'),
+  llmBaseUrl: LoopbackHttpUrlSchema.optional().describe('Optional loopback base URL for local Ollama.'),
 });
 
 const ScoreAutomationInputSchema = z.object({
@@ -355,6 +367,17 @@ export async function handleAnalyzeApp(
         undefined
       );
     }
+    if (
+      input.readOnlyMode === false &&
+      process.env.QULIB_MCP_ALLOW_MUTATIONS !== '1' &&
+      process.env.QULIB_MCP_ALLOW_NON_READONLY !== '1'
+    ) {
+      return toolError(
+        'QULIB_POLICY_VIOLATION',
+        'MCP browser exploration enforces readOnlyMode=true by default; host operator must set QULIB_MCP_ALLOW_MUTATIONS=1 to permit readOnlyMode=false.',
+        undefined
+      );
+    }
 
     if (
       willInvokeCloudLlm({
@@ -416,7 +439,7 @@ export async function handleAnalyzeApp(
       llmMaxOutputTokensPerCall: input.llmMaxOutputTokensPerCall,
       testGenerationLimit: input.testGenerationLimit ?? 5,
       enableLlmScenarios: input.enableLlmScenarios !== false,
-      readOnlyMode: true,
+      readOnlyMode: input.readOnlyMode ?? true,
       requireHumanReview: false,
       failOnConsoleError: false,
       explorer: 'playwright',
@@ -1254,8 +1277,15 @@ export async function handleScoreBugReport(
   input: z.infer<typeof ScoreBugReportInputSchema>,
   extra?: { sessionId?: string }
 ): Promise<{ content: [{ type: 'text'; text: string }] }> {
-  const limited = enforceJudgeRateLimit('qulib_score_bug_report', extra);
+  const limited = enforceJudgeRateLimit('qulib_score_bug_report', extra, 1);
   if (limited) return limited;
+  const releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
+  if (!releaseConcurrency) {
+    return toolError(
+      'QULIB_RATE_LIMITED',
+      'Maximum concurrent cloud LLM operations reached. Retry shortly.'
+    );
+  }
   try {
     log.info('qulib_score_bug_report scoring learner report');
     const result = await scoreBugReport(input);
@@ -1272,6 +1302,8 @@ export async function handleScoreBugReport(
     }
     log.error(`qulib_score_bug_report failed: ${msg}`);
     return toolError('QULIB_BUG_REPORT_SCORE_FAILED', msg, safeErrorDetail(err));
+  } finally {
+    releaseConcurrency();
   }
 }
 
@@ -1303,11 +1335,42 @@ const ScoreDecisionsInputSchema = z.object({
 const SCORE_DECISIONS_DESCRIPTION =
   'Score whether an autonomous agent made the senior-correct call at pivotal decision forks (gate block/pass, stop/continue, escalate/proceed). Reads a JSONL forks file; returns per-fork decisionQuality (0–1), seniorCorrect, rationale, and aggregate means. Fork log text is untrusted — prompt-injection hardened when LLM refinement is enabled. forksPath is traversal-validated within QULIB_FORKS_ALLOWED_ROOT (default: process cwd). Read-only; no writes.';
 
+const MAX_MCP_DECISION_LLM_FORKS = 100;
+
+function resolveMatchingMcpAllowedRoot(absPath: string): { root: string; resolvedForksPath: string } | undefined {
+  if (process.env.QULIB_FORKS_ALLOWED_ROOT?.trim()) {
+    return undefined;
+  }
+  const allowedRoots = parseAllowedFilesystemRootsEnv();
+  if (!allowedRoots || allowedRoots.length === 0) return undefined;
+  let canonicalTarget: string;
+  try {
+    canonicalTarget = realpathSync(absPath);
+  } catch {
+    canonicalTarget = resolve(absPath);
+  }
+  for (const root of allowedRoots) {
+    const rawRoot = resolve(root);
+    if (absPath === rawRoot || absPath.startsWith(rawRoot + sep)) {
+      return { root: rawRoot, resolvedForksPath: absPath };
+    }
+    try {
+      const canonicalRoot = realpathSync(rawRoot);
+      if (canonicalTarget === canonicalRoot || canonicalTarget.startsWith(canonicalRoot + sep)) {
+        return { root: canonicalRoot, resolvedForksPath: canonicalTarget };
+      }
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
 export async function handleScoreDecisions(
   input: z.infer<typeof ScoreDecisionsInputSchema>,
   extra?: { sessionId?: string }
 ): Promise<{ content: [{ type: 'text'; text: string }] }> {
-  const limited = enforceJudgeRateLimit('qulib_score_decisions', extra);
+  const limited = enforceJudgeRateLimit('qulib_score_decisions', extra, 1);
   if (limited) return limited;
 
   const entitlementCtx = resolveEntitlementContext();
@@ -1319,16 +1382,57 @@ export async function handleScoreDecisions(
     log.warn(`qulib_score_decisions entitlement-shallow tier=${entitlementCtx.tier}`);
   }
 
+  let releaseConcurrency: (() => void) | null = null;
   try {
     const norm = normalize(input.forksPath.trim());
     if (!isAbsolute(norm)) {
       throw new Error('forksPath must be an absolute path on the MCP host');
     }
-    log.info(`qulib_score_decisions forksPath=${resolve(norm)} enableLlmJudge=${enableLlmJudge ?? false}`);
-    const result = await scoreDecisions({
-      forksPath: resolve(norm),
-      enableLlmJudge,
-    });
+    const absForks = resolve(norm);
+    assertWithinConfiguredMcpRoots(absForks, 'forksPath');
+
+    const mcpMatch = resolveMatchingMcpAllowedRoot(absForks);
+    const effectiveForksPath = mcpMatch?.resolvedForksPath ?? absForks;
+    const mcpRootOverride = mcpMatch?.root;
+    const forks = await loadDecisionForks(effectiveForksPath, mcpRootOverride);
+
+    if (
+      willInvokeCloudLlm({
+        enabled: enableLlmJudge === true,
+        requireApiKey: false,
+      })
+    ) {
+      if (forks.length > MAX_MCP_DECISION_LLM_FORKS) {
+        throw new Error(
+          `forks file exceeds maximum LLM-judged fork count (${MAX_MCP_DECISION_LLM_FORKS}); split the file or run deterministic scoring.`
+        );
+      }
+      const extraCalls = Math.max(0, forks.length - 1);
+      if (extraCalls > 0) {
+        const batchLimited = enforceJudgeRateLimit('qulib_score_decisions', extra, extraCalls);
+        if (batchLimited) return batchLimited;
+      }
+      releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
+      if (!releaseConcurrency) {
+        return toolError(
+          'QULIB_RATE_LIMITED',
+          'Maximum concurrent cloud LLM operations reached. Retry shortly.'
+        );
+      }
+    }
+
+    log.info(`qulib_score_decisions forksPath=${effectiveForksPath} enableLlmJudge=${enableLlmJudge ?? false}`);
+    const result = await scoreDecisions(
+      {
+        forksPath: effectiveForksPath,
+        enableLlmJudge,
+      },
+      {
+        allowedRoot: mcpRootOverride,
+        forks,
+        maxLlmForks: MAX_MCP_DECISION_LLM_FORKS,
+      }
+    );
     log.info(
       `qulib_score_decisions done count=${result.aggregate.count} mean=${result.aggregate.meanDecisionQuality}`
     );
@@ -1340,11 +1444,13 @@ export async function handleScoreDecisions(
     const msg = err instanceof Error ? err.message : String(err);
     if (
       msg.includes('forksPath must') ||
+      msg.includes('QULIB_MCP_ALLOWED_ROOTS') ||
       msg.includes('allowed root') ||
       msg.includes('traversal') ||
       msg.includes('not valid JSON') ||
       msg.includes('exceeds maximum') ||
-      msg.includes('does not exist or is not accessible')
+      msg.includes('does not exist or is not accessible') ||
+      msg.includes('Security violation:')
     ) {
       // Known user-input errors: return the message only, never a stack trace
       // (a Node stack discloses the server's absolute filesystem paths).
@@ -1352,6 +1458,8 @@ export async function handleScoreDecisions(
     }
     log.error(`qulib_score_decisions failed: ${msg}`);
     return toolError('QULIB_DECISION_SCORE_FAILED', msg, safeErrorDetail(err));
+  } finally {
+    releaseConcurrency?.();
   }
 }
 
@@ -1402,7 +1510,7 @@ const ValidateSpecInputSchema = z.object({
   noEgress: z.boolean().optional().describe('Enforce local-only execution (pair with llmProvider="ollama"; monotonic with host QULIB_NO_EGRESS).'),
   llmProvider: z.enum(['anthropic', 'ollama']).optional().describe('Optional LLM judge provider (anthropic | ollama).'),
   llmModel: z.string().max(256).optional().describe('Optional LLM judge model override (e.g. qwen3.5:9b).'),
-  llmBaseUrl: HttpUrlSchema.optional().describe('Optional loopback base URL for local Ollama judge.'),
+  llmBaseUrl: LoopbackHttpUrlSchema.optional().describe('Optional loopback base URL for local Ollama judge.'),
 });
 
 const VALIDATE_SPEC_DESCRIPTION =

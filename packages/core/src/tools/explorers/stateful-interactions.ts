@@ -2,6 +2,7 @@ import type { Page, Route as PwRoute } from '@playwright/test';
 import { AxeBuilder } from '@axe-core/playwright';
 import type { A11yViolationSchema, NoOpControl } from '../../schemas/route-inventory.schema.js';
 import type { z } from 'zod';
+import { redactSecretsInText } from '../../security/url-safety.js';
 
 type A11yViolation = z.infer<typeof A11yViolationSchema>;
 
@@ -115,9 +116,9 @@ const SNAPSHOT_STATE_SCRIPT = `((probeIdx) => {
     const r = d.getBoundingClientRect();
     return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
   }).length;
-  const root = document.querySelector('main, [role="main"]') || document.body;
+  const root = document.body;
   const text = root ? (root.innerText || '').replace(/\\s+/g, ' ').trim() : '';
-  const visibleControls = root ? root.querySelectorAll('button, a[href], input, [role="tabpanel"]').length : 0;
+  const visibleControls = root ? root.querySelectorAll('button, a[href], input, [role="tabpanel"], [role="menu"], [role="menuitem"]').length : 0;
   return {
     ariaSelected,
     ariaExpanded,
@@ -261,8 +262,8 @@ export async function explorePageStatefulUi(
 
       if (!didDomStateChange(beforeSnap, afterSnap) && !networkFired) {
         noOpControls.push({
-          selector: candidate.selector,
-          label: candidate.label,
+          selector: redactSecretsInText(candidate.selector),
+          label: redactSecretsInText(candidate.label),
           triggerKind: candidate.triggerKind,
         });
         continue;

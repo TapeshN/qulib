@@ -8,7 +8,7 @@
 
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, normalize, resolve } from 'node:path';
-import { createProvider } from '../../llm/provider-registry.js';
+import { createProvider, isNoEgressActive } from '../../llm/provider-registry.js';
 import { readBoundedRegularFile } from '../../security/bounded-read.js';
 import type { LlmProvider } from '../../llm/provider.interface.js';
 import {
@@ -43,8 +43,12 @@ const AMBIGUOUS_RE =
 export interface ScoreDecisionsOptions {
   llm?: Pick<LlmProvider, 'call' | 'model'>;
   forceDeterministic?: boolean;
-  /** Override allowed root for forksPath validation (tests). */
+  /** Override allowed root for forksPath validation (tests / MCP root confinement). */
   allowedRoot?: string;
+  /** Optional pre-loaded & validated forks array to avoid redundant disk reads. */
+  forks?: DecisionFork[];
+  /** Optional cap on how many forks may invoke LLM refinement in a single call. */
+  maxLlmForks?: number;
 }
 
 /**
@@ -338,7 +342,7 @@ export function parseDecisionJudgeResponse(raw: string): Pick<ScoredDecisionFork
 }
 
 function judgeConfigured(enableLlmJudge?: boolean, forceDeterministic?: boolean): boolean {
-  if (forceDeterministic || !enableLlmJudge) return false;
+  if (forceDeterministic || !enableLlmJudge || isNoEgressActive()) return false;
   return Boolean(process.env.ANTHROPIC_API_KEY?.trim());
 }
 
@@ -398,9 +402,14 @@ export async function scoreDecisions(
   options: ScoreDecisionsOptions = {}
 ): Promise<DecisionScoreResult> {
   const parsed = ScoreDecisionsInputSchema.parse(input);
-  const forks = await loadDecisionForks(parsed.forksPath, options.allowedRoot);
+  const forks = options.forks ?? (await loadDecisionForks(parsed.forksPath, options.allowedRoot));
 
   const useLlm = judgeConfigured(parsed.enableLlmJudge, options.forceDeterministic);
+  if (useLlm && options.maxLlmForks !== undefined && forks.length > options.maxLlmForks) {
+    throw new Error(
+      `forks file exceeds maximum LLM-judged fork count (${options.maxLlmForks}); split the file or run deterministic scoring.`
+    );
+  }
   const llm =
     useLlm
       ? (options.llm ??

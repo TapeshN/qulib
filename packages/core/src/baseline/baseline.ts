@@ -1,6 +1,6 @@
-import { readFile, readdir, unlink } from 'node:fs/promises';
+import { lstat, readdir, realpath, unlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { join, basename, extname } from 'node:path';
+import { join, extname, resolve, sep } from 'node:path';
 import type { GapAnalysis, Gap } from '../schemas/gap-analysis.schema.js';
 import {
   BaselineSnapshotSchema,
@@ -10,10 +10,31 @@ import {
   type BaselineGap,
 } from './baseline.schema.js';
 import { attributeSemanticDrift } from '../tools/scoring/semantic-drift.js';
+import { readBoundedRegularFile } from '../security/bounded-read.js';
 import { safeWriteFileWithinRoot } from '../security/safe-write.js';
 import { sanitizeUrlForOutput } from '../security/url-safety.js';
 
 const BASELINE_DIR_NAME = '.qulib-baselines';
+const MAX_BASELINE_FILE_BYTES = 5 * 1024 * 1024;
+const SAFE_BASELINE_ID_RE = /^[A-Za-z0-9._-]+__[A-Za-z0-9_-]+$/;
+
+function parseValidatedBaselineId(id: string): { urlSlug: string } {
+  const trimmed = id.trim();
+  if (!SAFE_BASELINE_ID_RE.test(trimmed) || trimmed.includes('..')) {
+    const hasSep = trimmed.includes('__');
+    throw new Error(
+      hasSep
+        ? `Invalid baseline id (contains path separators or disallowed characters): ${id}`
+        : `Invalid baseline id (no __ separator): ${id}`
+    );
+  }
+  const doubleUnderIndex = trimmed.lastIndexOf('__');
+  const urlSlug = trimmed.slice(0, doubleUnderIndex);
+  if (!urlSlug || urlSlug === '.' || urlSlug === '..') {
+    throw new Error(`Invalid baseline id: ${id}`);
+  }
+  return { urlSlug };
+}
 
 /**
  * Resolve the directory where baselines for the given URL are stored.
@@ -103,21 +124,20 @@ export async function saveBaseline(
  * @throws If the file does not exist or fails schema validation.
  */
 export async function loadBaseline(id: string, options: { baseDir?: string } = {}): Promise<BaselineSnapshot> {
-  const baseDir = options.baseDir ?? defaultBaselineRoot();
-  // id encodes the urlSlug: <urlSlug>__<timestamp>
-  const doubleUnderIndex = id.lastIndexOf('__');
-  if (doubleUnderIndex < 0) {
-    throw new Error(`Invalid baseline id (no __ separator): ${id}`);
-  }
-  const urlSlug = id.slice(0, doubleUnderIndex);
+  const baseDir = resolve(options.baseDir ?? defaultBaselineRoot());
+  const { urlSlug } = parseValidatedBaselineId(id);
   const dir = resolveBaselineDir(baseDir, urlSlug);
-  const filepath = join(dir, `${id}.json`);
+  const filepath = join(dir, `${id.trim()}.json`);
 
   if (!existsSync(filepath)) {
     throw new Error(`Baseline not found: ${id} (${filepath})`);
   }
 
-  const raw = await readFile(filepath, 'utf8');
+  const raw = await readBoundedRegularFile(filepath, {
+    maxBytes: MAX_BASELINE_FILE_BYTES,
+    allowedRoots: [baseDir],
+    label: 'baseline snapshot',
+  });
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -152,10 +172,20 @@ export async function listBaselines(
   }
 
   const snapshots: BaselineSnapshot[] = [];
+  const absBaseDir = resolve(baseDir);
   for (const entry of entries) {
     if (extname(entry) !== '.json') continue;
     const filepath = join(dir, entry);
-    const raw = await readFile(filepath, 'utf8');
+    let raw: string;
+    try {
+      raw = await readBoundedRegularFile(filepath, {
+        maxBytes: MAX_BASELINE_FILE_BYTES,
+        allowedRoots: [absBaseDir],
+        label: 'baseline snapshot',
+      });
+    } catch {
+      continue;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -179,19 +209,26 @@ export async function listBaselines(
  * @throws If the file does not exist.
  */
 export async function deleteBaseline(id: string, options: { baseDir?: string } = {}): Promise<void> {
-  const baseDir = options.baseDir ?? defaultBaselineRoot();
-  const doubleUnderIndex = id.lastIndexOf('__');
-  if (doubleUnderIndex < 0) {
-    throw new Error(`Invalid baseline id (no __ separator): ${id}`);
-  }
-  const urlSlug = id.slice(0, doubleUnderIndex);
+  const baseDir = resolve(options.baseDir ?? defaultBaselineRoot());
+  const { urlSlug } = parseValidatedBaselineId(id);
   const dir = resolveBaselineDir(baseDir, urlSlug);
-  const filepath = join(dir, `${id}.json`);
+  const filepath = join(dir, `${id.trim()}.json`);
 
-  if (!existsSync(filepath)) {
+  let st;
+  try {
+    st = await lstat(filepath);
+  } catch {
     throw new Error(`Baseline not found: ${id}`);
   }
-  await unlink(filepath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`Security violation: refusing to delete non-regular or symlinked baseline path (${filepath})`);
+  }
+  const canonicalBase = await realpath(baseDir);
+  const canonicalFile = await realpath(filepath);
+  if (!canonicalFile.startsWith(canonicalBase + sep)) {
+    throw new Error(`Security violation: baseline path escapes baseline root (${filepath})`);
+  }
+  await unlink(canonicalFile);
 }
 
 // ---------------------------------------------------------------------------

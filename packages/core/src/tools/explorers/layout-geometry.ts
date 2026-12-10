@@ -108,9 +108,11 @@ function buildGeometryAuditScript(isMobile: boolean): string {
       const src = (img.getAttribute('src') || '').trim();
       if (!src || src.startsWith('data:')) continue;
       if (img.getAttribute('aria-hidden') === 'true') continue;
+      if (img.closest && img.closest('[hidden], [inert], [aria-hidden="true"]')) continue;
       if (img.getAttribute('width') === '0' || img.getAttribute('height') === '0') continue;
       const cs = window.getComputedStyle(img);
       if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      if (!img.offsetParent && cs.position !== 'fixed') continue;
       if (img.complete && img.naturalWidth === 0) {
         const cleanSrc = sanitizeImgSrc(src);
         pushOnce({
@@ -152,6 +154,8 @@ function buildGeometryAuditScript(isMobile: boolean): string {
         for (let b = 0; b < stickyBars.length; b++) {
           const bar = stickyBars[b];
           if (bar.el.contains(ctrl) || ctrl.contains(bar.el)) continue;
+          // Bottom-anchored bars (top > vh / 2) only permanently occlude controls when the document cannot scroll further
+          if (bar.rect.top > vh / 2 && docEl && docEl.scrollHeight > vh + 2) continue;
           if (cx >= bar.rect.left && cx <= bar.rect.right && cy >= bar.rect.top && cy <= bar.rect.bottom) {
             const topHit = document.elementFromPoint(cx, cy);
             if (topHit && bar.el.contains(topHit) && !ctrl.contains(topHit)) {

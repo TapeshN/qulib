@@ -10,6 +10,7 @@ import {
   sanitizeUrlForOutput,
 } from '../security/url-safety.js';
 import { filterAndSaveStorageState } from '../security/storage-state-guard.js';
+import { assertAllowedBrowserTargetUrl } from '../security/network-policy.js';
 
 const builtInOAuthIds = new Set(BUILT_IN_OAUTH_PROVIDERS.map((p) => p.id));
 
@@ -55,6 +56,7 @@ export async function runAutomatedAuthLogin(params: {
     params.loginUrl,
     params.allowedAuthOrigins
   );
+  await assertAllowedBrowserTargetUrl(params.loginUrl, undefined, 'pre-navigation loginUrl');
   assertApprovedAuthOrigin(params.loginUrl, approvedOrigins, 'pre-navigation loginUrl');
 
   const { chromium } = await import('@playwright/test');
@@ -67,9 +69,20 @@ export async function runAutomatedAuthLogin(params: {
     const resourceType = req.resourceType();
     try {
       const u = new URL(req.url());
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        if (
+          (u.protocol === 'data:' || u.protocol === 'blob:' || u.protocol === 'about:') &&
+          resourceType !== 'document'
+        ) {
+          await route.continue();
+          return;
+        }
+        await route.abort('accessdenied');
+        return;
+      }
+      await assertAllowedBrowserTargetUrl(req.url(), undefined, 'auth login browser request');
       if (
         ((method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') || resourceType === 'document') &&
-        (u.protocol === 'http:' || u.protocol === 'https:') &&
         !approvedOrigins.has(u.origin)
       ) {
         abortedCrossOriginSubmit = u.origin;

@@ -146,6 +146,7 @@ async function mergeAuthFromCli(
   config: HarnessConfig,
   options: {
     authStorageState?: string;
+    allowedOrigins?: string[];
     authFormLogin?: boolean;
     loginUrl?: string;
     username?: string;
@@ -161,7 +162,13 @@ async function mergeAuthFromCli(
   if (options.authStorageState) {
     return {
       ...config,
-      auth: { type: 'storage-state', path: options.authStorageState },
+      auth: {
+        type: 'storage-state',
+        path: options.authStorageState,
+        ...(options.allowedOrigins && options.allowedOrigins.length > 0
+          ? { allowedOrigins: options.allowedOrigins }
+          : {}),
+      },
     };
   }
   if (options.authFormLogin) {
@@ -216,6 +223,7 @@ async function runAnalyze(options: {
   agentSummary?: boolean;
   skipAuthDetection?: boolean;
   authStorageState?: string;
+  allowedOrigins?: string[];
   authFormLogin?: boolean;
   loginUrl?: string;
   username?: string;
@@ -223,6 +231,7 @@ async function runAnalyze(options: {
   usernameSelector?: string;
   passwordSelector?: string;
   submitSelector?: string;
+  readOnly?: boolean;
   noEgress?: boolean;
   llmProvider?: 'anthropic' | 'ollama';
   llmModel?: string;
@@ -250,6 +259,7 @@ async function runAnalyze(options: {
   }
   const config: HarnessConfig = {
     ...authMerged,
+    ...(options.readOnly === false ? { readOnlyMode: false } : {}),
     ...(options.noEgress ? { noEgress: true } : {}),
     ...(options.llmProvider ? { llmProvider: options.llmProvider } : {}),
     ...(options.llmModel ? { llmModel: options.llmModel } : {}),
@@ -377,6 +387,10 @@ program
     '--auth-storage-state <path>',
     'Path to a storage state JSON file (use after `qulib auth init`)'
   )
+  .option(
+    '--allowed-origins <origins>',
+    'Comma-separated additional approved HTTP(S) origins permitted inside --auth-storage-state (e.g. https://sso.example.com)'
+  )
   .option('--auth-form-login', 'Use form-login; requires --login-url, --auth-credentials-file, and selectors', false)
   .option('--login-url <url>', 'Form login page URL (required with --auth-form-login)')
   .option('--username <user>', 'Optional form login username override (when not inside --auth-credentials-file)')
@@ -387,6 +401,7 @@ program
   .option('--username-selector <sel>', 'Selector for username field')
   .option('--password-selector <sel>', 'Selector for password field')
   .option('--submit-selector <sel>', 'Selector for submit control')
+  .option('--no-read-only', 'Allow non-GET/HEAD/OPTIONS requests during exploration (for trusted GraphQL/POST-hydrated SPAs)')
   .option('--no-egress', 'Enforce local-only execution (blocks cloud LLM calls and non-loopback LLM endpoints)')
   .option('--llm-provider <provider>', 'LLM provider for scenario generation (anthropic | ollama)')
   .option('--llm-model <model>', 'Override LLM model identifier (e.g. qwen3.5:9b)')
@@ -406,6 +421,9 @@ program
     }
     // Note: Commander parses `--no-egress` as `options.egress === false` unless registered separately.
     const noEgressFlag = options.egress === false || options.noEgress === true;
+    const allowedOrigins = typeof options.allowedOrigins === 'string'
+      ? options.allowedOrigins.split(',').map((s: string) => s.trim()).filter(Boolean)
+      : undefined;
     await runAnalyze({
       url: options.url,
       repo: options.repo,
@@ -414,6 +432,7 @@ program
       agentSummary: options.agentSummary,
       skipAuthDetection: Boolean(options.skipAuthDetection),
       authStorageState: options.authStorageState,
+      allowedOrigins,
       authFormLogin,
       loginUrl,
       username: options.username,
@@ -421,6 +440,7 @@ program
       usernameSelector: options.usernameSelector,
       passwordSelector: options.passwordSelector,
       submitSelector: options.submitSelector,
+      readOnly: options.readOnly as boolean | undefined,
       noEgress: noEgressFlag,
       llmProvider: options.llmProvider as 'anthropic' | 'ollama' | undefined,
       llmModel: options.llmModel as string | undefined,

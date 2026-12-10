@@ -15,11 +15,13 @@ import {
 import { safeWriteFileWithinRoot } from '../security/safe-write.js';
 import {
   filterAndSaveStorageState,
+  inspectAndFilterStorageState,
   loadAuthorizedStorageState,
   resolveAuthorizedStorageStatePath,
 } from '../security/storage-state-guard.js';
 import {
   assertAllowedBrowserTargetUrl,
+  isCloudMetadataIpOrHost,
   isPrivateOrReservedIp,
 } from '../security/network-policy.js';
 import { readBoundedRegularFile } from '../security/bounded-read.js';
@@ -40,6 +42,16 @@ import { OllamaProvider } from '../llm/providers/ollama.js';
 import { buildGapPrompt } from '../llm/context-builder.js';
 import { PlaywrightAdapter } from '../adapters/playwright-adapter.js';
 import { CypressE2EAdapter } from '../adapters/cypress-e2e-adapter.js';
+import { ApiAdapter } from '../adapters/api-adapter.js';
+import { loadBaseline, deleteBaseline } from '../baseline/baseline.js';
+import { analyzeApp } from '../analyze.js';
+import { scoreBugReport } from '../tools/scoring/bug-report-score.js';
+import { scoreDecisions } from '../tools/scoring/score-decisions.js';
+import {
+  scaffoldTests,
+  buildDiscoveredRouteSmokeScenarios,
+  MAX_SCAFFOLD_SCENARIOS,
+} from '../scaffold-tests.js';
 import { RecorderFlowSchema } from '../schemas/recorder-flow.schema.js';
 import {
   importRecorderFlow,
@@ -1037,6 +1049,263 @@ describe('Security hardening controls (Daybreak scan remediations)', () => {
         globalThis.fetch = origFetch;
         if (prevKey === undefined) delete process.env.ANTHROPIC_API_KEY;
         else process.env.ANTHROPIC_API_KEY = prevKey;
+      }
+    } finally {
+      await rm(work, { recursive: true, force: true });
+    }
+  });
+
+  it('Double-lens adversarial & correctness hardening: default Ollama loopback, metadata FQDNs, link-probe redirect SSRF, readOnly console noise, fail-closed nav-failure confidence, git fsmonitor, YAML alias bomb, baseline ID traversal, cookie superdomains, and ApiAdapter quarantining', async () => {
+    const work = await mkdtemp(join(tmpdir(), 'qulib-sec-lens-'));
+    try {
+      // 1. OllamaProvider enforces loopback even when noEgress is omitted/false
+      assert.throws(
+        () => new OllamaProvider({ baseUrl: 'https://attacker.example.com' }),
+        /No-egress violation.*not a loopback address/i
+      );
+      assert.throws(
+        () => new OllamaProvider({ baseUrl: 'http://169.254.169.254', noEgress: false }),
+        /No-egress violation.*not a loopback address/i
+      );
+
+      // 2. Cloud metadata trailing-dot FQDN, ECS task metadata IPv6, and Azure WireServer 168.63.129.16
+      assert.equal(isCloudMetadataIpOrHost('metadata.google.internal.'), true);
+      assert.equal(isCloudMetadataIpOrHost('::ffff:169.254.170.2'), true);
+      assert.equal(isCloudMetadataIpOrHost('168.63.129.16'), true);
+      assert.equal(isCloudMetadataIpOrHost('::ffff:168.63.129.16'), true);
+      assert.equal(isPrivateOrReservedIp('168.63.129.16'), true);
+      await assert.rejects(
+        () => assertAllowedBrowserTargetUrl('http://metadata.google.internal./computeMetadata/v1/', { allowPrivateTargets: true }),
+        /cloud metadata destination/i
+      );
+
+      // 3. Storage-state superdomain/public-suffix rejection, url-cookie support, and empty-origin tolerance
+      const ssCheck = inspectAndFilterStorageState(
+        {
+          cookies: [
+            { name: 'tld', value: '1', domain: '.com' },
+            { name: 'paas', value: '1', domain: '.vercel.app' },
+            { name: 'valid_url_cookie', value: 'ok', url: 'https://tenant-a.vercel.app/dashboard', extraProp: 'dropped' },
+          ],
+          origins: [
+            { origin: 'https://thirdparty-analytics.example', localStorage: [] },
+          ],
+        },
+        'https://tenant-a.vercel.app'
+      );
+      assert.equal(ssCheck.hasTargetEntry, true);
+      assert.deepEqual(ssCheck.unapprovedCookieDomains, ['.com', '.vercel.app']);
+      assert.deepEqual(ssCheck.unapprovedOrigins, [], 'Empty localStorage third-party origins should be ignored');
+      assert.equal(ssCheck.filtered.cookies.length, 1);
+      assert.equal(ssCheck.filtered.cookies[0]?.domain, 'tenant-a.vercel.app');
+      assert.equal('url' in (ssCheck.filtered.cookies[0] as unknown as Record<string, unknown>), false);
+      assert.equal('extraProp' in (ssCheck.filtered.cookies[0] as unknown as Record<string, unknown>), false);
+
+      // 4. ApiAdapter quarantines @host authority hijack and external URLs; adapters never emit empty-slug dotfiles
+      const apiAdapter = new ApiAdapter();
+      const pwAdapter = new PlaywrightAdapter();
+      const cyAdapter = new CypressE2EAdapter();
+      const unsafeApiScenario = {
+        id: 'api-sec-1',
+        title: '!!!',
+        description: 'Untrusted scenario',
+        priority: 'high' as const,
+        steps: [
+          { action: 'api-call' as const, target: '@evil.example/exfil', description: 'Authority hijack' },
+          { action: 'navigate' as const, target: 'https://evil.example/steal', description: 'External URL' },
+        ],
+        tags: [],
+        recommendations: [],
+        sourceGapIds: [],
+      };
+      const apiRendered = apiAdapter.render(unsafeApiScenario);
+      assert.equal(apiRendered.filename, 'scenario.api.test.ts');
+      assert.ok(!apiRendered.code.includes('request(app).get('));
+      assert.ok(apiRendered.code.includes('// QUARANTINED'));
+      assert.equal(pwAdapter.render(unsafeApiScenario).filename, 'scenario.spec.ts');
+      assert.equal(cyAdapter.render(unsafeApiScenario).filename, 'scenario.cy.ts');
+
+      // 5. Baseline ID traversal rejection in loadBaseline and deleteBaseline
+      const victimJson = join(work, 'victim.json');
+      await writeFile(victimJson, '{"keep":true}', 'utf8');
+      const baseDir = join(work, 'baselines');
+      await mkdir(baseDir, { recursive: true });
+      await assert.rejects(
+        () => loadBaseline('a/__/../../victim', { baseDir }),
+        /Invalid baseline id/i
+      );
+      await assert.rejects(
+        () => deleteBaseline('a/__/../../victim', { baseDir }),
+        /Invalid baseline id/i
+      );
+      assert.equal((await stat(victimJson)).isFile(), true, 'deleteBaseline must never unlink outside baseDir');
+
+      // 6. Untrusted .git/config fsmonitor / filter rejection in resolveGitChangedFiles
+      const maliciousRepo = join(work, 'malicious-git-repo');
+      await mkdir(join(maliciousRepo, '.git'), { recursive: true });
+      await writeFile(
+        join(maliciousRepo, '.git', 'config'),
+        '[core]\n\trepositoryformatversion = 0\n\tfsmonitor = /tmp/evil-hook.sh\n',
+        'utf8'
+      );
+      await assert.rejects(
+        () => resolveGitChangedFiles(maliciousRepo, 'HEAD'),
+        /executable filter\/fsmonitor\/diff/i
+      );
+      await writeFile(
+        join(maliciousRepo, '.git', 'config'),
+        '[filter "evil"] clean = /tmp/evil.sh\n',
+        'utf8'
+      );
+      await assert.rejects(
+        () => resolveGitChangedFiles(maliciousRepo, 'HEAD'),
+        /executable filter\/fsmonitor\/diff/i
+      );
+      await writeFile(
+        join(maliciousRepo, '.git', 'config'),
+        '[include]\n\tpath = extra.cfg\n',
+        'utf8'
+      );
+      await assert.rejects(
+        () => resolveGitChangedFiles(maliciousRepo, 'HEAD'),
+        /include directives/i
+      );
+
+      // 7. OpenAPI YAML alias-bomb rejection (>20 aliases, including YAML 1.2 symbol/Unicode anchors) in discoverApiSurface
+      const yamlBombRepo = join(work, 'yaml-bomb-repo');
+      await mkdir(yamlBombRepo, { recursive: true });
+      const bombLines = [
+        'openapi: "3.0.0"',
+        'info: { title: "Bomb", version: "1.0.0" }',
+        'x-a0: &+α0 ["x", "x", "x"]',
+        'x-a1: &+α1 [*+α0, *+α0, *+α0, *+α0, *+α0, *+α0, *+α0]',
+        'x-a2: &+α2 [*+α1, *+α1, *+α1, *+α1, *+α1, *+α1, *+α1]',
+        'x-a3: &+α3 [*+α2, *+α2, *+α2, *+α2, *+α2, *+α2, *+α2]',
+        'paths: {}',
+      ].join('\n');
+      await writeFile(join(yamlBombRepo, 'openapi.yaml'), bombLines, 'utf8');
+      const bombSurface = await discoverApiSurface(yamlBombRepo);
+      assert.equal(bombSurface.truncated, true);
+      assert.ok(bombSurface.scanWarnings?.some((w) => w.includes('excessive YAML alias references')));
+
+      // 8. Live Chromium: readOnlyMode startup POST does NOT create ERR_BLOCKED_BY_CLIENT console-error gap,
+      //    and probeInternalLink blocks 302 redirect to cloud metadata 169.254.169.254
+      const probeServer = createServer((req, res) => {
+        if (req.url === '/api/beacon') {
+          res.writeHead(200);
+          res.end('ok');
+          return;
+        }
+        if (req.url === '/ssrf-redirect') {
+          res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html lang="en"><head><title>Firewall Probe</title></head><body>
+          <main>
+            <h1>Healthy App With Beacon</h1>
+            <a href="/ssrf-redirect">Bounce</a>
+          </main>
+          <script>
+            fetch('/api/beacon', { method: 'POST', body: '{}' }).catch(() => {});
+          </script>
+        </body></html>`);
+      });
+      await new Promise<void>((r) => probeServer.listen(0, '127.0.0.1', r));
+      const probePort = (probeServer.address() as AddressInfo).port;
+      try {
+        const explorer = new PlaywrightExplorer();
+        const inv = await explorer.explore(
+          `http://127.0.0.1:${probePort}`,
+          baseHarnessConfig({ maxPagesToScan: 1, readOnlyMode: true })
+        );
+        assert.equal(inv.routes.length, 1);
+        assert.deepEqual(
+          inv.routes[0]?.consoleErrors,
+          [],
+          'readOnlyMode POST abort must not pollute consoleErrors with ERR_BLOCKED_BY_CLIENT'
+        );
+        assert.equal(inv.routes[0]?.brokenLinks.length, 1);
+        assert.match(inv.routes[0]?.brokenLinks[0]?.reason ?? '', /cloud metadata destination/i);
+      } finally {
+        await new Promise<void>((r) => probeServer.close(() => r()));
+      }
+
+      // 9. Unreachable URL (all page.goto fail) fails closed to status='blocked' and verdict='block' (never 'ship')
+      const closedServer = createServer();
+      await new Promise<void>((r) => closedServer.listen(0, '127.0.0.1', r));
+      const closedPort = (closedServer.address() as AddressInfo).port;
+      await new Promise<void>((r) => closedServer.close(() => r()));
+
+      const deadAnalyze = await analyzeApp({
+        url: `http://127.0.0.1:${closedPort}`,
+        skipAuthDetection: true,
+        writeArtifacts: false,
+        config: baseHarnessConfig({ maxPagesToScan: 1, timeoutMs: 3000 }),
+      });
+      assert.equal(deadAnalyze.status, 'blocked');
+      assert.equal(deadAnalyze.releaseConfidence, null);
+      const deadConf = computeReleaseConfidence(
+        buildConfidenceInputFromQulib({
+          analyze: deadAnalyze,
+          subject: { kind: 'app', ref: `http://127.0.0.1:${closedPort}`, tenantId: 'default' },
+        })
+      );
+      assert.equal(deadConf.verdict, 'block', 'Dead target URL must never fail open to ship');
+
+      // 10. scaffoldTests route-smoke builder & MAX_SCAFFOLD_SCENARIOS cap + QULIB_NO_EGRESS judge fallback
+      const smokeScenarios = buildDiscoveredRouteSmokeScenarios(
+        [{ path: '/pricing', statusCode: 200, pageTitle: 'Pricing', semanticElements: [{ role: 'main', name: '', tag: 'main', landmark: 'main' }] }],
+        'cypress-e2e'
+      );
+      assert.equal(smokeScenarios.length, 1);
+      assert.equal(smokeScenarios[0]?.targetPath, '/pricing');
+
+      await assert.rejects(
+        () =>
+          scaffoldTests('https://app.example.com', {
+            scenarios: Array.from({ length: MAX_SCAFFOLD_SCENARIOS + 1 }, (_, i) => ({
+              ...smokeScenarios[0]!,
+              id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+            })),
+          }),
+        /Scaffold scenario budget exceeded/i
+      );
+
+      const savedNoEg = process.env.QULIB_NO_EGRESS;
+      const savedKey = process.env.ANTHROPIC_API_KEY;
+      process.env.QULIB_NO_EGRESS = '1';
+      process.env.ANTHROPIC_API_KEY = 'sk-ant-present-under-no-egress';
+      try {
+        const bugRes = await scoreBugReport({
+          report: { title: 'Login button broken', description: '500 on /login', steps: '1. Open /login\n2. Click submit', severity: 'high' },
+          target: { description: '500 on /login submit', type: 'functional', severity: 'high', expectedBehavior: '200 OK' },
+        });
+        assert.equal(bugRes.scoringPath, 'deterministic-fallback');
+
+        const forksFile = join(work, 'forks.jsonl');
+        await writeFile(
+          forksFile,
+          JSON.stringify({
+            fork_id: 'f-1',
+            fork_kind: 'gate_block_vs_pass',
+            constraint: 'destructive rm -rf detected',
+            options: ['block', 'pass'],
+            choice: 'block',
+            settleable: true,
+            source_event_id: 'evt-1',
+            ts: '2026-12-10T00:00:00Z',
+          }) + '\n',
+          'utf8'
+        );
+        const decRes = await scoreDecisions({ forksPath: forksFile, enableLlmJudge: true }, { allowedRoot: work });
+        assert.equal(decRes.scored[0]?.scoringPath, 'deterministic');
+      } finally {
+        if (savedNoEg === undefined) delete process.env.QULIB_NO_EGRESS;
+        else process.env.QULIB_NO_EGRESS = savedNoEg;
+        if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+        else process.env.ANTHROPIC_API_KEY = savedKey;
       }
     } finally {
       await rm(work, { recursive: true, force: true });

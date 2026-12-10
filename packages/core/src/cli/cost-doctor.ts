@@ -1,12 +1,15 @@
-import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { GapAnalysisSchema } from '../schemas/gap-analysis.schema.js';
+import { readBoundedRegularFile } from '../security/bounded-read.js';
 
 export async function runCostDoctor(reportPath: string): Promise<void> {
   const abs = resolve(process.cwd(), reportPath);
   let raw: string;
   try {
-    raw = await readFile(abs, 'utf8');
+    raw = await readBoundedRegularFile(abs, {
+      maxBytes: 10 * 1024 * 1024,
+      label: 'report.json',
+    });
   } catch {
     throw new Error(
       `Could not read ${abs}. Run \`qulib analyze --url <url>\` (without --ephemeral) from this directory first.`

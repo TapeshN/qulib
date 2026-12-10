@@ -51,20 +51,49 @@ interface LinkProbeOutcome {
   reason?: string;
 }
 
+const MAX_LINK_PROBE_REDIRECT_HOPS = 3;
+
 async function probeInternalLink(
   page: Page,
   link: string,
+  baseUrl: string,
+  networkPolicy: HarnessConfig['networkPolicy'],
   cache: Map<string, LinkProbeOutcome>
 ): Promise<LinkProbeOutcome> {
   const cached = cache.get(link);
   if (cached) return cached;
 
   try {
-    let response = await page.request.head(link, { timeout: 5000 });
-    if (HEAD_FALLBACK_STATUSES.has(response.status())) {
-      response = await page.request.get(link, { timeout: 5000 });
+    let currentUrl = link;
+    let status = 0;
+
+    for (let hop = 0; hop <= MAX_LINK_PROBE_REDIRECT_HOPS; hop++) {
+      await assertAllowedBrowserTargetUrl(currentUrl, networkPolicy, 'link probe');
+      let response = await page.request.head(currentUrl, { timeout: 5000, maxRedirects: 0 });
+      if (HEAD_FALLBACK_STATUSES.has(response.status())) {
+        response = await page.request.get(currentUrl, { timeout: 5000, maxRedirects: 0 });
+      }
+      status = response.status();
+
+      if (status >= 300 && status < 400) {
+        const location = response.headers()['location'];
+        if (!location) break;
+        const nextUrl = new URL(location, currentUrl).toString();
+        // Validate redirect destination BEFORE deciding whether to follow or stop;
+        // any redirect targeting cloud metadata, non-HTTP(S), or disallowed private hosts throws here.
+        await assertAllowedBrowserTargetUrl(nextUrl, networkPolicy, 'link probe redirect');
+        if (!isInternalHref(nextUrl, baseUrl)) {
+          // Validated external redirect — do not issue cross-origin probe traffic.
+          const externalRedirectOutcome: LinkProbeOutcome = { broken: false, status };
+          cache.set(link, externalRedirectOutcome);
+          return externalRedirectOutcome;
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+      break;
     }
-    const status = response.status();
+
     const outcome: LinkProbeOutcome = {
       broken: status >= 400,
       status,
@@ -72,10 +101,11 @@ async function probeInternalLink(
     cache.set(link, outcome);
     return outcome;
   } catch (err) {
+    const safeReason = redactSecretsInText(err instanceof Error ? err.message : String(err)).slice(0, 200);
     const outcome: LinkProbeOutcome = {
       broken: true,
       status: null,
-      reason: String(err),
+      reason: safeReason,
     };
     cache.set(link, outcome);
     return outcome;
@@ -181,7 +211,12 @@ export class PlaywrightExplorer implements AppExplorer {
 
         page.on('console', (msg) => {
           if (msg.type() === 'error') {
-            pushBoundedConsoleError(msg.text());
+            const text = msg.text();
+            // Do not penalize the target application for Qulib's own readOnlyMode request aborts
+            if (config.readOnlyMode && /ERR_BLOCKED_BY_CLIENT/i.test(text)) {
+              return;
+            }
+            pushBoundedConsoleError(text);
           }
         });
 
@@ -282,7 +317,13 @@ export class PlaywrightExplorer implements AppExplorer {
 
           const brokenLinks: Route['brokenLinks'] = [];
           for (const link of uniqueInternal.slice(0, 20)) {
-            const probe = await probeInternalLink(page, link, linkProbeCache);
+            const probe = await probeInternalLink(
+              page,
+              link,
+              baseUrl,
+              config.networkPolicy,
+              linkProbeCache
+            );
             if (probe.broken) {
               brokenLinks.push({
                 url: link,

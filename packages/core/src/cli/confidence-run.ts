@@ -33,7 +33,9 @@ export interface ConfidenceOptions {
   diff?: string;
   json?: boolean;
   noEgress?: boolean;
+  readOnly?: boolean;
   authStorageState?: string;
+  allowedOrigins?: string[];
 }
 
 /** Verdict severity, best (0) → worst (3). Used by the CI gate. */
@@ -211,7 +213,7 @@ export async function runConfidence(
       llmTokenBudget: 4096,
       testGenerationLimit: 5,
       enableLlmScenarios: false,
-      readOnlyMode: true,
+      readOnlyMode: options.readOnly !== false,
       requireHumanReview: false,
       failOnConsoleError: false,
       explorer: 'playwright',
@@ -222,7 +224,15 @@ export async function runConfidence(
         ? { priorityPaths: blastRadiusResult.affectedRoutes }
         : {}),
       ...(options.authStorageState
-        ? { auth: { type: 'storage-state' as const, path: options.authStorageState } }
+        ? {
+            auth: {
+              type: 'storage-state' as const,
+              path: options.authStorageState,
+              ...(options.allowedOrigins && options.allowedOrigins.length > 0
+                ? { allowedOrigins: options.allowedOrigins }
+                : {}),
+            },
+          }
         : {}),
     };
     analyzeResult = await analyzeApp({
@@ -268,6 +278,11 @@ export function registerConfidenceCommand(program: Command): void {
     .option('--repo <path>', 'Path to the local repository to score')
     .option('--diff <gitRef>', 'Git ref to map PR blast-radius routes & APIs (requires --repo)')
     .option('--auth-storage-state <path>', 'Path to Playwright storage-state JSON for authenticated scans')
+    .option(
+      '--allowed-origins <origins>',
+      'Comma-separated additional approved HTTP(S) origins permitted inside --auth-storage-state'
+    )
+    .option('--no-read-only', 'Allow non-GET/HEAD/OPTIONS requests during exploration (for trusted GraphQL/POST-hydrated SPAs)')
     .option('--no-egress', 'Enforce local-only execution (blocks cloud LLM calls and external telemetry)')
     .option('--json', 'Emit the full ReleaseConfidence object as JSON to stdout', false)
     .option(
@@ -285,6 +300,8 @@ export function registerConfidenceCommand(program: Command): void {
         repo?: string;
         diff?: string;
         authStorageState?: string;
+        allowedOrigins?: string;
+        readOnly?: boolean;
         egress?: boolean;
         noEgress?: boolean;
         json?: boolean;
@@ -292,11 +309,16 @@ export function registerConfidenceCommand(program: Command): void {
         minScore?: number;
       }) => {
         const noEgressFlag = options.egress === false || options.noEgress === true;
+        const allowedOrigins = typeof options.allowedOrigins === 'string'
+          ? options.allowedOrigins.split(',').map((s) => s.trim()).filter(Boolean)
+          : undefined;
         const rc = await runConfidence({
           url: options.url,
           repo: options.repo,
           diff: options.diff,
           authStorageState: options.authStorageState,
+          allowedOrigins,
+          readOnly: options.readOnly,
           noEgress: noEgressFlag,
           json: Boolean(options.json),
         });

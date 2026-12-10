@@ -37,18 +37,39 @@ async function ensureTrustedCanonicalRoot(
   dirMode: number,
   trustedBaseDir?: string
 ): Promise<string> {
-  const parsed = parse(absRoot);
-  const relFromFsRoot = absRoot.slice(parsed.root.length);
-  const segments = relFromFsRoot.split(/[\\/]+/).filter(Boolean);
+  // If absRoot is at or beneath an existing trusted base (or process.cwd()), anchor at its
+  // canonical realpath so OS-level symlinks (/home -> /var/home) or symlinked parent workspaces
+  // above cwd work seamlessly while EVERY component inside the workspace is still strictly lstat-checked.
+  const candidateAnchor = trustedBaseDir ? resolve(trustedBaseDir) : resolve(process.cwd());
+  let current: string;
+  let segments: string[];
+  let anchoredToWorkspace = false;
 
-  let current = parsed.root;
+  if (absRoot === candidateAnchor || absRoot.startsWith(candidateAnchor + sep)) {
+    try {
+      current = await realpath(candidateAnchor);
+      const rel = relative(candidateAnchor, absRoot);
+      segments = rel ? rel.split(/[\\/]+/).filter(Boolean) : [];
+      anchoredToWorkspace = true;
+    } catch {
+      const parsed = parse(absRoot);
+      current = parsed.root;
+      segments = absRoot.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean);
+    }
+  } else {
+    const parsed = parse(absRoot);
+    current = parsed.root;
+    segments = absRoot.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean);
+  }
+
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
     current = join(current, seg);
     const isTopLevelOsAlias =
-      process.platform === 'darwin' &&
+      !anchoredToWorkspace &&
+      process.platform !== 'win32' &&
       i === 0 &&
-      (seg === 'var' || seg === 'tmp' || seg === 'etc');
+      (seg === 'var' || seg === 'tmp' || seg === 'etc' || seg === 'home');
 
     let st;
     try {

@@ -44,7 +44,10 @@ export {
   validateGitDiffRef,
   resolveGitChangedFiles,
 } from './tools/repo/blast-radius.js';
-export type { ComputeBlastRadiusOptions } from './tools/repo/blast-radius.js';
+export type {
+  ComputeBlastRadiusOptions,
+  ResolveGitChangedFilesOptions,
+} from './tools/repo/blast-radius.js';
 export { auditPageLayoutGeometry } from './tools/explorers/layout-geometry.js';
 export {
   explorePageStatefulUi,
@@ -87,7 +90,12 @@ export type { ScoreDecisionsOptions } from './tools/scoring/score-decisions.js';
 export { validateSpecConformance } from './tools/scoring/spec-conformance.js';
 export type { ValidateSpecConformanceOptions } from './tools/scoring/spec-conformance.js';
 export type { ApiCoverageResult, ApiEndpointCoverage } from './tools/scoring/api-coverage.js';
-export { scaffoldTests } from './scaffold-tests.js';
+export {
+  scaffoldTests,
+  buildDiscoveredRouteSmokeScenarios,
+  MAX_SCAFFOLD_SCENARIOS,
+  MAX_SCAFFOLD_GENERATED_CODE_BYTES,
+} from './scaffold-tests.js';
 export type { ScaffoldOptions, ScaffoldResult, ProjectConfig } from './scaffold-tests.js';
 export {
   expandRecipes,
@@ -270,6 +278,12 @@ export {
   inspectAndFilterStorageState,
   filterAndSaveStorageState,
   storageStateMatchesApprovedTargets,
+} from './security/storage-state-guard.js';
+export type {
+  ValidateStorageStateFileOptions,
+  RawPlaywrightStorageState,
+  StorageStateCookie,
+  StorageStateOriginEntry,
 } from './security/storage-state-guard.js';
 export {
   assertAllowedBrowserTargetUrl,

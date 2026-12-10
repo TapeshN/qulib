@@ -68,6 +68,12 @@ describe(
       padding: 0;
       font-size: 8px;
     }
+    .clipped-cta {
+      position: relative;
+      left: 260px;
+      width: 220px;
+      height: 40px;
+    }
   </style>
 </head>
 <body>
@@ -80,6 +86,7 @@ describe(
     <div class="pricing-card">
       <button id="escape-btn" class="escaping-btn">Overflows Card Box</button>
     </div>
+    <button id="clipped-cta" class="clipped-cta">Protrudes Past Viewport</button>
     <button id="tiny-icon" class="micro-btn" aria-label="Close">x</button>
   </main>
 </body>
@@ -119,6 +126,16 @@ describe(
           ),
           true,
           `Expected control-escapes-container on #escape-btn`
+        );
+        assert.equal(
+          violations.some(
+            (v) =>
+              v.kind === 'clipped-control' &&
+              v.viewport === 'mobile-390x844' &&
+              v.selector.includes('clipped-cta')
+          ),
+          true,
+          `Expected clipped-control on #clipped-cta at mobile-390x844`
         );
         assert.equal(
           violations.some(
@@ -164,8 +181,13 @@ describe(
       }
     });
 
-    it('clean responsive twin produces 0 false-positive layout violations', async () => {
-      const server = http.createServer((_req, res) => {
+    it('clean responsive twin produces 0 false-positive layout violations (including scrollable bottom bar and hidden broken img)', async () => {
+      const server = http.createServer((req, res) => {
+        if (req.url === '/deferred-hidden.png') {
+          res.writeHead(404);
+          res.end('missing');
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(`<!doctype html>
 <html lang="en">
@@ -177,8 +199,11 @@ describe(
     * { box-sizing: border-box; }
     body { margin: 0; font-family: sans-serif; }
     header { position: sticky; top: 0; height: 56px; background: #fff; border-bottom: 1px solid #ddd; display: flex; align-items: center; padding: 0 16px; }
-    main { max-width: 720px; margin: 24px auto; padding: 0 16px; }
+    main { max-width: 720px; min-height: 1800px; margin: 24px auto; padding: 0 16px 96px; }
     .feature-card { border: 1px solid #ccc; background: #f9f9f9; padding: 16px; border-radius: 8px; }
+    .bottom-fold-spacer { height: 680px; }
+    .cookie-footer { position: fixed; bottom: 0; left: 0; right: 0; height: 56px; background: #222; color: #fff; display: flex; align-items: center; padding: 0 16px; z-index: 50; }
+    .hidden-modal { display: none; }
     button { min-height: 40px; min-width: 88px; max-width: 100%; padding: 8px 16px; }
   </style>
 </head>
@@ -190,7 +215,13 @@ describe(
     <div class="feature-card">
       <button id="healthy-cta">Run Check</button>
     </div>
+    <div class="bottom-fold-spacer"></div>
+    <button id="scrollable-fold-btn">Scrollable CTA Near Initial Fold</button>
+    <div class="hidden-modal">
+      <img src="/deferred-hidden.png" alt="Deferred modal illustration" width="100" height="80" />
+    </div>
   </main>
+  <div class="cookie-footer"><span>Cookie preferences</span></div>
 </body>
 </html>`);
       });

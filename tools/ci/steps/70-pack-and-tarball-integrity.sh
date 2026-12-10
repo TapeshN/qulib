@@ -25,12 +25,10 @@ function verifyTarball(label, tgzPath) {
   const sha = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 16);
   const entries = execFileSync("tar", ["-tzf", tgzPath], { encoding: "utf8" }).split("\n").filter(Boolean);
   const forbidden = entries.filter((e) =>
-    /\.env($|\.)|__tests__|\.test\.(js|ts|d\.ts)$|\.spec\.(js|ts)$/.test(e)
+    /(?:^|\/)\.env($|\.)|__tests__|\.test\.(js|ts|d\.ts)$|\.spec\.(js|ts)$/.test(e)
   );
-  // Note: allow dist/__tests__ only if intentionally absent or check strictly for .env / secrets; let us check both
-  const envLeaks = entries.filter((e) => /(?:^|\/)\.env/.test(e));
-  if (envLeaks.length > 0) {
-    console.error(`${label} leaked env file(s):`, envLeaks);
+  if (forbidden.length > 0) {
+    console.error(`${label} tarball leaked forbidden test or .env file(s):`, forbidden);
     process.exit(1);
   }
   if (!entries.some((e) => e === "package/package.json") || !entries.some((e) => e.startsWith("package/dist/"))) {
@@ -49,7 +47,7 @@ console.log(`${coreInfo}, ${mcpInfo}`);
 (
   cd "$SMOKE_DIR"
   npm init -y >/dev/null 2>&1
-  npm install --no-audit --no-fund --ignore-scripts "$CORE_TGZ" >/dev/null 2>&1
+  npm install --prefer-offline --no-audit --no-fund --ignore-scripts "$CORE_TGZ" >/dev/null 2>&1
   ./node_modules/.bin/qulib --version >/dev/null
   ./node_modules/.bin/qulib confidence --help >/dev/null
   ./node_modules/.bin/qulib blast-radius --help >/dev/null

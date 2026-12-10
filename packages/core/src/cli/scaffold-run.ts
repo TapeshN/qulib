@@ -51,6 +51,7 @@ interface ScaffoldRunOptions {
   out: string;
   json: boolean;
   recipes?: RecipeId[];
+  readOnly?: boolean;
   /**
    * When true, fail the command (non-zero exit) if any generated spec does not
    * parse/compile. The dry-run validation always runs; this flag controls
@@ -195,6 +196,7 @@ export async function runScaffold(options: ScaffoldRunOptions): Promise<void> {
       framework,
       ...(options.maxPages !== undefined && { maxPagesToScan: options.maxPages }),
       ...(options.recipes && options.recipes.length > 0 && { recipes: options.recipes }),
+      ...(options.readOnly === false && { readOnlyMode: false }),
     });
   } catch (error) {
     rethrowScaffoldError(error, framework);
@@ -295,6 +297,7 @@ export function registerScaffoldCommand(program: Command): void {
       'Fail (non-zero exit) if any generated spec does not parse/compile. Validation always runs; this makes a failure fatal.',
       false
     )
+    .option('--no-read-only', 'Allow non-GET/HEAD/OPTIONS requests during exploration (for trusted GraphQL/POST-hydrated SPAs)')
     .action(
       async (options: {
         url: string;
@@ -304,6 +307,7 @@ export function registerScaffoldCommand(program: Command): void {
         json?: boolean;
         recipes?: string;
         validateSpecs?: boolean;
+        readOnly?: boolean;
       }) => {
         const parsedFramework = FrameworkSchema.safeParse(options.framework);
         if (!parsedFramework.success) {
@@ -342,6 +346,7 @@ export function registerScaffoldCommand(program: Command): void {
           json: Boolean(options.json),
           recipes,
           validateSpecs: Boolean(options.validateSpecs),
+          readOnly: options.readOnly,
         });
       }
     );

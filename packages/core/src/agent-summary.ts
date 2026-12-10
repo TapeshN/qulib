@@ -175,6 +175,11 @@ function buildHonestyNotes(result: AnalyzeResult): string[] {
   if (result.status === 'blocked') {
     notes.push('Scan was blocked before producing a meaningful evaluation.');
   }
+  if (result.repoInventory?.truncated) {
+    notes.push(
+      'Repository inventory hit scan/size/time budget limits; static route and test-coverage signals are partial.'
+    );
+  }
   return notes;
 }
 
@@ -229,6 +234,7 @@ function deriveGate(result: AnalyzeResult, policy: ResolvedPolicy): AgentGate {
   if (counts.high > 0) return 'warn';
   if (result.status === 'partial') return 'warn';
   if (hasCoverageIssue) return 'warn';
+  if (result.repoInventory?.truncated) return 'warn';
   if (result.releaseConfidence < policy.passConfidenceThreshold) return 'warn';
 
   return 'pass';

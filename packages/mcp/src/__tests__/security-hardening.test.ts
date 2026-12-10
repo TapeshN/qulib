@@ -9,6 +9,7 @@ import {
   handleAnalyzeApp,
   handleQulibDiff,
   handleScaffoldTests,
+  handleScoreDecisions,
   handleValidateSpec,
 } from '../index.js';
 import {
@@ -246,6 +247,61 @@ describe('MCP boundary security hardening (Daybreak scan remediations)', () => {
         { sessionId: 'quota-test-session-2' }
       );
       assert.ok(denied10.content[0].text.includes('QULIB_RATE_LIMITED'));
+
+      // handleScoreDecisions also enforces QULIB_MCP_ALLOWED_ROOTS AND projected fork count against rate limit
+      const forksWork = await mkdtemp(join(tmpdir(), 'qulib-mcp-forks-'));
+      const allowedForksDir = join(forksWork, 'tenant-a');
+      const forbiddenForksDir = join(forksWork, 'tenant-b');
+      await mkdir(allowedForksDir, { recursive: true });
+      await mkdir(forbiddenForksDir, { recursive: true });
+      const makeForkLine = (idx: number) =>
+        JSON.stringify({
+          fork_id: `f-${idx}`,
+          fork_kind: 'gate_block_vs_pass',
+          constraint: 'safe to pass',
+          options: ['block', 'pass'],
+          choice: 'pass',
+          settleable: true,
+          source_event_id: `evt-${idx}`,
+          ts: '2026-12-10T00:00:00Z',
+        });
+      const forbiddenForks = join(forbiddenForksDir, 'forks.jsonl');
+      await writeFile(forbiddenForks, makeForkLine(1) + '\n', 'utf8');
+      const batch25Forks = join(allowedForksDir, 'batch25.jsonl');
+      await writeFile(
+        batch25Forks,
+        Array.from({ length: 25 }, (_, i) => makeForkLine(i + 1)).join('\n') + '\n',
+        'utf8'
+      );
+      const prevMcpRoots = process.env.QULIB_MCP_ALLOWED_ROOTS;
+      process.env.QULIB_MCP_ALLOWED_ROOTS = allowedForksDir;
+      try {
+        const crossTenantDenied = await handleScoreDecisions(
+          { forksPath: forbiddenForks, enableLlmJudge: false },
+          { sessionId: 'forks-root-session' }
+        );
+        assert.ok(crossTenantDenied.content[0].text.includes('QULIB_INPUT_INVALID'));
+        assert.ok(crossTenantDenied.content[0].text.includes('QULIB_MCP_ALLOWED_ROOTS'));
+
+        const forksQuotaDenied = await handleScoreDecisions(
+          { forksPath: batch25Forks, enableLlmJudge: true },
+          { sessionId: 'forks-quota-session' }
+        );
+        assert.ok(
+          forksQuotaDenied.content[0].text.includes('QULIB_RATE_LIMITED'),
+          '25 LLM-judged forks must exceed 20/min session budget before provider calls'
+        );
+
+        const readOnlyBypassDenied = await handleAnalyzeApp(
+          { url: 'https://app.example.com', readOnlyMode: false },
+          { sessionId: 'readonly-floor-session' }
+        );
+        assert.ok(readOnlyBypassDenied.content[0].text.includes('QULIB_POLICY_VIOLATION'));
+      } finally {
+        if (prevMcpRoots === undefined) delete process.env.QULIB_MCP_ALLOWED_ROOTS;
+        else process.env.QULIB_MCP_ALLOWED_ROOTS = prevMcpRoots;
+        await rm(forksWork, { recursive: true, force: true });
+      }
     } finally {
       if (prevMax === undefined) delete process.env[JUDGE_MAX_CALLS_ENV];
       else process.env[JUDGE_MAX_CALLS_ENV] = prevMax;

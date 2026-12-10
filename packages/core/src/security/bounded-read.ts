@@ -104,14 +104,19 @@ export async function readBoundedRegularFile(
     const allocSize = Math.max(0, Math.min(fdStat.size, maxBytes));
     if (allocSize === 0) return '';
     const buf = Buffer.alloc(allocSize);
-    const { bytesRead } = await fh.read(buf, 0, allocSize, 0);
+    let totalRead = 0;
+    while (totalRead < allocSize) {
+      const chunk = await fh.read(buf, totalRead, allocSize - totalRead, totalRead);
+      if (chunk.bytesRead === 0) break;
+      totalRead += chunk.bytesRead;
+    }
     // Check if file grew past maxBytes while reading
     const extraProbe = Buffer.alloc(1);
-    const extra = await fh.read(extraProbe, 0, 1, bytesRead);
-    if (extra.bytesRead > 0 && bytesRead >= maxBytes) {
+    const extra = await fh.read(extraProbe, 0, 1, totalRead);
+    if (extra.bytesRead > 0 && totalRead >= maxBytes) {
       throw new Error(`${label} grew beyond maximum size limit (${maxBytes} bytes) during read.`);
     }
-    return buf.subarray(0, bytesRead).toString('utf8');
+    return buf.subarray(0, totalRead).toString('utf8');
   } finally {
     await fh.close();
   }

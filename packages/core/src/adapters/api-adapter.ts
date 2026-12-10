@@ -27,12 +27,15 @@ import type { DiscoveredEndpoint, ApiSurface } from '../tools/repo/api-surface.j
 // `//`-comment template, so a future new field is caught automatically
 // without needing a matching update to the guard's field list.
 import { sanitizeForComment } from './comment-safety.js';
+import { isSafeScenarioNetworkTarget } from '../security/scenario-sanitizer.js';
 
 function slugify(title: string): string {
-  return title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '');
+  return (
+    title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'scenario'
+  );
 }
 
 /**
@@ -56,6 +59,9 @@ export class ApiAdapter implements TestAdapter {
       .map((step) => {
         if (step.action === 'api-call') {
           const path = step.target ?? step.value ?? '/';
+          if (!isSafeScenarioNetworkTarget(path)) {
+            return `    // QUARANTINED unsafe external/non-relative api-call target: ${sanitizeForComment(path)}`;
+          }
           return [
             `    // ${sanitizeForComment(step.description)}`,
             `    const res = await request(app).get(${JSON.stringify(path)});`,
@@ -64,6 +70,9 @@ export class ApiAdapter implements TestAdapter {
         }
         if (step.action === 'navigate') {
           const path = step.target ?? step.value ?? '/';
+          if (!isSafeScenarioNetworkTarget(path)) {
+            return `    // QUARANTINED unsafe external/non-relative navigate target: ${sanitizeForComment(path)}`;
+          }
           return [
             `    // ${sanitizeForComment(step.description)}`,
             `    const res = await request(app).get(${JSON.stringify(path)});`,
@@ -201,11 +210,19 @@ function renderEndpointTest(ep: DiscoveredEndpoint): string {
   const sourceLine = `  // Source: ${sanitizeForComment(ep.sourceFile)} (${sanitizeForComment(ep.sourceTier)}, confidence: ${sanitizeForComment(ep.confidence)})`;
   const itTitle = `${method} ${ep.path}`;
 
+  const summaryLine = ep.summary ? `  // ${sanitizeForComment(ep.summary)}\n` : '';
+  if (!isSafeScenarioNetworkTarget(ep.path)) {
+    return [
+      summaryLine + sourceLine,
+      `  it(${JSON.stringify(itTitle)}, async () => {`,
+      `      // QUARANTINED unsafe external/non-relative endpoint path: ${sanitizeForComment(ep.path)}`,
+      `  });`,
+    ].join('\n');
+  }
+
   const requestLine = hasBody
     ? `      const res = await request(app).${methodLower}(${JSON.stringify(ep.path)});\n      // TODO: add request body — e.g. .send({ ... })`
     : `      const res = await request(app).${methodLower}(${JSON.stringify(ep.path)});`;
-
-  const summaryLine = ep.summary ? `  // ${sanitizeForComment(ep.summary)}\n` : '';
 
   return [
     summaryLine + sourceLine,

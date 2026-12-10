@@ -144,7 +144,22 @@ export async function scanRepo(repoPath: string, budgetOverrides?: RepoScanBudge
   }
 
   const expressFiles = await tracker.boundedGlob(['src/**/*.ts', 'src/**/*.js'], {
-    ignore: IGNORE_PATTERNS,
+    ignore: [
+      ...IGNORE_PATTERNS,
+      '**/*.test.ts',
+      '**/*.test.tsx',
+      '**/*.test.js',
+      '**/*.test.jsx',
+      '**/*.spec.ts',
+      '**/*.spec.tsx',
+      '**/*.spec.js',
+      '**/*.spec.jsx',
+      '**/*.cy.ts',
+      '**/*.cy.tsx',
+      '**/*.cy.js',
+      '**/*.cy.jsx',
+      '**/*.d.ts',
+    ],
   });
   for (const file of expressFiles) {
     if (routes.length >= MAX_REPO_ROUTES) {
@@ -207,7 +222,7 @@ export async function scanRepo(repoPath: string, budgetOverrides?: RepoScanBudge
   });
 
   const tsxFiles = await tracker.boundedGlob(['**/*.tsx'], {
-    ignore: [...IGNORE_PATTERNS, '**/*.spec.tsx'],
+    ignore: [...IGNORE_PATTERNS, '**/*.spec.tsx', '**/*.test.tsx', '**/*.cy.tsx'],
   });
   const missingTestIds: string[] = [];
   let interactiveTsxFilesScanned = 0;

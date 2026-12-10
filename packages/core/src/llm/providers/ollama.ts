@@ -3,6 +3,10 @@ import type { TelemetrySink } from '../../telemetry/telemetry.interface.js';
 import { emitTelemetry } from '../../telemetry/emit.js';
 import { isNoEgressActive } from '../provider-registry.js';
 import { redactSecretsInText } from '../../security/url-safety.js';
+import {
+  assertAllowedBrowserTargetUrl,
+  buildMcpBrowserNetworkPolicy,
+} from '../../security/network-policy.js';
 
 export const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
 export const DEFAULT_OLLAMA_MODEL = 'qwen3.5:9b';
@@ -64,14 +68,23 @@ export class OllamaProvider implements LlmProvider {
     this.telemetry = this.noEgress ? undefined : options?.telemetry;
     this.sessionId = options?.sessionId ?? 'anonymous';
 
-    if (this.noEgress) {
+    // Enforce loopback-only baseUrl by default even when noEgress is false, preventing
+    // untrusted MCP/config llmBaseUrl overrides from exfiltrating crawled/PRD prompts or performing POST SSRF.
+    // Remote Ollama requires explicit host-operator opt-in (QULIB_ALLOW_REMOTE_OLLAMA=1) AND noEgress=false.
+    if (this.noEgress || process.env.QULIB_ALLOW_REMOTE_OLLAMA !== '1') {
       assertLoopbackBaseUrl(this.baseUrl, 'OllamaProvider');
     }
   }
 
   async call(prompt: string, maxOutputTokens: number, options?: LlmCallOptions): Promise<LlmCallResult> {
-    if (this.noEgress) {
+    if (this.noEgress || process.env.QULIB_ALLOW_REMOTE_OLLAMA !== '1') {
       assertLoopbackBaseUrl(this.baseUrl, 'OllamaProvider.call');
+    } else {
+      await assertAllowedBrowserTargetUrl(
+        this.baseUrl,
+        buildMcpBrowserNetworkPolicy(),
+        'OllamaProvider.baseUrl'
+      );
     }
 
     const safePrompt = redactSecretsInText(prompt);
@@ -115,15 +128,15 @@ export class OllamaProvider implements LlmProvider {
           `No-egress violation: OllamaProvider refuses HTTP redirect (${response.status}) to prevent prompt exfiltration.`
         );
       }
-      if (this.noEgress && response.url) {
+      if ((this.noEgress || process.env.QULIB_ALLOW_REMOTE_OLLAMA !== '1') && response.url) {
         assertLoopbackBaseUrl(response.url, 'OllamaProvider.response');
       }
 
       if (!response.ok) {
-        const errBody = await response.text();
+        const errBody = redactSecretsInText(await response.text()).slice(0, 300);
         emitTelemetry(this.telemetry, 'llm.call.failed', this.sessionId, {
           model: this.model,
-          error: `${response.status} ${errBody.slice(0, 500)}`,
+          error: `${response.status} ${errBody}`,
           provider: this.name,
         });
         throw new Error(`LLM call failed: ${response.status} ${errBody}`);

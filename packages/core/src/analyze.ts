@@ -105,6 +105,7 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
         allowedOrigins: effectiveConfig.auth.allowedOrigins,
         strictAllEntriesApproved: effectiveConfig.auth.strictAllEntriesApproved ?? true,
         networkPolicy: effectiveConfig.networkPolicy,
+        readOnlyMode: effectiveConfig.readOnlyMode,
       }
     );
 
@@ -249,7 +250,11 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
     const authSurfaceGaps = await analyzeAuthSurfaceGaps(
       options.url,
       detectedAuth,
-      effectiveConfig.timeoutMs
+      effectiveConfig.timeoutMs,
+      {
+        readOnlyMode: effectiveConfig.readOnlyMode,
+        networkPolicy: effectiveConfig.networkPolicy,
+      }
     );
     const authBlockGap = buildAuthBlockGap(options.url);
     const qualityInputGaps = [...publicAnalysis.gaps, ...authSurfaceGaps];
@@ -282,7 +287,7 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
 
     const emptyAuthRoutes = RouteInventorySchema.parse({
       scannedAt: new Date().toISOString(),
-      baseUrl: options.url,
+      baseUrl: safeTargetUrl,
       routes: [],
       pagesSkipped: 0,
       budgetExceeded: false,
@@ -325,10 +330,14 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
   );
   progress?.info(`Public surface crawl: ${publicSurface.pages.length} page(s) reachable pre-auth`);
 
+  const allNavFailed =
+    observed.routes.routes.length === 0 ||
+    observed.routes.routes.every((rt) => rt.statusCode === undefined);
+
   const result: AnalyzeResult = {
-    status: 'complete',
-    coverageScore: computeCoverageScore(observed.routes),
-    releaseConfidence: analysis.releaseConfidence,
+    status: allNavFailed ? 'blocked' : 'complete',
+    coverageScore: allNavFailed ? 0 : computeCoverageScore(observed.routes),
+    releaseConfidence: allNavFailed ? null : analysis.releaseConfidence,
     gaps: analysis.gaps,
     gapAnalysis: analysis,
     routeInventory: observed.routes,
@@ -338,7 +347,7 @@ export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult
     publicSurface,
   };
   logScanEnd(progress, result);
-  emitTelemetry(effectiveTelemetry, 'scan.completed', sessionId, {
+  emitTelemetry(effectiveTelemetry, allNavFailed ? 'scan.blocked' : 'scan.completed', sessionId, {
     status: result.status,
     coverageScore: result.coverageScore,
     releaseConfidence: result.releaseConfidence,

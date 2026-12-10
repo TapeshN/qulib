@@ -57,9 +57,14 @@ export function buildConfidenceInputFromQulib(args: {
     const r = args.analyze;
     const g = r.gapAnalysis;
 
-    // Determine if auth-required (honest: never silently pass).
+    // Determine if auth-required or if zero HTTP documents actually loaded (honest: never silently pass).
     const authRequired = g.mode === 'auth-required' || g.coverageWarning === 'auth-required';
-    const isBlocked = r.status === 'blocked';
+    const allNavigationsFailed =
+      !authRequired &&
+      ((r.routeInventory.routes.length > 0 &&
+        r.routeInventory.routes.every((rt) => rt.statusCode === undefined)) ||
+        (r.routeInventory.routes.length === 0 && g.coveragePagesScanned === 0));
+    const isBlocked = r.status === 'blocked' || allNavigationsFailed;
 
     // --- live-app-quality ---
     const appRecs: string[] = [];
@@ -75,7 +80,9 @@ export function buildConfidenceInputFromQulib(args: {
     }
 
     const appEvidence: string[] = [];
-    if (isBlocked) {
+    if (allNavigationsFailed) {
+      appEvidence.push('All page navigations failed; zero HTTP documents could be evaluated.');
+    } else if (isBlocked) {
       appEvidence.push('Scan was blocked before producing a meaningful evaluation.');
     } else if (authRequired) {
       appEvidence.push('Auth wall prevented scanning the protected surface.');
@@ -98,6 +105,8 @@ export function buildConfidenceInputFromQulib(args: {
       recommendations: appRecs,
       reason: authRequired
         ? 'Auth wall prevented scanning — confidence score would be dishonest without the protected surface.'
+        : allNavigationsFailed
+        ? 'All page navigations failed; zero HTTP documents could be evaluated.'
         : isBlocked
         ? 'Scan was blocked; no evaluable surface.'
         : undefined,
@@ -123,7 +132,7 @@ export function buildConfidenceInputFromQulib(args: {
       source: 'accessibility',
       score: a11yScore,
       weight: W_ACCESSIBILITY,
-      applicability: authRequired ? 'unknown' : 'applicable',
+      applicability: isBlocked || authRequired ? 'unknown' : 'applicable',
       blocking: false,
       evidence:
         isBlocked || authRequired
@@ -150,7 +159,12 @@ export function buildConfidenceInputFromQulib(args: {
 
     // --- crawl-coverage ---
     const lowCoverage = g.coverageWarning === 'low-coverage';
-    const crawlScore = !isBlocked && !authRequired
+    const degradedCoverage =
+      lowCoverage ||
+      g.coverageWarning === 'navigation-failures' ||
+      g.coverageWarning === 'budget-exceeded' ||
+      g.coverageBudgetExceeded === true;
+    const crawlScore = !isBlocked && !authRequired && !degradedCoverage
       ? (r.coverageScore ?? null)
       : null;
 
@@ -158,8 +172,8 @@ export function buildConfidenceInputFromQulib(args: {
       `coverageScore=${r.coverageScore ?? 'null'}, pagesScanned=${g.coveragePagesScanned}`,
       ...(g.coverageWarning ? [`coverageWarning: ${g.coverageWarning}`] : []),
     ];
-    const crawlRecs: string[] = lowCoverage
-      ? ['Increase crawl budget or supply deeper entry URLs to raise coverage above the floor.']
+    const crawlRecs: string[] = degradedCoverage
+      ? ['Increase crawl budget, fix navigation errors, or supply deeper entry URLs to raise coverage above the floor.']
       : [];
 
     if (args.blastRadius && args.blastRadius.affectedRoutes.length > 0) {
@@ -185,14 +199,16 @@ export function buildConfidenceInputFromQulib(args: {
       source: 'crawl-coverage',
       score: crawlScore,
       weight: W_CRAWL_COVERAGE,
-      applicability: authRequired || lowCoverage ? 'unknown' : 'applicable',
+      applicability: isBlocked || authRequired || degradedCoverage ? 'unknown' : 'applicable',
       blocking: false,
       evidence: crawlEvidence,
       recommendations: crawlRecs,
       reason: authRequired
         ? 'Auth-required scan; coverage limited to pre-auth pages.'
-        : lowCoverage
-        ? 'Coverage was below the confidence floor; treating as unknown signal.'
+        : isBlocked
+        ? 'Scan blocked or all navigations failed; no crawl coverage signal.'
+        : degradedCoverage
+        ? `Coverage degraded (${g.coverageWarning ?? 'budget-exceeded'}); treating as unknown signal.`
         : undefined,
       collectedAt: g.analyzedAt,
       collector: {

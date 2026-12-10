@@ -1,10 +1,11 @@
 import { resolve } from 'node:path';
-import { readFile, stat } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import type { Page } from '@playwright/test';
 import type { AuthPath, DetectedAuth } from '../../schemas/config.schema.js';
 import type { AnalyzeProgressSink } from '../../harness/progress-log.js';
 import { launchBrowser } from '../explorers/browser.js';
 import { BUILT_IN_OAUTH_PROVIDERS } from './providers.js';
+import { readBoundedRegularFile } from '../../security/bounded-read.js';
 import { assertHttpUrl, sanitizeUrlForOutput } from '../../security/url-safety.js';
 import {
   assertAllowedBrowserTargetUrl,
@@ -379,26 +380,34 @@ interface ParsedStorageState {
   origins?: Array<{ origin?: string; localStorage?: unknown[] }>;
 }
 
+const MAX_STORAGE_STATE_FILE_BYTES = 2 * 1024 * 1024;
+
 export async function preflightStorageStateFile(
   storagePath: string
 ): Promise<StorageStateValidationResult | null> {
-  let exists = false;
+  let st;
   try {
-    const s = await stat(storagePath);
-    exists = s.isFile();
+    st = await lstat(storagePath);
   } catch {
-    exists = false;
-  }
-  if (!exists) {
     return {
       valid: false,
       reasonCode: 'missing-file',
       reason: 'storage state file does not exist',
     };
   }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return {
+      valid: false,
+      reasonCode: 'unreadable-file',
+      reason: 'storage state path must be a regular non-symlink file',
+    };
+  }
   let raw: string;
   try {
-    raw = await readFile(storagePath, 'utf8');
+    raw = await readBoundedRegularFile(storagePath, {
+      maxBytes: MAX_STORAGE_STATE_FILE_BYTES,
+      label: 'storage state file',
+    });
   } catch {
     return {
       valid: false,
@@ -456,7 +465,10 @@ export async function validateStorageState(
   url: string,
   storagePath: string,
   timeoutMs = 10000,
-  securityOptions: ValidateStorageStateFileOptions & { networkPolicy?: BrowserNetworkPolicy } = {}
+  securityOptions: ValidateStorageStateFileOptions & {
+    networkPolicy?: BrowserNetworkPolicy;
+    readOnlyMode?: boolean;
+  } = {}
 ): Promise<StorageStateValidationResult> {
   let expectedOrigin: string;
   try {
@@ -515,7 +527,7 @@ export async function validateStorageState(
       storageState: (filteredState ?? storageAbs) as never,
     });
     await installContextSecurityFirewall(context, {
-      readOnlyMode: true,
+      readOnlyMode: securityOptions.readOnlyMode ?? true,
       networkPolicy: securityOptions.networkPolicy,
     });
     const page = await context.newPage();

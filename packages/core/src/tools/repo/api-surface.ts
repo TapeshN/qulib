@@ -140,9 +140,21 @@ async function discoverFromOpenApi(
       if (file.endsWith('.json')) {
         raw = JSON.parse(content) as unknown;
       } else {
+        // Guard against YAML Billion-Laughs / alias-expansion OOM bombs: mathematically, <=20
+        // total alias references (*anchor, matching js-yaml's full non-whitespace/non-flow-indicator
+        // anchor character class including symbols and Unicode) bounds worst-case DAG expansion to <1,600 leaf nodes.
+        const aliasMatches = content.match(/(?:^|[\s,\[{:])\*[^\s,\[\]{}]+/gm);
+        if (aliasMatches && aliasMatches.length > 20) {
+          tracker.markTruncated(
+            1,
+            `yamlAliases:${rel}`,
+            `Skipped OpenAPI YAML "${rel}": excessive YAML alias references (${aliasMatches.length} > 20 limit).`
+          );
+          continue;
+        }
         // Dynamic import of js-yaml to avoid bundling issues
         const yaml = (await import('js-yaml')) as typeof import('js-yaml');
-        raw = yaml.load(content);
+        raw = yaml.load(content, { schema: yaml.CORE_SCHEMA });
       }
     } catch {
       // Skip unparseable files — never fabricate

@@ -4,10 +4,12 @@ import { sanitizeForComment } from './comment-safety.js';
 import { isSafeScenarioNetworkTarget } from '../security/scenario-sanitizer.js';
 
 function slugify(title: string): string {
-  return title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '');
+  return (
+    title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'scenario'
+  );
 }
 
 function renderStep(step: TestStep): string {

@@ -1,7 +1,9 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { dirname, posix, relative, resolve } from 'node:path';
+import { lstat } from 'node:fs/promises';
+import { posix, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { readBoundedRegularFile } from '../../security/bounded-read.js';
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_GIT_DIFF_TIMEOUT_MS = 10_000;
@@ -43,24 +45,110 @@ export interface ResolveGitChangedFilesOptions {
   gitBinary?: string;
 }
 
+const UNSAFE_GIT_CONFIG_DIRECTIVE_RE =
+  /(?:^|\])\s*(?:fsmonitor|clean|smudge|process|textconv|external|sshCommand|askPass)\s*=/im;
+const UNSAFE_GIT_CONFIG_INCLUDE_RE = /\[\s*include(?:if\b|\s*\])/i;
+
+async function inspectGitConfigFile(configPath: string): Promise<void> {
+  let cfgStat;
+  try {
+    cfgStat = await lstat(configPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw err;
+  }
+  if (cfgStat.isSymbolicLink() || !cfgStat.isFile()) {
+    throw new Error('Security violation: refusing to run git with symlinked or non-regular .git/config.');
+  }
+  if (process.platform !== 'win32' && typeof process.getuid === 'function' && cfgStat.uid !== process.getuid()) {
+    throw new Error('Security violation: refusing to run git on .git/config owned by a different user.');
+  }
+  const rawCfg = await readBoundedRegularFile(configPath, {
+    maxBytes: 256 * 1024,
+    label: '.git/config',
+  });
+  const foldedCfg = rawCfg.replace(/\\\r?\n/g, '');
+  if (UNSAFE_GIT_CONFIG_DIRECTIVE_RE.test(foldedCfg) || UNSAFE_GIT_CONFIG_INCLUDE_RE.test(foldedCfg)) {
+    throw new Error(
+      'Security violation: refusing to run git diff on repository with executable filter/fsmonitor/diff or include directives in .git/config.'
+    );
+  }
+}
+
+async function assertSafeGitMetadata(repoPath: string): Promise<void> {
+  const dotGitPath = resolve(repoPath, '.git');
+  let gitStat;
+  try {
+    gitStat = await lstat(dotGitPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw err;
+  }
+  if (gitStat.isSymbolicLink()) {
+    throw new Error('Security violation: refusing to run git in repository with symlinked .git entry.');
+  }
+  if (process.platform !== 'win32' && typeof process.getuid === 'function' && gitStat.uid !== process.getuid()) {
+    throw new Error('Security violation: refusing to run git on repository .git owned by a different user.');
+  }
+  if (gitStat.isDirectory()) {
+    await inspectGitConfigFile(resolve(dotGitPath, 'config'));
+  } else if (gitStat.isFile()) {
+    const pointer = await readBoundedRegularFile(dotGitPath, {
+      maxBytes: 4096,
+      label: '.git worktree pointer',
+    });
+    const match = pointer.match(/^\s*gitdir:\s*(.+)\s*$/m);
+    if (match?.[1]) {
+      const resolvedGitDir = resolve(repoPath, match[1].trim());
+      await inspectGitConfigFile(resolve(resolvedGitDir, 'config'));
+      const commonDirFile = resolve(resolvedGitDir, 'commondir');
+      if (existsSync(commonDirFile)) {
+        const commonRel = (
+          await readBoundedRegularFile(commonDirFile, { maxBytes: 4096, label: '.git commondir' })
+        ).trim();
+        if (commonRel) {
+          await inspectGitConfigFile(resolve(resolvedGitDir, commonRel, 'config'));
+        }
+      }
+    }
+  }
+}
+
 export async function resolveGitChangedFiles(
   repoPath: string,
   diffRef: string,
   options: ResolveGitChangedFilesOptions = {}
 ): Promise<string[]> {
   const safeRef = validateGitDiffRef(diffRef);
+  await assertSafeGitMetadata(repoPath);
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_DIFF_TIMEOUT_MS;
   let stdout: string;
   try {
     ({ stdout } = await execFileAsync(
       options.gitBinary ?? 'git',
-      ['-C', repoPath, 'diff', '--name-only', safeRef, '--'],
+      [
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'diff.external=',
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-C',
+        repoPath,
+        'diff',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--name-only',
+        safeRef,
+        '--',
+      ],
       {
         encoding: 'utf8',
         timeout: timeoutMs,
         killSignal: 'SIGKILL',
         maxBuffer: MAX_GIT_DIFF_BUFFER_BYTES,
         signal: options.signal,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
       }
     ));
   } catch (err) {
@@ -251,7 +339,10 @@ export async function computeBlastRadius(
   const repo = options.repoAnalysis ?? (await scanRepo(absRepo, options.budgets));
   const apiSurface =
     options.apiSurface ??
-    (await discoverApiSurfaceWithRepo(absRepo, repo, { enableTier3: false }));
+    (await discoverApiSurfaceWithRepo(absRepo, repo, {
+      enableTier3: false,
+      budgets: options.budgets,
+    }));
 
   const allSourceAbs = await tracker.boundedGlob(
     ['**/*.{ts,tsx,js,jsx,mjs,cjs,svelte,astro,vue}'],
@@ -310,7 +401,7 @@ export async function computeBlastRadius(
   const changedLayoutDirs: string[] = [];
   for (const rf of reachedFiles) {
     if (/\/layout\.(?:tsx|ts|jsx|js)$/.test(rf) && !/^(?:apps\/[^/]+\/)?(?:src\/)?app\/layout\./.test(rf)) {
-      changedLayoutDirs.push(`${dirname(rf)}/`);
+      changedLayoutDirs.push(`${posix.dirname(rf)}/`);
     }
   }
 

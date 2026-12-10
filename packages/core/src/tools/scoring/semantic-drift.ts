@@ -7,6 +7,7 @@ import type {
   SemanticDriftItem,
   SemanticDriftSummary,
 } from '../../baseline/baseline.schema.js';
+import { redactSecretsInText } from '../../security/url-safety.js';
 
 const CAPTURE_SEMANTIC_ELEMENTS_SCRIPT = `((maxNodes) => {
   const isVisible = (el) => {
@@ -62,6 +63,21 @@ const CAPTURE_SEMANTIC_ELEMENTS_SCRIPT = `((maxNodes) => {
       if (lbl && lbl.textContent) return lbl.textContent.replace(/\\s+/g, ' ').trim().slice(0, 80);
     }
     const tag = el.tagName.toLowerCase();
+    const role = inferRole(el);
+    // WAI-ARIA name-from-author rule: container landmarks (main, nav, form, header/banner)
+    // must NOT fall back to innerText when aria-label / aria-labelledby are absent.
+    if (
+      tag === 'main' ||
+      tag === 'nav' ||
+      tag === 'form' ||
+      tag === 'header' ||
+      role === 'main' ||
+      role === 'navigation' ||
+      role === 'form' ||
+      role === 'banner'
+    ) {
+      return '';
+    }
     if (tag === 'input' || tag === 'textarea') {
       return ((el.getAttribute('placeholder') || el.getAttribute('name') || '')).trim().slice(0, 80);
     }
@@ -115,9 +131,18 @@ export async function capturePageSemanticElements(
   maxNodes = 60
 ): Promise<SemanticElementNode[]> {
   try {
-    return (await page.evaluate(
+    const raw = (await page.evaluate(
       `${CAPTURE_SEMANTIC_ELEMENTS_SCRIPT}(${maxNodes})`
     )) as SemanticElementNode[];
+    return raw.map((node) => ({
+      role: node.role,
+      name: node.name ? redactSecretsInText(node.name) : '',
+      tag: node.tag,
+      landmark: node.landmark,
+      ...(node.testId ? { testId: redactSecretsInText(node.testId) } : {}),
+      ...(node.elemId ? { elemId: redactSecretsInText(node.elemId) } : {}),
+      ...(node.hrefPath ? { hrefPath: node.hrefPath } : {}),
+    }));
   } catch {
     return [];
   }

@@ -12,9 +12,9 @@
  *     parses (the converter in `tools/journeys/recorder-import.ts` decides
  *     step-by-step whether it knows how to map a given `type`, and skips
  *     with a warning rather than throwing when it does not).
- *   - `.passthrough()` at every level keeps any additional Recorder fields
- *     we do not model (e.g. `offsetX`/`offsetY`, `duration`, `frame`)
- *     intact on the parsed object instead of silently stripping them.
+ *   - explicit bounded optional metadata fields (`offsetX`/`offsetY`,
+ *     `duration`, `frame`, viewport metadata) accept real Chrome Recorder and
+ *     Puppeteer Replay exports while stripping unknown unbounded payload keys.
  *
  * `selectors` is Recorder's fallback-chain shape: an array of "selector
  * groups", where each group is itself an array of equivalent selector
@@ -80,7 +80,7 @@ export const RecorderStepSchema = z.object({
   frame: z.array(z.number().int().min(0).max(100)).max(16).optional(),
   width: z.number().int().min(1).max(16384).optional(),
   height: z.number().int().min(1).max(16384).optional(),
-  deviceScaleFactor: z.number().min(0.1).max(16).optional(),
+  deviceScaleFactor: z.number().min(0).max(16).optional(),
   isMobile: z.boolean().optional(),
   hasTouch: z.boolean().optional(),
   isLandscape: z.boolean().optional(),
