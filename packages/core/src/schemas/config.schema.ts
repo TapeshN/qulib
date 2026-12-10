@@ -48,6 +48,7 @@ export const HarnessConfigSchema = z.object({
     .number()
     .int()
     .positive()
+    .max(32768)
     .describe(
       'Legacy name: max output tokens for a single LLM completion request. Prefer llmMaxOutputTokensPerCall when set.'
     ),
@@ -55,6 +56,7 @@ export const HarnessConfigSchema = z.object({
     .number()
     .int()
     .positive()
+    .max(32768)
     .optional()
     .describe('When set, overrides llmTokenBudget (same semantics: per-completion output cap, not a multi-call total).'),
   testGenerationLimit: z.number().int().positive(),
@@ -105,6 +107,12 @@ export const HarnessConfigSchema = z.object({
     .boolean()
     .optional()
     .describe('Privileged opt-in (default false): retain truncated HTML bodySnippet on authenticated crawls.'),
+  retainRawAuthenticatedConsole: z
+    .boolean()
+    .optional()
+    .describe(
+      'Privileged opt-in (default false): retain scrubbed target-controlled console.error text on authenticated crawls. When false, authenticated console errors are minimized to static placeholders.'
+    ),
   networkPolicy: z
     .object({
       allowPrivateTargets: z.boolean().optional(),

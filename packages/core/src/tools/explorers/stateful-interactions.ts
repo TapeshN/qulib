@@ -165,10 +165,12 @@ export async function explorePageStatefulUi(
   options: {
     maxInteractions?: number;
     readOnlyMode?: boolean;
+    authenticated?: boolean;
   } = {}
 ): Promise<StatefulExploreResult> {
   const maxInteractions = options.maxInteractions ?? 5;
   const readOnlyMode = options.readOnlyMode ?? true;
+  const authenticated = options.authenticated === true;
 
   if (maxInteractions <= 0) {
     return {
@@ -214,7 +216,9 @@ export async function explorePageStatefulUi(
       await route.abort('blockedbyclient');
       return;
     }
-    await route.continue();
+    // CRITICAL: use route.fallback() — NOT route.continue() — so every non-aborted
+    // request chains into context.route (installContextSecurityFirewall & DNS pinning).
+    await route.fallback();
   };
 
   if (readOnlyMode) {
@@ -261,9 +265,15 @@ export async function explorePageStatefulUi(
       const networkFired = observedNetworkCalls > reqBefore;
 
       if (!didDomStateChange(beforeSnap, afterSnap) && !networkFired) {
+        const safeSelector = redactSecretsInText(candidate.selector);
+        // On authenticated crawls, never propagate raw target DOM labels (which may
+        // echo script-readable cookies/session tokens) into gap reasons or LLM prompts.
+        const safeLabel = authenticated
+          ? `[authenticated ${candidate.triggerKind}]`
+          : redactSecretsInText(candidate.label);
         noOpControls.push({
-          selector: redactSecretsInText(candidate.selector),
-          label: redactSecretsInText(candidate.label),
+          selector: safeSelector,
+          label: safeLabel,
           triggerKind: candidate.triggerKind,
         });
         continue;

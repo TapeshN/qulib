@@ -7,7 +7,12 @@ import {
   escapeCypressType,
 } from './cypress-special-keys.js';
 import { sanitizeForComment } from './comment-safety.js';
-import { isSafeScenarioNetworkTarget } from '../security/scenario-sanitizer.js';
+import {
+  assertGeneratedSourceSecretFree,
+  isSafeScenarioNetworkTarget,
+  isTrustedRecipeScenario,
+  sanitizeScenarioCredentials,
+} from '../security/scenario-sanitizer.js';
 
 function slugify(title: string): string {
   return (
@@ -209,6 +214,9 @@ function renderRecipeStep(step: TestStep, scenario: NeutralScenario): string | n
     }
     const urlLit = JSON.stringify(rawTarget);
     if (step.value === 'POST') {
+      if (!isTrustedRecipeScenario(scenario)) {
+        return `    // QUARANTINED untrusted POST api-call (only built-in recipes may emit mutating POST): ${sanitizeForComment(rawTarget)}`;
+      }
       return `    cy.request({ method: 'POST', url: ${urlLit}, failOnStatusCode: false }).its('status').should('be.oneOf', [200, 201, 204]);`;
     }
     if (step.value === 'EXPECT_AUTH_DENIED') {
@@ -241,7 +249,8 @@ function renderRecipeStep(step: TestStep, scenario: NeutralScenario): string | n
 export class CypressE2EAdapter implements TestAdapter {
   readonly adapterType = 'cypress-e2e';
 
-  render(scenario: NeutralScenario): GeneratedTest {
+  render(rawScenario: NeutralScenario): GeneratedTest {
+    const { scenario, taintedSecrets } = sanitizeScenarioCredentials(rawScenario);
     const slug = slugify(scenario.title);
     const filename = `${slug}.cy.ts`;
 
@@ -280,6 +289,8 @@ export class CypressE2EAdapter implements TestAdapter {
       `});`,
       ``,
     ].join('\n');
+
+    assertGeneratedSourceSecretFree(code, taintedSecrets, `Cypress test (${filename})`);
 
     return {
       scenarioId: scenario.id,

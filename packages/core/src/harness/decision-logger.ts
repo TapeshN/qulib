@@ -1,10 +1,13 @@
-import { readFile, lstat } from 'fs/promises';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { DecisionLogEntrySchema } from '../schemas/decision-log.schema.js';
 import type { DecisionLogEntry } from '../schemas/decision-log.schema.js';
 import { resolveScanStateBaseDir } from './state-manager.js';
+import { readBoundedRegularFile } from '../security/bounded-read.js';
 import { safeWriteFileWithinRoot } from '../security/safe-write.js';
+
+const MAX_DECISION_LOG_BYTES = 4 * 1024 * 1024; // 4 MiB
+const MAX_DECISION_LOG_ENTRIES = 10_000;
 
 export type LogDecisionOptions = {
   persist?: boolean;
@@ -41,18 +44,18 @@ export async function logDecision(entry: DecisionLogEntry, options?: LogDecision
 
     let log: DecisionLogEntry[] = [];
     if (existsSync(logFile)) {
-      const existingStat = await lstat(logFile).catch(() => null);
-      if (existingStat?.isSymbolicLink()) {
-        throw new Error(`Security violation: refusing to read or overwrite symlinked decision log ${logFile}`);
-      }
       try {
-        const raw = await readFile(logFile, 'utf8');
+        const raw = await readBoundedRegularFile(logFile, {
+          maxBytes: MAX_DECISION_LOG_BYTES,
+          allowedRoots: [stateDir],
+          label: 'decision log',
+        });
         const parsed = JSON.parse(raw) as unknown;
         if (!Array.isArray(parsed)) {
           console.warn(`Failed to log decision entry to ${logFile}: file is not a JSON array; resetting log`);
         } else {
           const validatedEntries: DecisionLogEntry[] = [];
-          for (const item of parsed) {
+          for (const item of parsed.slice(-MAX_DECISION_LOG_ENTRIES)) {
             const itemValidation = DecisionLogEntrySchema.safeParse(item);
             if (itemValidation.success) {
               validatedEntries.push(itemValidation.data);
@@ -66,6 +69,9 @@ export async function logDecision(entry: DecisionLogEntry, options?: LogDecision
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        if (/Security violation:/i.test(message)) {
+          throw error;
+        }
         console.warn(`Failed to read existing decision log at ${logFile}: ${message}`);
       }
     }

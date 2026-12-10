@@ -36,7 +36,7 @@ export type {
   StorageStateInvalidReason,
   StorageStateValidationResult,
 } from './tools/auth/detect.js';
-export { exploreAuth } from './tools/auth/explore.js';
+export { exploreAuth, sanitizeUntrustedAuthLabel, sanitizeFieldIdentifier } from './tools/auth/explore.js';
 export { addUserProvider, removeUserProvider, listUserProviders } from './tools/auth/custom-providers.js';
 export { scanRepo } from './tools/repo/scan.js';
 export {
@@ -262,13 +262,31 @@ export {
 export { isOperatorNoEgressEnforced } from './llm/provider-registry.js';
 export {
   HttpUrlSchema,
+  CredentialFreeHttpUrlSchema,
   assertHttpUrl,
+  assertCredentialFreeCliUrl,
+  sanitizeUrlPathname,
   sanitizeUrlForOutput,
   sanitizeHeadersForRetention,
   redactSecretsInText,
+  assertOutboundPromptSecretFree,
   resolveApprovedAuthOrigins,
   assertApprovedAuthOrigin,
 } from './security/url-safety.js';
+export {
+  runWithSecretTaint,
+  registerTaintedSecret,
+  shouldTaintStorageEntry,
+  getActiveTaintedSecrets,
+  scrubKnownSecretValues,
+} from './security/secret-taint.js';
+export type { TaintPriority } from './security/secret-taint.js';
+export {
+  defaultMcpCredentialsRoot,
+  resolveMcpCredentialsHandle,
+  MCP_CREDENTIALS_DIR_ENV,
+} from './security/credentials-handle.js';
+export type { ResolvedCredentialHandle } from './security/credentials-handle.js';
 export { safeWriteFileWithinRoot } from './security/safe-write.js';
 export type { SafeWriteOptions } from './security/safe-write.js';
 export {
@@ -287,23 +305,44 @@ export type {
 } from './security/storage-state-guard.js';
 export {
   assertAllowedBrowserTargetUrl,
+  resolveAndValidateBrowserTarget,
+  fulfillViaPinnedAddress,
+  probePinnedHttpUrl,
+  createPinnedProxyBudget,
   buildMcpBrowserNetworkPolicy,
   installContextSecurityFirewall,
   isPrivateOrReservedIp,
   isCloudMetadataIpOrHost,
   parseAllowedOriginsEnv,
+  parseAllowedWebSocketOriginsEnv,
 } from './security/network-policy.js';
-export type { BrowserNetworkPolicy } from './security/network-policy.js';
+export type {
+  BrowserNetworkPolicy,
+  DnsLookupFn,
+  DnsLookupRecord,
+  ValidatedBrowserTarget,
+  FulfillPinnedOptions,
+  PinnedProxyBudget,
+} from './security/network-policy.js';
 export {
   readBoundedRegularFile,
   parseAllowedFilesystemRootsEnv,
+  parseAllowedReportRootsEnv,
   DEFAULT_MAX_ARTIFACT_FILE_BYTES,
 } from './security/bounded-read.js';
 export type { BoundedReadOptions } from './security/bounded-read.js';
 export {
   isSafeScenarioNetworkTarget,
   sanitizeGeneratedScenario,
+  sanitizeScenarioCredentials,
+  markTrustedRecipeScenario,
+  isTrustedRecipeScenario,
+  assertGeneratedSourceSecretFree,
+  SCENARIO_REDACTED_CREDENTIAL_PLACEHOLDER,
 } from './security/scenario-sanitizer.js';
+export { DEFAULT_CHROMIUM_SECURITY_ARGS } from './tools/explorers/browser.js';
+export type { SanitizeScenarioCredentialsResult } from './security/scenario-sanitizer.js';
+export { loadConfigFile, DEFAULT_HARNESS_CONFIG } from './cli/config-loader.js';
 export {
   issueEvidenceReceipt,
   attachEvidenceReceipt,

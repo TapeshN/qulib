@@ -3,6 +3,7 @@
  */
 import type { NeutralScenario } from '../schemas/gap-analysis.schema.js';
 import type { RecipeConfig } from '../schemas/recipe.schema.js';
+import { markTrustedRecipeScenario } from '../security/scenario-sanitizer.js';
 
 const DEFAULT_SEED_ENDPOINT = '/api/test/seed';
 const DEFAULT_RESET_ENDPOINT = '/api/test/reset';
@@ -12,7 +13,7 @@ export function buildSeedScenarios(config: RecipeConfig = {}): NeutralScenario[]
   const resetEndpoint = config.resetEndpoint ?? DEFAULT_RESET_ENDPOINT;
 
   return [
-    {
+    markTrustedRecipeScenario({
       id: 'recipe-seed-reset',
       title: 'Test state reset endpoint returns a success status',
       description:
@@ -45,8 +46,8 @@ export function buildSeedScenarios(config: RecipeConfig = {}): NeutralScenario[]
         },
       ],
       sourceGapIds: ['recipe-seed'],
-    },
-    {
+    }),
+    markTrustedRecipeScenario({
       id: 'recipe-seed-and-verify',
       title: 'Seed endpoint populates data that is visible in the UI',
       description:
@@ -84,6 +85,6 @@ export function buildSeedScenarios(config: RecipeConfig = {}): NeutralScenario[]
         },
       ],
       sourceGapIds: ['recipe-seed'],
-    },
+    }),
   ];
 }

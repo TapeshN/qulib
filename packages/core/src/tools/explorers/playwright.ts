@@ -1,4 +1,5 @@
-import type { BrowserContext, Page } from '@playwright/test';
+import type { BrowserContext, Page, Response as PlaywrightResponse } from '@playwright/test';
+import { isIP } from 'node:net';
 import { launchBrowser } from './browser.js';
 import { AxeBuilder } from '@axe-core/playwright';
 import type { AppExplorer } from './types.js';
@@ -14,10 +15,15 @@ import {
   redactSecretsInText,
   sanitizeHeadersForRetention,
   sanitizeUrlForOutput,
+  sanitizeUrlPathname,
 } from '../../security/url-safety.js';
+import { registerTaintedSecret, shouldTaintStorageEntry } from '../../security/secret-taint.js';
 import {
   assertAllowedBrowserTargetUrl,
   installContextSecurityFirewall,
+  probePinnedHttpUrl,
+  resolveAndValidateBrowserTarget,
+  type BrowserNetworkPolicy,
 } from '../../security/network-policy.js';
 
 function isInternalHref(href: string, baseUrlStr: string): boolean {
@@ -57,7 +63,7 @@ async function probeInternalLink(
   page: Page,
   link: string,
   baseUrl: string,
-  networkPolicy: HarnessConfig['networkPolicy'],
+  networkPolicy: BrowserNetworkPolicy | undefined,
   cache: Map<string, LinkProbeOutcome>
 ): Promise<LinkProbeOutcome> {
   const cached = cache.get(link);
@@ -68,15 +74,41 @@ async function probeInternalLink(
     let status = 0;
 
     for (let hop = 0; hop <= MAX_LINK_PROBE_REDIRECT_HOPS; hop++) {
-      await assertAllowedBrowserTargetUrl(currentUrl, networkPolicy, 'link probe');
-      let response = await page.request.head(currentUrl, { timeout: 5000, maxRedirects: 0 });
-      if (HEAD_FALLBACK_STATUSES.has(response.status())) {
-        response = await page.request.get(currentUrl, { timeout: 5000, maxRedirects: 0 });
+      const validated = await resolveAndValidateBrowserTarget(currentUrl, networkPolicy, 'link probe');
+      const hostNoBrackets = validated.parsed.hostname.replace(/^\[|\]$/g, '');
+      const shouldPin =
+        validated.pinnedAddresses.length > 0 &&
+        isIP(hostNoBrackets) === 0 &&
+        (!validated.allowPrivate || networkPolicy?.pinResolvedDns === true);
+
+      let location: string | undefined;
+      if (shouldPin) {
+        let cookieHeader: string | undefined;
+        try {
+          const cookies = await page.context().cookies(currentUrl);
+          const matching = cookies.filter((c) => !c.secure || validated.parsed.protocol === 'https:');
+          if (matching.length > 0) {
+            cookieHeader = matching.map((c) => `${c.name}=${c.value}`).join('; ');
+          }
+        } catch {
+          /* best-effort */
+        }
+        let pinnedRes = await probePinnedHttpUrl(currentUrl, 'HEAD', networkPolicy, cookieHeader);
+        if (HEAD_FALLBACK_STATUSES.has(pinnedRes.status)) {
+          pinnedRes = await probePinnedHttpUrl(currentUrl, 'GET', networkPolicy, cookieHeader);
+        }
+        status = pinnedRes.status;
+        location = pinnedRes.location;
+      } else {
+        let response = await page.request.head(currentUrl, { timeout: 5000, maxRedirects: 0 });
+        if (HEAD_FALLBACK_STATUSES.has(response.status())) {
+          response = await page.request.get(currentUrl, { timeout: 5000, maxRedirects: 0 });
+        }
+        status = response.status();
+        location = response.headers()['location'];
       }
-      status = response.status();
 
       if (status >= 300 && status < 400) {
-        const location = response.headers()['location'];
         if (!location) break;
         const nextUrl = new URL(location, currentUrl).toString();
         // Validate redirect destination BEFORE deciding whether to follow or stop;
@@ -150,6 +182,19 @@ export class PlaywrightExplorer implements AppExplorer {
     }
 
     if (config.auth) {
+      if (config.auth.type === 'form-login') {
+        registerTaintedSecret(config.auth.credentials.password, { priority: 'high', bypassHeuristics: true });
+      }
+      try {
+        const activeCookies = await context.cookies();
+        for (const c of activeCookies) {
+          if (c.value && shouldTaintStorageEntry(c.name, c.value)) {
+            registerTaintedSecret(c.value, { priority: 'high', bypassHeuristics: true });
+          }
+        }
+      } catch {
+        /* best-effort taint registration */
+      }
       const authMode = config.auth.type;
       progress?.info(`Authenticated context initialized (mode=${authMode})`);
       if (!progress) {
@@ -157,9 +202,15 @@ export class PlaywrightExplorer implements AppExplorer {
       }
     }
 
+    const isAuthenticatedScan = Boolean(config.auth);
+    const shouldRetainAuthenticatedConsole =
+      !isAuthenticatedScan || config.retainRawAuthenticatedConsole === true;
+
     const visited = new Set<string>();
     const linkProbeCache = new Map<string, LinkProbeOutcome>();
-    const queue: string[] = [baseUrl];
+    const queue: Array<{ rawUrl: string; safeUrl: string }> = [
+      { rawUrl: baseUrl, safeUrl: safeBaseUrl },
+    ];
     if (config.priorityPaths && config.priorityPaths.length > 0) {
       for (const rawPath of config.priorityPaths) {
         if (!rawPath || rawPath.includes('[') || rawPath.includes(':')) continue;
@@ -168,8 +219,9 @@ export class PlaywrightExplorer implements AppExplorer {
             .toString()
             .split('?')[0]!
             .split('#')[0]!;
-          if (!queue.includes(seeded) && queue.length < MAX_CRAWL_QUEUE_SIZE) {
-            queue.push(seeded);
+          const seededSafe = sanitizeUrlForOutput(seeded);
+          if (!queue.some((q) => q.safeUrl === seededSafe) && queue.length < MAX_CRAWL_QUEUE_SIZE) {
+            queue.push({ rawUrl: seeded, safeUrl: seededSafe });
           }
         } catch {
           // Ignore malformed priorityPath
@@ -191,10 +243,11 @@ export class PlaywrightExplorer implements AppExplorer {
           break;
         }
 
-        const url = queue.shift();
-        if (!url) {
+        const nextEntry = queue.shift();
+        if (!nextEntry) {
           continue;
         }
+        const url = nextEntry.rawUrl;
         assertHttpUrl(url, 'crawl route url');
 
         const normalized = sanitizeUrlForOutput(url.split('?')[0]!.split('#')[0]!);
@@ -204,8 +257,12 @@ export class PlaywrightExplorer implements AppExplorer {
         const page = await context.newPage();
         const consoleErrors: string[] = [];
         const recordedServerErrors = new Set<string>();
-        const pushBoundedConsoleError = (rawMsg: string): void => {
+        const pushBoundedConsoleError = (rawMsg: string, isTargetControlled = true): void => {
           if (consoleErrors.length >= MAX_CONSOLE_ERRORS_PER_PAGE) return;
+          if (isTargetControlled && !shouldRetainAuthenticatedConsole) {
+            consoleErrors.push('[redacted authenticated console error]');
+            return;
+          }
           consoleErrors.push(redactSecretsInText(rawMsg).slice(0, MAX_CONSOLE_ERROR_CHARS));
         };
 
@@ -216,16 +273,24 @@ export class PlaywrightExplorer implements AppExplorer {
             if (config.readOnlyMode && /ERR_BLOCKED_BY_CLIENT/i.test(text)) {
               return;
             }
-            pushBoundedConsoleError(text);
+            pushBoundedConsoleError(text, true);
           }
         });
 
         page.on('pageerror', (err) => {
-          pushBoundedConsoleError(`Uncaught exception: ${err.message || String(err)}`);
+          pushBoundedConsoleError(`Uncaught exception: ${err.message || String(err)}`, true);
         });
 
+        let latestDocumentResponse: PlaywrightResponse | null = null;
         page.on('response', (res) => {
           try {
+            if (
+              res.request().isNavigationRequest() &&
+              res.frame() === page.mainFrame() &&
+              res.headers()['x-qulib-pinned-redirect'] !== '1'
+            ) {
+              latestDocumentResponse = res;
+            }
             const status = res.status();
             if (status < 500 || recordedServerErrors.size >= MAX_SERVER_ERRORS_PER_PAGE) return;
             const resUrl = res.url();
@@ -234,11 +299,11 @@ export class PlaywrightExplorer implements AppExplorer {
             if (resourceType !== 'xhr' && resourceType !== 'fetch' && resourceType !== 'document') {
               return;
             }
-            const resPath = new URL(resUrl).pathname || '/';
+            const resPath = sanitizeUrlPathname(new URL(resUrl).pathname || '/');
             const label = `HTTP ${status} (${resourceType}): ${resPath}`;
             if (!recordedServerErrors.has(label)) {
               recordedServerErrors.add(label);
-              pushBoundedConsoleError(label);
+              pushBoundedConsoleError(label, false);
             }
           } catch {
             // Ignore malformed URLs on auxiliary responses.
@@ -250,10 +315,63 @@ export class PlaywrightExplorer implements AppExplorer {
             timeout: config.timeoutMs,
             waitUntil: 'domcontentloaded',
           });
+          let effectiveNavResponse: PlaywrightResponse | null = navResponse;
+          if (navResponse?.headers()['x-qulib-pinned-redirect'] === '1') {
+            if (latestDocumentResponse) {
+              effectiveNavResponse = latestDocumentResponse;
+            } else {
+              try {
+                effectiveNavResponse = await page.waitForResponse(
+                  (r) =>
+                    r.request().isNavigationRequest() &&
+                    r.frame() === page.mainFrame() &&
+                    r.headers()['x-qulib-pinned-redirect'] !== '1',
+                  { timeout: Math.min(config.timeoutMs, 5000) }
+                );
+              } catch {
+                effectiveNavResponse = latestDocumentResponse ?? navResponse;
+              }
+            }
+            await page.waitForLoadState('domcontentloaded', { timeout: Math.min(config.timeoutMs, 5000) }).catch(() => {});
+          }
           await settlePageForSpa(page, config.timeoutMs);
 
-          const httpStatus = navResponse?.status() ?? 0;
-          const headers = sanitizeHeadersForRetention(navResponse ? navResponse.headers() : undefined);
+          // Register sensitive session cookies/storage into taint on BOTH authenticated and anonymous crawls
+          try {
+            const latestCookies = await context.cookies();
+            for (const c of latestCookies) {
+              if (c.value && shouldTaintStorageEntry(c.name, c.value)) {
+                registerTaintedSecret(c.value, { priority: 'high', bypassHeuristics: isAuthenticatedScan });
+              }
+            }
+            const storageEntries = (await page
+              .evaluate(`(() => {
+                const entries = [];
+                try {
+                  for (let i = 0; i < Math.min(localStorage.length, 64); i++) {
+                    const k = localStorage.key(i);
+                    if (k) {
+                      const v = localStorage.getItem(k);
+                      if (v && v.length >= 3 && v.length <= 2048) entries.push([k, v]);
+                    }
+                  }
+                } catch {}
+                return entries;
+              })()`)
+              .catch(() => [])) as Array<[string, string]>;
+            for (const [k, v] of storageEntries) {
+              if (shouldTaintStorageEntry(k, v)) {
+                registerTaintedSecret(v, { priority: 'high', bypassHeuristics: isAuthenticatedScan });
+              }
+            }
+          } catch {
+            /* best-effort taint registration */
+          }
+
+          const httpStatus = effectiveNavResponse?.status() ?? 0;
+          const headers = sanitizeHeadersForRetention(
+            effectiveNavResponse ? effectiveNavResponse.headers() : undefined
+          );
           const shouldRetainBodySnippet =
             !config.auth || config.retainRawAuthenticatedBody === true;
           let bodySnippet: string | undefined;
@@ -293,20 +411,26 @@ export class PlaywrightExplorer implements AppExplorer {
             return out;
           })()`)) as string[];
 
-          const internalLinks = hrefs
-            .filter((href) => isInternalHref(href, baseUrl))
-            .map((href) => sanitizeUrlForOutput(href.split('?')[0]!.split('#')[0]!))
-            .filter((href) => href !== '[redacted-non-url]');
+          const rawToSafeInternal = new Map<string, string>();
+          for (const href of hrefs) {
+            if (!isInternalHref(href, baseUrl)) continue;
+            const stripped = href.split('?')[0]!.split('#')[0]!;
+            const safeHref = sanitizeUrlForOutput(stripped);
+            if (safeHref === '[redacted-non-url]') continue;
+            if (!rawToSafeInternal.has(safeHref) && rawToSafeInternal.size < MAX_LINKS_PER_PAGE) {
+              rawToSafeInternal.set(safeHref, stripped);
+            }
+          }
 
-          const uniqueInternal = [...new Set(internalLinks)].slice(0, MAX_LINKS_PER_PAGE);
+          const uniqueInternal = [...rawToSafeInternal.keys()];
 
-          for (const link of uniqueInternal) {
-            if (!visited.has(link) && !queue.includes(link)) {
+          for (const [safeLink, rawLink] of rawToSafeInternal.entries()) {
+            if (!visited.has(safeLink) && !queue.some((q) => q.safeUrl === safeLink)) {
               if (queue.length >= MAX_CRAWL_QUEUE_SIZE) {
                 budgetExceeded = true;
                 break;
               }
-              queue.push(link);
+              queue.push({ rawUrl: rawLink, safeUrl: safeLink });
             }
           }
 
@@ -316,19 +440,20 @@ export class PlaywrightExplorer implements AppExplorer {
           }
 
           const brokenLinks: Route['brokenLinks'] = [];
-          for (const link of uniqueInternal.slice(0, 20)) {
+          for (const safeLink of uniqueInternal.slice(0, 20)) {
+            const rawLink = rawToSafeInternal.get(safeLink) ?? safeLink;
             const probe = await probeInternalLink(
               page,
-              link,
+              rawLink,
               baseUrl,
               config.networkPolicy,
               linkProbeCache
             );
             if (probe.broken) {
               brokenLinks.push({
-                url: link,
+                url: safeLink,
                 status: probe.status,
-                ...(probe.reason ? { reason: probe.reason } : {}),
+                ...(probe.reason ? { reason: redactSecretsInText(probe.reason) } : {}),
               });
             }
           }
@@ -339,7 +464,10 @@ export class PlaywrightExplorer implements AppExplorer {
               .withTags(['wcag2a', 'wcag2aa'])
               .analyze();
             if (debugMode()) {
-              progress?.debug(`raw axe violations (pre-map) count=${axeResults.violations.length} json=${JSON.stringify(axeResults.violations)}`);
+              const ruleIds = axeResults.violations.map((v) => v.id).join(',');
+              progress?.debug(
+                `axe violations summary count=${axeResults.violations.length} rules=[${ruleIds}]`
+              );
             }
             a11yViolations = axeResults.violations.map((v) => ({
               id: v.id,
@@ -348,10 +476,10 @@ export class PlaywrightExplorer implements AppExplorer {
               nodeCount: v.nodes.length,
             }));
           } catch (err) {
-            consoleErrors.push(`axe-core failure: ${String(err)}`);
+            pushBoundedConsoleError(`axe-core failure: ${String(err)}`, false);
           }
 
-          const path = new URL(url).pathname || '/';
+          const path = sanitizeUrlPathname(new URL(url).pathname || '/');
           const isHealthyDoc = httpStatus >= 200 && httpStatus < 400;
 
           const semanticElements = isHealthyDoc ? await capturePageSemanticElements(page) : [];
@@ -366,19 +494,25 @@ export class PlaywrightExplorer implements AppExplorer {
             const stateful = await explorePageStatefulUi(page, {
               maxInteractions: config.maxInteractionsPerPage ?? 5,
               readOnlyMode: config.readOnlyMode,
+              authenticated: isAuthenticatedScan,
             });
             interactionsExercised = stateful.interactionsExercised;
             noOpControls = stateful.noOpControls;
 
             for (const rawHref of stateful.discoveredLinks) {
               if (!isInternalHref(rawHref, baseUrl)) continue;
-              const cleanLink = sanitizeUrlForOutput(rawHref.split('?')[0]!.split('#')[0]!);
+              const stripped = rawHref.split('?')[0]!.split('#')[0]!;
+              const cleanLink = sanitizeUrlForOutput(stripped);
               if (cleanLink === '[redacted-non-url]') continue;
               if (!uniqueInternal.includes(cleanLink) && uniqueInternal.length < MAX_LINKS_PER_PAGE) {
                 uniqueInternal.push(cleanLink);
               }
-              if (!visited.has(cleanLink) && !queue.includes(cleanLink) && queue.length < MAX_CRAWL_QUEUE_SIZE) {
-                queue.push(cleanLink);
+              if (
+                !visited.has(cleanLink) &&
+                !queue.some((q) => q.safeUrl === cleanLink) &&
+                queue.length < MAX_CRAWL_QUEUE_SIZE
+              ) {
+                queue.push({ rawUrl: stripped, safeUrl: cleanLink });
               }
             }
 
@@ -415,7 +549,7 @@ export class PlaywrightExplorer implements AppExplorer {
         } catch (err) {
           const path = (() => {
             try {
-              return new URL(url).pathname || '/';
+              return sanitizeUrlPathname(new URL(url).pathname || '/');
             } catch {
               return '/';
             }

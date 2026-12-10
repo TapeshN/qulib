@@ -41,6 +41,18 @@ export interface ScaffoldOptions {
    * Abort non-GET/HEAD/OPTIONS requests during live crawl (default true).
    */
   readOnlyMode?: boolean;
+  /**
+   * Optional per-call max output token cap forwarded to internal `analyzeApp` crawl.
+   */
+  llmMaxOutputTokensPerCall?: number;
+  /**
+   * Optional LLM provider forwarded to internal `analyzeApp` crawl.
+   */
+  llmProvider?: 'anthropic' | 'ollama';
+  /**
+   * Optional LLM model override forwarded to internal `analyzeApp` crawl.
+   */
+  llmModel?: string;
 }
 
 export interface ProjectConfig {
@@ -220,7 +232,8 @@ export async function scaffoldTests(
         minPagesForConfidence: 3,
         timeoutMs: 30000,
         retryCount: 0,
-        llmTokenBudget: 4096,
+        llmTokenBudget: options.llmMaxOutputTokensPerCall ?? 4096,
+        llmMaxOutputTokensPerCall: options.llmMaxOutputTokensPerCall ?? 4096,
         testGenerationLimit: 10,
         enableLlmScenarios: true,
         readOnlyMode: options.readOnlyMode ?? true,
@@ -230,6 +243,8 @@ export async function scaffoldTests(
         defaultAdapter: framework,
         adapters: [framework],
         ...(options.networkPolicy ? { networkPolicy: options.networkPolicy } : {}),
+        ...(options.llmProvider ? { llmProvider: options.llmProvider } : {}),
+        ...(options.llmModel ? { llmModel: options.llmModel } : {}),
       },
       progressLog: options.progressLog,
       telemetry: options.telemetry,

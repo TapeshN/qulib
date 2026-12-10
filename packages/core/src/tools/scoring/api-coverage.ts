@@ -80,26 +80,84 @@ export interface ApiCoverageResult {
 }
 
 /**
- * Returns true if testCoveredPaths or test filename hints that it covers endpointPath.
+ * Pre-indexed O(T * P) lookup structure so matching E endpoints against T test files
+ * runs in O(E * depth + T * P) instead of O(E * T * P) Cartesian scans.
  */
-function endpointIsCovered(
+interface TestCoverageIndex {
+  exactPathToTest: Map<string, string>;
+  segmentToTest: Map<string, string>;
+  nonSlashPrefixes: Array<{ prefix: string; file: string }>;
+}
+
+function buildTestCoverageIndex(testFiles: RepoAnalysis['testFiles']): TestCoverageIndex {
+  const exactPathToTest = new Map<string, string>();
+  const segmentToTest = new Map<string, string>();
+  const nonSlashPrefixes: Array<{ prefix: string; file: string }> = [];
+  const seenNonSlash = new Set<string>();
+
+  for (const tf of testFiles) {
+    for (const cp of tf.coveredPaths) {
+      const norm = cp.toLowerCase();
+      if (!exactPathToTest.has(norm)) {
+        exactPathToTest.set(norm, tf.file);
+      }
+      // Track any coveredPath ending with '/' as a prefix candidate too
+      const trimmed = norm.length > 1 && norm.endsWith('/') ? norm.slice(0, -1) : norm;
+      if (!exactPathToTest.has(trimmed)) {
+        exactPathToTest.set(trimmed, tf.file);
+      }
+      if (trimmed.length > 1 && !seenNonSlash.has(trimmed) && nonSlashPrefixes.length < 4000) {
+        seenNonSlash.add(trimmed);
+        nonSlashPrefixes.push({ prefix: trimmed, file: tf.file });
+      }
+    }
+    const lowerFile = tf.file.toLowerCase();
+    for (const token of lowerFile.split(/[^a-z0-9_-]+/)) {
+      if (token.length > 2 && !segmentToTest.has(token)) {
+        segmentToTest.set(token, tf.file);
+      }
+    }
+    for (const subToken of lowerFile.split(/[^a-z0-9]+/)) {
+      if (subToken.length > 2 && !segmentToTest.has(subToken)) {
+        segmentToTest.set(subToken, tf.file);
+      }
+    }
+  }
+  return { exactPathToTest, segmentToTest, nonSlashPrefixes };
+}
+
+function findCoveringTestFile(
   endpoint: DiscoveredEndpoint,
-  testFile: RepoAnalysis['testFiles'][number]
-): boolean {
+  index: TestCoverageIndex,
+  testFiles: RepoAnalysis['testFiles']
+): string | undefined {
   const ep = endpoint.path.toLowerCase();
 
-  // (a) Exact or prefix match in coveredPaths
-  const directCover = testFile.coveredPaths.some((cp) => {
-    const norm = cp.toLowerCase();
-    return norm === ep || (ep !== '/' && ep.startsWith(norm) && (norm === ep || ep[norm.length] === '/'));
-  });
-  if (directCover) return true;
+  // (a) O(1) exact match + O(depth) slash-boundary prefix match
+  const exact = index.exactPathToTest.get(ep);
+  if (exact) return exact;
+  if (ep !== '/') {
+    for (let idx = ep.indexOf('/', 1); idx !== -1; idx = ep.indexOf('/', idx + 1)) {
+      const prefixHit = index.exactPathToTest.get(ep.slice(0, idx));
+      if (prefixHit) return prefixHit;
+    }
+  }
 
-  // (b) Heuristic: test filename tokens match endpoint path segments
-  const testFileName = testFile.file.toLowerCase();
+  // (b) O(segments) test filename token match (falls back to substring match only for small test suites)
   const segments = ep.split('/').filter((s) => s.length > 2 && !/^\[/.test(s));
-  if (segments.length === 0) return false;
-  return segments.some((seg) => testFileName.includes(seg));
+  for (const seg of segments) {
+    const tokenHit = index.segmentToTest.get(seg);
+    if (tokenHit) return tokenHit;
+  }
+  if (segments.length > 0 && testFiles.length <= 200) {
+    for (const tf of testFiles) {
+      const lower = tf.file.toLowerCase();
+      if (segments.some((seg) => lower.includes(seg))) {
+        return tf.file;
+      }
+    }
+  }
+  return undefined;
 }
 
 function classifySeverity(method: DiscoveredEndpoint['method']): ApiEndpointCoverage['severity'] {
@@ -153,6 +211,7 @@ export function computeApiCoverage(
     return { dimension: dim, endpointCoverage: [], untestedHighSeverityCount: 0, untestedMediumSeverityCount: 0 };
   }
 
+  const coverageIndex = buildTestCoverageIndex(repo.testFiles);
   const endpointCoverage: ApiEndpointCoverage[] = [];
   let coveredCount = 0;
   let untestedHighSeverityCount = 0;
@@ -161,15 +220,7 @@ export function computeApiCoverage(
 
   for (const ep of endpoints) {
     const severity = classifySeverity(ep.method);
-
-    // Find the first test file that covers this endpoint
-    let coveringTestFile: string | undefined;
-    for (const tf of repo.testFiles) {
-      if (endpointIsCovered(ep, tf)) {
-        coveringTestFile = tf.file;
-        break;
-      }
-    }
+    const coveringTestFile = findCoveringTestFile(ep, coverageIndex, repo.testFiles);
 
     const covered = coveringTestFile !== undefined;
     if (covered) {

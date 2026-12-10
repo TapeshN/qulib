@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import type { DetectedAuth } from '../../schemas/config.schema.js';
 import type { Gap } from '../../schemas/gap-analysis.schema.js';
 import { launchBrowser } from '../explorers/browser.js';
-import { redactSecretsInText } from '../../security/url-safety.js';
+import { sanitizeUntrustedAuthLabel } from './explore.js';
+import { redactSecretsInText, sanitizeUrlPathname } from '../../security/url-safety.js';
 import {
   assertAllowedBrowserTargetUrl,
   installContextSecurityFirewall,
@@ -36,7 +37,7 @@ export async function analyzeAuthSurfaceGaps(
   const gaps: Gap[] = [];
   const browser = await launchBrowser();
   try {
-    const context = await browser.newContext();
+    const context = await browser.newContext({ serviceWorkers: 'block' });
     await installContextSecurityFirewall(context, {
       readOnlyMode: options?.readOnlyMode ?? true,
       networkPolicy: options?.networkPolicy,
@@ -46,7 +47,7 @@ export async function analyzeAuthSurfaceGaps(
     if (!resp || !resp.ok()) {
       gaps.push({
         id: randomUUID(),
-        path: new URL(url).pathname || '/',
+        path: sanitizeUrlPathname(new URL(url).pathname || '/'),
         severity: 'critical',
         category: 'auth-surface',
         reason: 'Sign-in surface did not load successfully for evaluation.',
@@ -112,7 +113,7 @@ export async function analyzeAuthSurfaceGaps(
       const aria = await el.getAttribute('aria-label');
       const keyboardable = tag === 'button' || tag === 'a' || role === 'button';
       const labeled = Boolean(aria && aria.trim().length > 0) || text.length > 0;
-      const safeLabel = redactSecretsInText(text.slice(0, 60));
+      const safeLabel = sanitizeUntrustedAuthLabel(text, 'oauth-control', 60);
       if (!keyboardable || tabIndex === '-1') {
         gaps.push({
           id: randomUUID(),
@@ -146,7 +147,9 @@ export async function analyzeAuthSurfaceGaps(
 
     if (detection.type === 'oauth' && hasOAuthUi && !hasPassword && !hasEmailLink) {
       if (hasFormLoginFallback) {
-        const labels = redactSecretsInText(formLoginFallbacks.map((o) => o.label).join(', '));
+        const labels = formLoginFallbacks
+          .map((o) => sanitizeUntrustedAuthLabel(o.label, 'form-login-option', 40))
+          .join(', ');
         gaps.push({
           id: randomUUID(),
           path: '/',
@@ -155,7 +158,7 @@ export async function analyzeAuthSurfaceGaps(
           reason: `OAuth-primary login with form-login fallback detected via: ${labels}`,
           description:
             'A form-based login path exists alongside OAuth. Automate via type="form-login" using the selectors in authOptions.',
-          recommendation: `Automatable form option(s): ${labels}. Configure type="form-login" with credentials and selectors from detectedAuth.authOptions.`,
+          recommendation: `Automatable form option(s) detected (${formLoginFallbacks.length}). Prefer storage-state capture (\`qulib auth init\`) or configure an opaque local credentialsHandle with selectors from detectedAuth.authOptions.`,
         });
       } else {
         gaps.push({

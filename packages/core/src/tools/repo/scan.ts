@@ -15,8 +15,13 @@
  * and @qulib/core depends on @qulib/analyzer (not the reverse).
  */
 
-import { relative, basename } from 'node:path';
-import { RepoAnalysisSchema, type RepoAnalysis } from '../../schemas/repo-analysis.schema.js';
+import { lstat, opendir, realpath } from 'node:fs/promises';
+import { join, relative, basename, sep } from 'node:path';
+import {
+  RepoAnalysisSchema,
+  type CiProbeResult,
+  type RepoAnalysis,
+} from '../../schemas/repo-analysis.schema.js';
 import { detectFramework } from './detect-framework.js';
 import { computeAutomationMaturity } from '../scoring/automation-maturity.js';
 import { RepoScanBudgetTracker, type RepoScanBudgetOptions } from './bounded-fs.js';
@@ -25,6 +30,166 @@ const MAX_REPO_ROUTES = 2000;
 const MAX_REPO_TEST_FILES = 2000;
 const MAX_COVERED_PATHS_PER_TEST = 200;
 const MAX_MISSING_TEST_IDS = 1000;
+const MAX_CI_WORKFLOW_ENTRIES = 64;
+
+async function isContainedNonSymlink(
+  absPath: string,
+  canonicalRoot: string,
+  expectedKind: 'dir' | 'file'
+): Promise<'match' | 'missing' | 'rejected'> {
+  let st;
+  try {
+    st = await lstat(absPath);
+  } catch {
+    return 'missing';
+  }
+  if (st.isSymbolicLink()) return 'rejected';
+  if (expectedKind === 'dir' && !st.isDirectory()) return 'missing';
+  if (expectedKind === 'file' && !st.isFile()) return 'missing';
+
+  let real: string;
+  try {
+    real = await realpath(absPath);
+  } catch {
+    return 'rejected';
+  }
+  if (real !== canonicalRoot && !real.startsWith(canonicalRoot + sep)) {
+    return 'rejected';
+  }
+  return 'match';
+}
+
+async function probeCiWithinBudget(
+  repoPath: string,
+  tracker: RepoScanBudgetTracker
+): Promise<CiProbeResult> {
+  if (tracker.isDeadlineExceeded()) {
+    tracker.markTruncated(1, 'ci-probe-deadline', 'CI probe skipped: repository scan deadline exceeded.');
+    return {
+      status: 'unknown',
+      truncated: true,
+      reason: 'Repository scan deadline exceeded before CI configuration could be inspected.',
+      evidence: ['CI probe skipped due to scan deadline.'],
+    };
+  }
+
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = await realpath(repoPath);
+  } catch {
+    return {
+      status: 'unknown',
+      reason: 'Could not resolve canonical repository root for CI probe.',
+      evidence: ['Repository root could not be canonicalized for CI detection.'],
+    };
+  }
+
+  let rejectedSymlink = false;
+
+  // 1. Check .github and .github/workflows without following symlinks
+  const ghRoot = join(canonicalRoot, '.github');
+  const ghRootState = await isContainedNonSymlink(ghRoot, canonicalRoot, 'dir');
+  if (ghRootState === 'rejected') {
+    rejectedSymlink = true;
+  } else if (ghRootState === 'match') {
+    const wfDir = join(ghRoot, 'workflows');
+    const wfState = await isContainedNonSymlink(wfDir, canonicalRoot, 'dir');
+    if (wfState === 'rejected') {
+      rejectedSymlink = true;
+    } else if (wfState === 'match') {
+      let workflowFiles = 0;
+      let inspectedEntries = 0;
+      let dirHandle;
+      try {
+        dirHandle = await opendir(wfDir);
+        for await (const entry of dirHandle) {
+          if (tracker.isDeadlineExceeded()) {
+            tracker.markTruncated(
+              1,
+              'ci-workflows-deadline',
+              'CI workflow enumeration exceeded scan time budget.'
+            );
+            return {
+              status: 'unknown',
+              truncated: true,
+              reason: 'CI workflow directory exceeded repository scan deadline.',
+              evidence: ['CI workflow directory enumeration stopped at scan deadline.'],
+            };
+          }
+          inspectedEntries += 1;
+          tracker.entriesVisited += 1;
+          if (
+            inspectedEntries > MAX_CI_WORKFLOW_ENTRIES ||
+            tracker.entriesVisited > tracker.budgets.maxEntriesVisited
+          ) {
+            tracker.markTruncated(
+              1,
+              'ci-workflows-cap',
+              `CI workflow directory exceeded bounded cap (${MAX_CI_WORKFLOW_ENTRIES} entries); stopping enumeration.`
+            );
+            return {
+              status: 'unknown',
+              truncated: true,
+              reason: `CI workflow directory exceeded bounded enumeration cap (${MAX_CI_WORKFLOW_ENTRIES} entries).`,
+              evidence: [
+                `.github/workflows exceeded bounded enumeration cap (${MAX_CI_WORKFLOW_ENTRIES} entries).`,
+              ],
+            };
+          }
+          if (entry.isSymbolicLink() || !entry.isFile()) {
+            continue;
+          }
+          if (entry.name.endsWith('.yml') || entry.name.endsWith('.yaml')) {
+            workflowFiles += 1;
+          }
+        }
+      } catch {
+        /* ignore unreadable directory */
+      } finally {
+        if (dirHandle) {
+          await dirHandle.close().catch(() => {});
+        }
+      }
+      if (workflowFiles > 0) {
+        return {
+          status: 'detected',
+          evidence: [`.github/workflows (${workflowFiles} workflow file(s))`],
+        };
+      }
+    }
+  }
+
+  // 2. Check .circleci directory (non-symlink, contained within canonicalRoot)
+  const circleState = await isContainedNonSymlink(join(canonicalRoot, '.circleci'), canonicalRoot, 'dir');
+  if (circleState === 'rejected') {
+    rejectedSymlink = true;
+  } else if (circleState === 'match') {
+    return { status: 'detected', evidence: ['.circleci/ present'] };
+  }
+
+  // 3. Check root CI files (Jenkinsfile, azure-pipelines.yml) — non-symlink regular files only
+  for (const fileName of ['Jenkinsfile', 'azure-pipelines.yml']) {
+    const fileState = await isContainedNonSymlink(join(canonicalRoot, fileName), canonicalRoot, 'file');
+    if (fileState === 'rejected') {
+      rejectedSymlink = true;
+    } else if (fileState === 'match') {
+      return { status: 'detected', evidence: [`${fileName} present`] };
+    }
+  }
+
+  if (rejectedSymlink) {
+    return {
+      status: 'unknown',
+      reason: 'Rejected symlinked CI configuration path during bounded repository scan.',
+      evidence: ['Skipped symlinked CI path outside canonical repository containment boundary.'],
+    };
+  }
+
+  return {
+    status: 'none',
+    evidence: ['No GitHub Actions, CircleCI, Azure Pipelines, or Jenkinsfile detected at repo root'],
+  };
+}
 
 const IGNORE_PATTERNS = ['**/node_modules/**', '**/.next/**', '**/dist/**', '**/build/**'];
 
@@ -263,6 +428,8 @@ export async function scanRepo(repoPath: string, budgetOverrides?: RepoScanBudge
     console.warn(`[qulib] framework detection failed for ${repoPath}: ${msg}`);
   }
 
+  const ciProbe = await probeCiWithinBudget(repoPath, tracker);
+
   const base: Omit<RepoAnalysis, 'automationMaturity'> = {
     scannedAt: new Date().toISOString(),
     repoPath,
@@ -281,6 +448,7 @@ export async function scanRepo(repoPath: string, budgetOverrides?: RepoScanBudge
       existingComponentFiles,
     },
     ...(framework ? { framework } : {}),
+    ciProbe,
     ...(tracker.truncated
       ? {
           truncated: true,

@@ -86,7 +86,7 @@ test('render: every step targets the real scenario routes and selectors', () => 
   const expected = [
     'await page.goto("/login");',
     'await page.locator("#email").fill("user@example.com");',
-    'await page.locator("#password").fill("hunter2");',
+    'await page.locator("#password").fill("{{REDACTED_CREDENTIAL}}");',
     'await page.locator("#login-submit").click();',
     'await expect(page.locator(".welcome-banner")).toBeVisible();',
     'await expect(page.locator("h1")).toContainText("Dashboard");',

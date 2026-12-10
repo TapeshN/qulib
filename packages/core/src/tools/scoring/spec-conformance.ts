@@ -39,6 +39,8 @@ export interface ValidateSpecConformanceOptions {
   llmBaseUrl?: string;
   /** Enforce local-only execution (blocks cloud LLM calls). */
   noEgress?: boolean;
+  /** Optional host cap on judge max output tokens (clamped to <= JUDGE_MAX_OUTPUT_TOKENS). */
+  maxOutputTokens?: number;
 }
 
 const DETERMINISTIC_RATIONALE =
@@ -243,6 +245,10 @@ export async function validateSpecConformance(
 
   const observedSummary = parsed.observed.summary;
   const uncorroboratedScan = observedSummaryIndicatesBlockedOrEmptyScan(observedSummary);
+  const effectiveMaxOutputTokens =
+    options.maxOutputTokens !== undefined && Number.isFinite(options.maxOutputTokens)
+      ? Math.max(64, Math.min(JUDGE_MAX_OUTPUT_TOKENS, Math.floor(options.maxOutputTokens)))
+      : JUDGE_MAX_OUTPUT_TOKENS;
   const requirements: RequirementVerdict[] = [];
 
   for (const req of parsed.requirements) {
@@ -250,7 +256,7 @@ export async function validateSpecConformance(
     let parsed_verdict: { conforms: 'yes' | 'no' | 'unknown'; confidence: number; rationale: string };
 
     try {
-      const res = await llm.call(prompt, JUDGE_MAX_OUTPUT_TOKENS, {
+      const res = await llm.call(prompt, effectiveMaxOutputTokens, {
         temperature: 0,
         system: CONFORMANCE_JUDGE_SYSTEM_PROMPT,
       });

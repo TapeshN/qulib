@@ -1,8 +1,13 @@
+import { isIP } from 'node:net';
 import type { Page } from '@playwright/test';
 import type { AuthPath } from '../schemas/config.schema.js';
 import { BUILT_IN_OAUTH_PROVIDERS } from '../tools/auth/providers.js';
 import { waitForReturnToOrigin } from '../tools/auth/detect.js';
-import { assertEffectiveFormActionsApproved } from '../tools/auth/apply.js';
+import {
+  assertEffectiveFormActionsApproved,
+  urlCarriesCredentialInQuery,
+} from '../tools/auth/apply.js';
+import { DEFAULT_CHROMIUM_SECURITY_ARGS } from '../tools/explorers/browser.js';
 import {
   assertApprovedAuthOrigin,
   assertHttpUrl,
@@ -10,7 +15,12 @@ import {
   sanitizeUrlForOutput,
 } from '../security/url-safety.js';
 import { filterAndSaveStorageState } from '../security/storage-state-guard.js';
-import { assertAllowedBrowserTargetUrl } from '../security/network-policy.js';
+import {
+  assertAllowedBrowserTargetUrl,
+  fulfillViaPinnedAddress,
+  resolveAndValidateBrowserTarget,
+  type ValidatedBrowserTarget,
+} from '../security/network-policy.js';
 
 const builtInOAuthIds = new Set(BUILT_IN_OAUTH_PROVIDERS.map((p) => p.id));
 
@@ -60,9 +70,29 @@ export async function runAutomatedAuthLogin(params: {
   assertApprovedAuthOrigin(params.loginUrl, approvedOrigins, 'pre-navigation loginUrl');
 
   const { chromium } = await import('@playwright/test');
-  const browser = await chromium.launch({ headless: !params.headed });
-  const context = await browser.newContext();
+  const browser = await chromium.launch({
+    headless: !params.headed,
+    args: [...DEFAULT_CHROMIUM_SECURITY_ARGS],
+  });
+  const context = await browser.newContext({ serviceWorkers: 'block' });
+  await context.addInitScript(`(() => {
+    for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection', 'RTCDataChannel']) {
+      try { Object.defineProperty(globalThis, name, { value: undefined, writable: false, configurable: false }); } catch {}
+    }
+  })();`);
   let abortedCrossOriginSubmit: string | null = null;
+  let abortedUnsafeGetCredential = false;
+  let credentialLockdownActive = false;
+  let loginSubmitAllowed = false;
+  let loginPostCount = 0;
+  const credSecrets = Object.values(params.credentials).filter((v) => v && v.length >= 3);
+
+  if (typeof context.routeWebSocket === 'function') {
+    await context.routeWebSocket(/.*/, async (ws) => {
+      await ws.close({ code: 1008, reason: 'WebSockets blocked during login' }).catch(() => {});
+    });
+  }
+
   await context.route('**/*', async (route) => {
     const req = route.request();
     const method = req.method().toUpperCase();
@@ -80,13 +110,69 @@ export async function runAutomatedAuthLogin(params: {
         await route.abort('accessdenied');
         return;
       }
-      await assertAllowedBrowserTargetUrl(req.url(), undefined, 'auth login browser request');
-      if (
-        ((method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') || resourceType === 'document') &&
-        !approvedOrigins.has(u.origin)
-      ) {
+      if (credentialLockdownActive && !approvedOrigins.has(u.origin)) {
         abortedCrossOriginSubmit = u.origin;
         await route.abort('accessdenied');
+        return;
+      }
+      if (
+        credentialLockdownActive &&
+        (method === 'GET' || method === 'HEAD') &&
+        urlCarriesCredentialInQuery(u, credSecrets)
+      ) {
+        abortedUnsafeGetCredential = true;
+        await route.abort('accessdenied');
+        return;
+      }
+      if (resourceType === 'document' && !approvedOrigins.has(u.origin)) {
+        abortedCrossOriginSubmit = u.origin;
+        await route.abort('accessdenied');
+        return;
+      }
+      if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+        if (!approvedOrigins.has(u.origin)) {
+          abortedCrossOriginSubmit = u.origin;
+          await route.abort('accessdenied');
+          return;
+        }
+        if (!loginSubmitAllowed || method !== 'POST' || loginPostCount >= 2) {
+          await route.abort('blockedbyclient');
+          return;
+        }
+        loginPostCount += 1;
+      }
+      const validated: ValidatedBrowserTarget = await resolveAndValidateBrowserTarget(
+        req.url(),
+        undefined,
+        'auth login browser request'
+      );
+      const hostNoBrackets = validated.parsed.hostname.replace(/^\[|\]$/g, '');
+      if (validated.pinnedAddresses.length > 0 && isIP(hostNoBrackets) === 0 && !validated.allowPrivate) {
+        await fulfillViaPinnedAddress(route, context, validated, {
+          readOnlyMode: false,
+          assertRedirectAllowed: (nextUrl, nextMethod) => {
+            if (!approvedOrigins.has(nextUrl.origin)) {
+              abortedCrossOriginSubmit = nextUrl.origin;
+              throw new Error(`Network policy violation: unapproved redirect origin "${nextUrl.origin}".`);
+            }
+            if (
+              credentialLockdownActive &&
+              (nextMethod === 'GET' || nextMethod === 'HEAD') &&
+              urlCarriesCredentialInQuery(nextUrl, credSecrets)
+            ) {
+              abortedUnsafeGetCredential = true;
+              throw new Error('Network policy violation: login redirect places credential material in query string.');
+            }
+            if (
+              nextMethod !== 'GET' &&
+              nextMethod !== 'HEAD' &&
+              nextMethod !== 'OPTIONS' &&
+              (!loginSubmitAllowed || nextMethod !== 'POST')
+            ) {
+              throw new Error(`Network policy violation: disallowed ${nextMethod} login redirect.`);
+            }
+          },
+        });
         return;
       }
     } catch {
@@ -99,6 +185,11 @@ export async function runAutomatedAuthLogin(params: {
   let confirmed = false;
   try {
     await page.goto(params.loginUrl, { waitUntil: 'domcontentloaded', timeout: params.timeoutMs });
+    if (abortedCrossOriginSubmit) {
+      throw new Error(
+        `Refusing credential interaction: login redirected to unapproved origin "${abortedCrossOriginSubmit}".`
+      );
+    }
     await waitNetworkIdleBestEffort(page);
     assertApprovedAuthOrigin(page.url(), approvedOrigins, 'post-navigation login page');
 
@@ -120,6 +211,7 @@ export async function runAutomatedAuthLogin(params: {
       throw new Error('Internal error: expected credentials method on form-login path.');
     }
 
+    credentialLockdownActive = true;
     for (const field of params.path.requirements.fields) {
       assertApprovedAuthOrigin(page.url(), approvedOrigins, `before filling field "${field.name}"`);
       const nameJsonCheck = JSON.stringify(field.name);
@@ -168,10 +260,16 @@ export async function runAutomatedAuthLogin(params: {
       'before login submit'
     );
     const preSubmit = page.url();
+    loginSubmitAllowed = true;
     try {
       await page.locator('button[type="submit"]').first().click({ timeout: 8000 });
     } catch {
       await page.locator('input[type="password"]').first().press('Enter');
+    }
+    if (abortedUnsafeGetCredential) {
+      throw new Error(
+        'Security violation: refusing credential submission — login attempted a GET/HEAD request carrying credential data in the URL query.'
+      );
     }
     if (abortedCrossOriginSubmit) {
       throw new Error(

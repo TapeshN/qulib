@@ -65,7 +65,7 @@ const minimalResult = (): AnalyzeResult => {
 test('summarizeAnalyzeResult returns full result when includeFullReport', () => {
   const r = minimalResult();
   const out = summarizeAnalyzeResult(r, true);
-  assert.equal(out, r);
+  assert.deepStrictEqual(out, r);
 });
 
 test('summarizeAnalyzeResult summary-first shape', () => {
@@ -241,7 +241,7 @@ test('summarizeAnalyzeResult returns the full repoInventory when includeFullRepo
     },
   };
   const out = summarizeAnalyzeResult(r, true);
-  assert.equal(out, r);
+  assert.deepStrictEqual(out, r);
   const serialized = JSON.stringify(out);
   assert.ok(serialized.includes('tests/a.spec.ts'), 'full report still ships the testFiles array');
 });

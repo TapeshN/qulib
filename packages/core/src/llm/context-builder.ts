@@ -1,6 +1,6 @@
 import type { Gap } from '../schemas/gap-analysis.schema.js';
 import { TestStepSchema } from '../schemas/gap-analysis.schema.js';
-import { redactSecretsInText } from '../security/url-safety.js';
+import { redactSecretsInText, sanitizeUrlPathname } from '../security/url-safety.js';
 
 const TEST_STEP_ACTIONS: readonly string[] = TestStepSchema.shape.action.options;
 
@@ -16,6 +16,21 @@ function neutralizeAngleRuns(text: string): string {
   return text.replace(/<{3,}/g, '‹‹‹').replace(/>{3,}/g, '›››');
 }
 
+/**
+ * Projects a Gap into a typed, secret-free prompt line.
+ * - Templates credential-bearing route path segments via `sanitizeUrlPathname`.
+ * - Strips quoted arbitrary DOM labels from `no-op-control` reasons so target-controlled
+ *   authenticated UI text cannot smuggle session material to cloud LLM providers.
+ * - Scrubs all remaining text through `redactSecretsInText` (including active taint values).
+ */
+function projectGapReasonForPrompt(g: Gap): string {
+  let reason = g.reason;
+  if (g.category === 'no-op-control') {
+    reason = reason.replace(/clicking\s+"[^"]*"/gi, 'clicking "[redacted-control-label]"');
+  }
+  return neutralizeAngleRuns(redactSecretsInText(reason));
+}
+
 export function buildGapPrompt(gaps: Gap[], limit: number): string {
   const topGaps = [...gaps]
     .sort((a, b) => {
@@ -26,8 +41,8 @@ export function buildGapPrompt(gaps: Gap[], limit: number): string {
 
   const gapList = topGaps
     .map((g) => {
-      const safePath = neutralizeAngleRuns(redactSecretsInText(g.path));
-      const safeReason = neutralizeAngleRuns(redactSecretsInText(g.reason));
+      const safePath = neutralizeAngleRuns(sanitizeUrlPathname(redactSecretsInText(g.path)));
+      const safeReason = projectGapReasonForPrompt(g);
       return `- id:${g.id} [${g.severity}] ${g.category} at ${safePath}: ${safeReason}`;
     })
     .join('\n');

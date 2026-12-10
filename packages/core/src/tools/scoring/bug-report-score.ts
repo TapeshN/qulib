@@ -66,6 +66,10 @@ export interface ScoreBugReportOptions {
   llm?: Pick<LlmProvider, 'call' | 'model'>;
   /** Force deterministic fallback even when ANTHROPIC_API_KEY is set. */
   forceDeterministic?: boolean;
+  /** Optional host cap on judge max output tokens (clamped to <= JUDGE_MAX_OUTPUT_TOKENS). */
+  maxOutputTokens?: number;
+  /** Optional judge model override (defaults to BUG_REPORT_JUDGE_MODEL). */
+  llmModel?: string;
 }
 
 function tokenize(text: string): string[] {
@@ -352,13 +356,18 @@ export async function scoreBugReport(
   const llm =
     options.llm ??
     createProvider({
-      llmModel: BUG_REPORT_JUDGE_MODEL,
+      llmModel: options.llmModel ?? BUG_REPORT_JUDGE_MODEL,
     });
+
+  const effectiveMaxOutputTokens =
+    options.maxOutputTokens !== undefined && Number.isFinite(options.maxOutputTokens)
+      ? Math.max(64, Math.min(JUDGE_MAX_OUTPUT_TOKENS, Math.floor(options.maxOutputTokens)))
+      : JUDGE_MAX_OUTPUT_TOKENS;
 
   const { system, user } = buildBugReportJudgePrompt(parsed);
   let text: string;
   try {
-    const res = await llm.call(user, JUDGE_MAX_OUTPUT_TOKENS, { temperature: 0, system });
+    const res = await llm.call(user, effectiveMaxOutputTokens, { temperature: 0, system });
     text = res.text;
   } catch {
     return scoreBugReportDeterministic(parsed);

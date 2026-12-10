@@ -1,7 +1,12 @@
 import type { TestAdapter } from './adapter.interface.js';
 import type { NeutralScenario, GeneratedTest, TestStep } from '../schemas/gap-analysis.schema.js';
 import { sanitizeForComment } from './comment-safety.js';
-import { isSafeScenarioNetworkTarget } from '../security/scenario-sanitizer.js';
+import {
+  assertGeneratedSourceSecretFree,
+  isSafeScenarioNetworkTarget,
+  isTrustedRecipeScenario,
+  sanitizeScenarioCredentials,
+} from '../security/scenario-sanitizer.js';
 
 function slugify(title: string): string {
   return (
@@ -121,6 +126,9 @@ function renderRecipeStep(step: TestStep, scenario: NeutralScenario): string | n
     }
     const urlLit = JSON.stringify(rawTarget);
     if (step.value === 'POST') {
+      if (!isTrustedRecipeScenario(scenario)) {
+        return `    // QUARANTINED untrusted POST api-call (only built-in recipes may emit mutating POST): ${sanitizeForComment(rawTarget)}`;
+      }
       return `    expect([200, 201, 204]).toContain((await page.request.post(${urlLit})).status());`;
     }
     if (step.value === 'EXPECT_AUTH_DENIED') {
@@ -153,7 +161,8 @@ function renderRecipeStep(step: TestStep, scenario: NeutralScenario): string | n
 export class PlaywrightAdapter implements TestAdapter {
   readonly adapterType = 'playwright';
 
-  render(scenario: NeutralScenario): GeneratedTest {
+  render(rawScenario: NeutralScenario): GeneratedTest {
+    const { scenario, taintedSecrets } = sanitizeScenarioCredentials(rawScenario);
     const slug = slugify(scenario.title);
     const filename = `${slug}.spec.ts`;
 
@@ -188,6 +197,8 @@ export class PlaywrightAdapter implements TestAdapter {
       `});`,
       ``,
     ].join('\n');
+
+    assertGeneratedSourceSecretFree(code, taintedSecrets, `Playwright test (${filename})`);
 
     return {
       scenarioId: scenario.id,

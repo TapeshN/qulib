@@ -16,21 +16,40 @@
  */
 import type { RecipeId, RecipeConfig } from '../schemas/recipe.schema.js';
 import type { NeutralScenario } from '../schemas/gap-analysis.schema.js';
-import { buildAuthScenarios } from './auth.js';
-import { buildA11yScenarios } from './a11y.js';
-import { buildNavScenarios } from './nav.js';
-import { buildSeedScenarios } from './seed.js';
-import { buildFormsScenarios } from './forms.js';
-import { buildRbacScenarios } from './rbac.js';
-import { buildApiHealthScenarios } from './api-health.js';
+import { markTrustedRecipeScenario } from '../security/scenario-sanitizer.js';
+import { buildAuthScenarios as rawBuildAuthScenarios } from './auth.js';
+import { buildA11yScenarios as rawBuildA11yScenarios } from './a11y.js';
+import { buildNavScenarios as rawBuildNavScenarios } from './nav.js';
+import { buildSeedScenarios as rawBuildSeedScenarios } from './seed.js';
+import { buildFormsScenarios as rawBuildFormsScenarios } from './forms.js';
+import { buildRbacScenarios as rawBuildRbacScenarios } from './rbac.js';
+import { buildApiHealthScenarios as rawBuildApiHealthScenarios } from './api-health.js';
 
-export { buildAuthScenarios } from './auth.js';
-export { buildA11yScenarios } from './a11y.js';
-export { buildNavScenarios } from './nav.js';
-export { buildSeedScenarios } from './seed.js';
-export { buildFormsScenarios } from './forms.js';
-export { buildRbacScenarios } from './rbac.js';
-export { buildApiHealthScenarios } from './api-health.js';
+function markAll(list: NeutralScenario[]): NeutralScenario[] {
+  return list.map((s) => markTrustedRecipeScenario(s));
+}
+
+export function buildAuthScenarios(config: RecipeConfig = {}): NeutralScenario[] {
+  return markAll(rawBuildAuthScenarios(config));
+}
+export function buildA11yScenarios(config: RecipeConfig = {}): NeutralScenario[] {
+  return markAll(rawBuildA11yScenarios(config));
+}
+export function buildNavScenarios(config: RecipeConfig = {}): NeutralScenario[] {
+  return markAll(rawBuildNavScenarios(config));
+}
+export function buildSeedScenarios(config: RecipeConfig = {}): NeutralScenario[] {
+  return markAll(rawBuildSeedScenarios(config));
+}
+export function buildFormsScenarios(config: RecipeConfig = {}): NeutralScenario[] {
+  return markAll(rawBuildFormsScenarios(config));
+}
+export function buildRbacScenarios(config: RecipeConfig = {}): NeutralScenario[] {
+  return markAll(rawBuildRbacScenarios(config));
+}
+export function buildApiHealthScenarios(config: RecipeConfig = {}): NeutralScenario[] {
+  return markAll(rawBuildApiHealthScenarios(config));
+}
 
 /**
  * Expand a list of RecipeIds into their NeutralScenario arrays, applying
@@ -73,5 +92,5 @@ export function expandRecipes(
       }
     }
   }
-  return scenarios;
+  return scenarios.map((s) => markTrustedRecipeScenario(s));
 }

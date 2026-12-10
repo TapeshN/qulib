@@ -1,6 +1,6 @@
-import { existsSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-import type { RepoAnalysis } from '../../schemas/repo-analysis.schema.js';
+import { lstatSync, opendirSync, realpathSync } from 'node:fs';
+import { join, sep } from 'node:path';
+import type { CiProbeResult, RepoAnalysis } from '../../schemas/repo-analysis.schema.js';
 import type {
   AutomationMaturity,
   AutomationMaturityApplicability,
@@ -32,31 +32,141 @@ const W_CI_ORIGINAL = 0.14;
 const W_AUTH_TESTS_ORIGINAL = 0.1;
 const W_COMPONENT_RATIO_ORIGINAL = 0.08;
 
-function hasCiAtRoot(repoPath: string): { ok: boolean; evidence: string[] } {
-  const ev: string[] = [];
-  const gh = join(repoPath, '.github', 'workflows');
-  if (existsSync(gh) && statSync(gh).isDirectory()) {
-    try {
-      const files = readdirSync(gh).filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'));
-      if (files.length > 0) {
-        ev.push(`.github/workflows (${files.length} workflow file(s))`);
-        return { ok: true, evidence: ev };
+const MAX_FALLBACK_CI_WORKFLOW_ENTRIES = 64;
+const FALLBACK_CI_DEADLINE_MS = 500;
+
+function checkContainedNonSymlinkSync(
+  absPath: string,
+  canonicalRoot: string,
+  expectedKind: 'dir' | 'file'
+): 'match' | 'missing' | 'rejected' {
+  let st;
+  try {
+    st = lstatSync(absPath);
+  } catch {
+    return 'missing';
+  }
+  if (st.isSymbolicLink()) return 'rejected';
+  if (expectedKind === 'dir' && !st.isDirectory()) return 'missing';
+  if (expectedKind === 'file' && !st.isFile()) return 'missing';
+  try {
+    const real = realpathSync(absPath);
+    if (real !== canonicalRoot && !real.startsWith(canonicalRoot + sep)) {
+      return 'rejected';
+    }
+  } catch {
+    return 'rejected';
+  }
+  return 'match';
+}
+
+/**
+ * Fallback bounded, symlink-safe CI probe used ONLY when a caller invokes
+ * `computeAutomationMaturity` with a synthetic `RepoAnalysis` that omitted `ciProbe`.
+ * Never follows symlinks outside `realpath(repoPath)` and uses capped `opendirSync`.
+ */
+function probeCiAtRootSafeSync(repoPath: string): CiProbeResult {
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = realpathSync(repoPath);
+  } catch {
+    return {
+      status: 'none',
+      evidence: ['No GitHub Actions, CircleCI, Azure Pipelines, or Jenkinsfile detected at repo root'],
+    };
+  }
+
+  const startedAt = Date.now();
+  let rejectedSymlink = false;
+
+  const ghDir = join(canonicalRoot, '.github');
+  const ghState = checkContainedNonSymlinkSync(ghDir, canonicalRoot, 'dir');
+  if (ghState === 'rejected') {
+    rejectedSymlink = true;
+  } else if (ghState === 'match') {
+    const wfDir = join(ghDir, 'workflows');
+    const wfState = checkContainedNonSymlinkSync(wfDir, canonicalRoot, 'dir');
+    if (wfState === 'rejected') {
+      rejectedSymlink = true;
+    } else if (wfState === 'match') {
+      let workflowFiles = 0;
+      let inspected = 0;
+      let dirHandle;
+      try {
+        dirHandle = opendirSync(wfDir);
+        while (true) {
+          if (Date.now() - startedAt > FALLBACK_CI_DEADLINE_MS) {
+            return {
+              status: 'unknown',
+              truncated: true,
+              reason: 'CI workflow directory exceeded bounded fallback deadline.',
+              evidence: ['CI workflow directory probe exceeded time budget.'],
+            };
+          }
+          const entry = dirHandle.readSync();
+          if (entry === null) break;
+          inspected += 1;
+          if (inspected > MAX_FALLBACK_CI_WORKFLOW_ENTRIES) {
+            return {
+              status: 'unknown',
+              truncated: true,
+              reason: `CI workflow directory exceeded bounded enumeration cap (${MAX_FALLBACK_CI_WORKFLOW_ENTRIES} entries).`,
+              evidence: [
+                `.github/workflows exceeded bounded enumeration cap (${MAX_FALLBACK_CI_WORKFLOW_ENTRIES} entries).`,
+              ],
+            };
+          }
+          if (entry.isSymbolicLink() || !entry.isFile()) continue;
+          if (entry.name.endsWith('.yml') || entry.name.endsWith('.yaml')) {
+            workflowFiles += 1;
+          }
+        }
+      } catch {
+        /* ignore unreadable directory */
+      } finally {
+        try {
+          dirHandle?.closeSync();
+        } catch {
+          /* ignore */
+        }
       }
-    } catch {
-      /* ignore */
+      if (workflowFiles > 0) {
+        return {
+          status: 'detected',
+          evidence: [`.github/workflows (${workflowFiles} workflow file(s))`],
+        };
+      }
     }
   }
-  if (existsSync(join(repoPath, '.circleci'))) {
-    ev.push('.circleci/ present');
-    return { ok: true, evidence: ev };
+
+  const circleState = checkContainedNonSymlinkSync(join(canonicalRoot, '.circleci'), canonicalRoot, 'dir');
+  if (circleState === 'rejected') {
+    rejectedSymlink = true;
+  } else if (circleState === 'match') {
+    return { status: 'detected', evidence: ['.circleci/ present'] };
   }
-  for (const f of ['.gitlab-ci.yml', 'Jenkinsfile']) {
-    if (existsSync(join(repoPath, f))) {
-      ev.push(`${f} present`);
-      return { ok: true, evidence: ev };
+
+  for (const f of ['Jenkinsfile', 'azure-pipelines.yml']) {
+    const fileState = checkContainedNonSymlinkSync(join(canonicalRoot, f), canonicalRoot, 'file');
+    if (fileState === 'rejected') {
+      rejectedSymlink = true;
+    } else if (fileState === 'match') {
+      return { status: 'detected', evidence: [`${f} present`] };
     }
   }
-  return { ok: false, evidence: ['No GitHub Actions, CircleCI, GitLab CI, or Jenkinsfile detected at repo root'] };
+
+  if (rejectedSymlink) {
+    return {
+      status: 'unknown',
+      reason: 'Rejected symlinked CI configuration path outside canonical repository root.',
+      evidence: ['Skipped symlinked CI path outside canonical repository containment boundary.'],
+    };
+  }
+
+  return {
+    status: 'none',
+    evidence: ['No GitHub Actions, CircleCI, Azure Pipelines, or Jenkinsfile detected at repo root'],
+  };
 }
 
 function scoreLevel(overall: number): { level: number; label: string } {
@@ -96,11 +206,45 @@ export function computeAutomationMaturity(
 
   const routePaths = [...new Set(repo.routes.map((r) => r.path))];
   let coveredRoutes = 0;
-  for (const p of routePaths) {
-    const covered = repo.testFiles.some((tf) =>
-      tf.coveredPaths.some((c) => p === c || (c !== '/' && p.startsWith(c)))
-    );
-    if (covered) coveredRoutes++;
+  if (!isRepoTruncated && routePaths.length > 0 && repo.testFiles.length > 0) {
+    // Pre-index exact covered paths and unique non-root prefixes once in O(T * P)
+    // so route matching avoids O(R * T * P) Cartesian comparisons.
+    const exactCovered = new Set<string>();
+    const prefixCovered = new Set<string>();
+    for (const tf of repo.testFiles) {
+      for (const c of tf.coveredPaths) {
+        exactCovered.add(c);
+        if (c !== '/') prefixCovered.add(c);
+      }
+    }
+    const prefixList = [...prefixCovered];
+    const MAX_PREFIX_CHECKS = 500_000;
+    let prefixChecks = 0;
+    for (const p of routePaths) {
+      if (exactCovered.has(p)) {
+        coveredRoutes++;
+        continue;
+      }
+      // Fast slash-boundary prefix lookup via exactCovered / prefixCovered first (O(depth))
+      let matched = false;
+      for (let idx = p.indexOf('/', 1); idx !== -1; idx = p.indexOf('/', idx + 1)) {
+        if (prefixCovered.has(p.slice(0, idx))) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched && prefixChecks < MAX_PREFIX_CHECKS) {
+        for (const c of prefixList) {
+          prefixChecks++;
+          if (p.startsWith(c)) {
+            matched = true;
+            break;
+          }
+          if (prefixChecks >= MAX_PREFIX_CHECKS) break;
+        }
+      }
+      if (matched) coveredRoutes++;
+    }
   }
   let breadthScore = 0;
   let breadthApplicability: AutomationMaturityApplicability = 'applicable';
@@ -203,13 +347,21 @@ export function computeAutomationMaturity(
     ...(hygieneGuidance && { guidance: hygieneGuidance }),
   };
 
-  const ci = hasCiAtRoot(repo.repoPath);
+  const ci = repo.ciProbe ?? (isRepoTruncated ? { status: 'unknown' as const, truncated: true, reason: truncationReason, evidence: [truncationReason!] } : probeCiAtRootSafeSync(repo.repoPath));
+  const ciUnknown = isRepoTruncated || ci.status === 'unknown' || ci.truncated === true;
+  const ciDetected = !ciUnknown && ci.status === 'detected';
+  const ciReason = ciUnknown ? (ci.reason ?? truncationReason) : undefined;
   const ciDim: AutomationMaturityDimension = {
     dimension: 'ci-integration',
-    score: ci.ok ? 100 : 0,
+    score: ciDetected ? 100 : 0,
     weight: W_CI,
-    evidence: ci.evidence,
-    recommendations: ci.ok ? [] : ['Add a CI workflow that runs unit/E2E tests on every PR.'],
+    evidence: ciUnknown && truncationReason && !ci.evidence.includes(truncationReason)
+      ? [truncationReason, ...ci.evidence]
+      : ci.evidence,
+    recommendations:
+      ciUnknown || ciDetected ? [] : ['Add a CI workflow that runs unit/E2E tests on every PR.'],
+    applicability: ciUnknown ? 'unknown' : 'applicable',
+    ...(ciReason ? { reason: ciReason } : {}),
   };
 
   const authRe = /\/(login|auth|signin)(\/|$)/i;
@@ -316,7 +468,13 @@ export function computeAutomationMaturity(
     .slice(0, 8);
 
   const isAnyInventoryTruncated =
-    isRepoTruncated || apiCoverageResult?.dimension.applicability === 'unknown' && Boolean(apiCoverageResult?.dimension.reason?.includes('budget') || apiCoverageResult?.dimension.reason?.includes('truncated'));
+    isRepoTruncated ||
+    ci.truncated === true ||
+    (apiCoverageResult?.dimension.applicability === 'unknown' &&
+      Boolean(
+        apiCoverageResult?.dimension.reason?.includes('budget') ||
+          apiCoverageResult?.dimension.reason?.includes('truncated')
+      ));
   const mergedWarnings = [...new Set([...(repo.scanWarnings ?? [])])];
 
   return AutomationMaturitySchema.parse({

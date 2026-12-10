@@ -2,47 +2,111 @@ import {
   redactSecretsInText,
   sanitizeHeadersForRetention,
   sanitizeUrlForOutput,
+  sanitizeUrlPathname,
   type AnalyzeResult,
 } from '@qulib/core';
+
+function sanitizeLinkForMcpExport(link: string): string {
+  if (link.startsWith('/') && !link.startsWith('//')) {
+    const clean = link.split('?')[0]!.split('#')[0]!;
+    return sanitizeUrlPathname(clean);
+  }
+  return sanitizeUrlForOutput(link);
+}
+
+function sanitizeSemanticElementForMcpExport(
+  el: NonNullable<AnalyzeResult['routeInventory']['routes'][number]['semanticElements']>[number]
+) {
+  return {
+    ...el,
+    name: redactSecretsInText(el.name),
+    ...(el.testId ? { testId: redactSecretsInText(el.testId) } : {}),
+    ...(el.elemId ? { elemId: redactSecretsInText(el.elemId) } : {}),
+    ...(el.hrefPath ? { hrefPath: sanitizeUrlPathname(el.hrefPath) } : {}),
+  };
+}
 
 function sanitizeRouteForMcpExport(
   route: AnalyzeResult['routeInventory']['routes'][number]
 ): AnalyzeResult['routeInventory']['routes'][number] {
   const safeHeaders = sanitizeHeadersForRetention(route.headers);
-  const headersUnchanged =
-    route.headers === undefined ||
-    (safeHeaders !== undefined &&
-      Object.keys(route.headers).length === Object.keys(safeHeaders).length &&
-      Object.entries(route.headers).every(([k, v]) => safeHeaders[k] === v));
-  if (route.bodySnippet === undefined && headersUnchanged) {
-    return route;
-  }
   const { bodySnippet: _omittedBody, headers: _omittedHeaders, ...rest } = route;
   return {
     ...rest,
+    path: sanitizeUrlPathname(rest.path),
+    pageTitle: redactSecretsInText(rest.pageTitle),
+    links: rest.links.map(sanitizeLinkForMcpExport),
+    buttonLabels: rest.buttonLabels.map((b) => redactSecretsInText(b)),
     consoleErrors: rest.consoleErrors.map((e) => redactSecretsInText(e)),
+    brokenLinks: rest.brokenLinks.map((bl) => ({
+      ...bl,
+      url: sanitizeLinkForMcpExport(bl.url),
+      ...(bl.reason ? { reason: redactSecretsInText(bl.reason) } : {}),
+    })),
+    ...(rest.noOpControls
+      ? {
+          noOpControls: rest.noOpControls.map((n) => ({
+            ...n,
+            selector: redactSecretsInText(n.selector),
+            label: redactSecretsInText(n.label),
+          })),
+        }
+      : {}),
+    ...(rest.semanticElements
+      ? {
+          semanticElements: rest.semanticElements.map(sanitizeSemanticElementForMcpExport),
+        }
+      : {}),
+    ...(rest.layoutViolations
+      ? {
+          layoutViolations: rest.layoutViolations.map((lv) => ({
+            ...lv,
+            selector: redactSecretsInText(lv.selector),
+            detail: redactSecretsInText(lv.detail),
+          })),
+        }
+      : {}),
     ...(safeHeaders ? { headers: safeHeaders } : {}),
+  };
+}
+
+function sanitizeGapForMcpExport(
+  gap: AnalyzeResult['gaps'][number]
+): AnalyzeResult['gaps'][number] {
+  return {
+    ...gap,
+    path: sanitizeUrlPathname(gap.path),
+    reason: redactSecretsInText(gap.reason),
+    ...(gap.description !== undefined ? { description: redactSecretsInText(gap.description) } : {}),
+    ...(gap.recommendation !== undefined
+      ? { recommendation: redactSecretsInText(gap.recommendation) }
+      : {}),
   };
 }
 
 function sanitizeFullAnalyzeResultForMcp(result: AnalyzeResult): AnalyzeResult {
   const safeBaseUrl = sanitizeUrlForOutput(result.routeInventory.baseUrl);
   const nextRoutes = result.routeInventory.routes.map(sanitizeRouteForMcpExport);
-  const routesChanged = nextRoutes.some((r, idx) => r !== result.routeInventory.routes[idx]);
   const nextPublicPages = result.publicSurface
     ? result.publicSurface.pages.map(sanitizeRouteForMcpExport)
     : undefined;
-  const publicChanged =
-    result.publicSurface !== null &&
-    nextPublicPages !== undefined &&
-    nextPublicPages.some((p, idx) => p !== result.publicSurface!.pages[idx]);
-
-  if (safeBaseUrl === result.routeInventory.baseUrl && !routesChanged && !publicChanged) {
-    return result;
-  }
+  const nextGaps = result.gaps.map(sanitizeGapForMcpExport);
+  const nextAnalysisGaps = result.gapAnalysis.gaps.map(sanitizeGapForMcpExport);
+  const nextSemanticSnapshots = result.gapAnalysis.semanticSnapshots
+    ? result.gapAnalysis.semanticSnapshots.map((snap) => ({
+        path: sanitizeUrlPathname(snap.path),
+        elements: snap.elements.map(sanitizeSemanticElementForMcpExport),
+      }))
+    : undefined;
 
   return {
     ...result,
+    gaps: nextGaps,
+    gapAnalysis: {
+      ...result.gapAnalysis,
+      gaps: nextAnalysisGaps,
+      ...(nextSemanticSnapshots ? { semanticSnapshots: nextSemanticSnapshots } : {}),
+    },
     routeInventory: {
       ...result.routeInventory,
       baseUrl: safeBaseUrl,
@@ -53,6 +117,7 @@ function sanitizeFullAnalyzeResultForMcp(result: AnalyzeResult): AnalyzeResult {
           publicSurface: {
             ...result.publicSurface,
             pages: nextPublicPages,
+            gaps: result.publicSurface.gaps.map(sanitizeGapForMcpExport),
           },
         }
       : {}),
@@ -143,10 +208,10 @@ export function summarizeAnalyzeResult(result: AnalyzeResult, includeFullReport:
             },
     },
     topGaps: top.map((x) => ({
-      path: x.path,
+      path: sanitizeUrlPathname(x.path),
       category: x.category,
       severity: x.severity,
-      reason: x.reason,
+      reason: redactSecretsInText(x.reason),
     })),
     costIntelligenceSummary: costSummary,
     costIntelligence: ci ?? null,
@@ -155,7 +220,7 @@ export function summarizeAnalyzeResult(result: AnalyzeResult, includeFullReport:
       : nextDeterministicChecks(result.gaps, []),
     gapAnalysisPreview: {
       analyzedAt: g.analyzedAt,
-      gapsSample: g.gaps.slice(0, 8),
+      gapsSample: g.gaps.slice(0, 8).map(sanitizeGapForMcpExport),
       scenariosOmitted: g.scenarios.length,
       generatedTestsOmitted: g.generatedTests.length,
     },

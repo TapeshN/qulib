@@ -1,13 +1,10 @@
 import type { Gap } from '../../schemas/gap-analysis.schema.js';
 import type { StorageStateInvalidReason } from './detect.js';
+import { redactSecretsInText, sanitizeUrlForOutput } from '../../security/url-safety.js';
 
 function safeOriginAndPath(url: string): string {
-  try {
-    const u = new URL(url);
-    return `${u.origin}${u.pathname}`;
-  } catch {
-    return url;
-  }
+  const sanitized = sanitizeUrlForOutput(url);
+  return sanitized === '[redacted-non-url]' ? redactSecretsInText(url) : sanitized;
 }
 
 function safeHost(url: string): string {
@@ -53,7 +50,7 @@ export function buildStorageStateInvalidGap(input: {
     path: '/',
     severity: 'critical',
     category: 'coverage',
-    reason: `Authenticated scan could not continue because the provided storage state is invalid for ${host}. Reason: ${input.reasonCode} — ${input.reason}.`,
+    reason: `Authenticated scan could not continue because the provided storage state is invalid for ${host}. Reason: ${input.reasonCode} — ${redactSecretsInText(input.reason)}.`,
     description: `Storage state validation failed before crawling. The session was checked against ${host} and rejected with reason code "${input.reasonCode}".`,
     recommendation: recoveryByCode[input.reasonCode],
   };

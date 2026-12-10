@@ -18,7 +18,8 @@ import type { AnalyzeProgressSink } from './harness/progress-log.js';
 import type { TelemetrySink } from './telemetry/telemetry.interface.js';
 import { emitTelemetry, redactUrlForTelemetry } from './telemetry/emit.js';
 import { isNoEgressActive } from './llm/provider-registry.js';
-import { sanitizeUrlForOutput } from './security/url-safety.js';
+import { sanitizeUrlForOutput, sanitizeUrlPathname } from './security/url-safety.js';
+import { runWithSecretTaint } from './security/secret-taint.js';
 import { assertAllowedBrowserTargetUrl } from './security/network-policy.js';
 
 export type AnalyzeStatus = 'complete' | 'blocked' | 'partial';
@@ -63,7 +64,19 @@ function logScanEnd(progress: AnalyzeProgressSink | undefined, result: AnalyzeRe
 }
 
 export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult> {
-  await assertAllowedBrowserTargetUrl(options.url, options.config.networkPolicy, 'url');
+  return runWithSecretTaint(async () => {
+    await assertAllowedBrowserTargetUrl(options.url, options.config.networkPolicy, 'url');
+    // Register any credential-bearing path token from the entry URL into the scan taint set
+    try {
+      sanitizeUrlPathname(new URL(options.url).pathname);
+    } catch {
+      /* handled by assertAllowedBrowserTargetUrl */
+    }
+    return analyzeAppWithinTaintContext(options);
+  });
+}
+
+async function analyzeAppWithinTaintContext(options: AnalyzeOptions): Promise<AnalyzeResult> {
   const safeTargetUrl = sanitizeUrlForOutput(options.url);
   const writeArtifacts = options.writeArtifacts ?? false;
   const noEgress = isNoEgressActive(options.config.noEgress);

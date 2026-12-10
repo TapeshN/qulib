@@ -62,12 +62,16 @@ export const ProvenancePolicySchema = z.object({
 });
 export type ProvenancePolicy = z.infer<typeof ProvenancePolicySchema>;
 
+export const MAX_PROVENANCE_EVIDENCE_ITEMS = 100;
+export const MAX_PROVENANCE_CHANGE_TYPES = 20;
+export const MAX_PROVENANCE_INPUT_BYTES = 256 * 1024;
+
 export const ProvenanceInputSchema = z.object({
   subject: ConfidenceSubjectSchema,
-  evidence: z.array(EvidenceItemSchema),
+  evidence: z.array(EvidenceItemSchema).max(MAX_PROVENANCE_EVIDENCE_ITEMS),
   policy: ProvenancePolicySchema.optional(),
-  /** Optional change types present in this release — drives witness-coverage gaps. */
-  changeTypes: z.array(ChangeTypeSchema).optional(),
+  /** Optional change types present in this release — drives witness-coverage gaps (deduplicated). */
+  changeTypes: z.array(ChangeTypeSchema).max(MAX_PROVENANCE_CHANGE_TYPES).optional(),
 });
 export type ProvenanceInput = z.infer<typeof ProvenanceInputSchema>;
 

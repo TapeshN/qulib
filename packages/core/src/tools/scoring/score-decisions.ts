@@ -49,6 +49,10 @@ export interface ScoreDecisionsOptions {
   forks?: DecisionFork[];
   /** Optional cap on how many forks may invoke LLM refinement in a single call. */
   maxLlmForks?: number;
+  /** Optional host cap on judge max output tokens (clamped to <= JUDGE_MAX_OUTPUT_TOKENS). */
+  maxOutputTokens?: number;
+  /** Optional judge model override (defaults to BUG_REPORT_JUDGE_MODEL). */
+  llmModel?: string;
 }
 
 /**
@@ -373,11 +377,12 @@ function computeAggregate(scored: ScoredDecisionFork[]): DecisionScoreResult['ag
 async function scoreForkWithLlm(
   fork: DecisionFork,
   baseline: ScoredDecisionFork,
-  llm: Pick<LlmProvider, 'call' | 'model'>
+  llm: Pick<LlmProvider, 'call' | 'model'>,
+  maxOutputTokens: number
 ): Promise<ScoredDecisionFork> {
   const { system, user } = buildDecisionJudgePrompt(fork, baseline);
   try {
-    const res = await llm.call(user, JUDGE_MAX_OUTPUT_TOKENS, { temperature: 0, system });
+    const res = await llm.call(user, maxOutputTokens, { temperature: 0, system });
     const judged = parseDecisionJudgeResponse(res.text);
     return {
       fork_id: fork.fork_id,
@@ -414,15 +419,20 @@ export async function scoreDecisions(
     useLlm
       ? (options.llm ??
         createProvider({
-          llmModel: BUG_REPORT_JUDGE_MODEL,
+          llmModel: options.llmModel ?? BUG_REPORT_JUDGE_MODEL,
         }))
       : undefined;
+
+  const effectiveMaxOutputTokens =
+    options.maxOutputTokens !== undefined && Number.isFinite(options.maxOutputTokens)
+      ? Math.max(64, Math.min(JUDGE_MAX_OUTPUT_TOKENS, Math.floor(options.maxOutputTokens)))
+      : JUDGE_MAX_OUTPUT_TOKENS;
 
   const scored: ScoredDecisionFork[] = [];
   for (const fork of forks) {
     const baseline = scoreForkDeterministic(fork);
     if (llm) {
-      scored.push(await scoreForkWithLlm(fork, baseline, llm));
+      scored.push(await scoreForkWithLlm(fork, baseline, llm, effectiveMaxOutputTokens));
     } else {
       scored.push(baseline);
     }
