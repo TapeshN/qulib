@@ -9,28 +9,66 @@ import type { HarnessConfig } from '../../schemas/config.schema.js';
 // Deferred until there is empirical data from real scan runs to calibrate.
 
 const DEFAULT_SCORING_WEIGHTS = { critical: 25, high: 20, medium: 8, low: 3 } as const;
+const GLOBAL_REPEAT_DECAY = 0.25;
+const MAX_DECAYED_REPEATS_PER_RULE = 4;
+
+/**
+ * Extract a stable global defect key for defects that commonly repeat identically
+ * across every route via a shared layout/header/footer (e.g. a11y rule IDs).
+ * Returns null for route-specific categories so each route retains full penalty.
+ */
+function extractRecurringGlobalRuleKey(gap: Gap): string | null {
+  if (gap.category === 'a11y') {
+    const match = gap.reason.match(/^A11y violation\s+([^\s(]+)/i);
+    return `a11y:${(match?.[1] ?? gap.reason).toLowerCase()}:${gap.severity}`;
+  }
+  if (gap.category === 'prompt-leakage') {
+    return `prompt-leakage:${gap.severity}`;
+  }
+  return null;
+}
 
 export function computeQualityScoreFromGaps(
   gaps: Gap[],
   scoringWeights?: HarnessConfig['scoringWeights']
 ): number {
-  let critical = 0;
-  let high = 0;
-  let medium = 0;
-  let low = 0;
-  for (const g of gaps) {
-    if (g.severity === 'critical') critical++;
-    else if (g.severity === 'high') high++;
-    else if (g.severity === 'medium') medium++;
-    else low++;
-  }
   const w = {
     critical: scoringWeights?.critical ?? DEFAULT_SCORING_WEIGHTS.critical,
     high: scoringWeights?.high ?? DEFAULT_SCORING_WEIGHTS.high,
     medium: scoringWeights?.medium ?? DEFAULT_SCORING_WEIGHTS.medium,
     low: scoringWeights?.low ?? DEFAULT_SCORING_WEIGHTS.low,
   };
-  return Math.max(0, 100 - critical * w.critical - high * w.high - medium * w.medium - low * w.low);
+
+  const seenGlobalRuleCounts = new Map<string, number>();
+  let penalty = 0;
+
+  for (const g of gaps) {
+    const baseWeight =
+      g.severity === 'critical'
+        ? w.critical
+        : g.severity === 'high'
+          ? w.high
+          : g.severity === 'medium'
+            ? w.medium
+            : w.low;
+
+    const ruleKey = extractRecurringGlobalRuleKey(g);
+    if (!ruleKey) {
+      penalty += baseWeight;
+      continue;
+    }
+
+    const priorCount = seenGlobalRuleCounts.get(ruleKey) ?? 0;
+    seenGlobalRuleCounts.set(ruleKey, priorCount + 1);
+
+    if (priorCount === 0) {
+      penalty += baseWeight;
+    } else if (priorCount <= MAX_DECAYED_REPEATS_PER_RULE) {
+      penalty += baseWeight * GLOBAL_REPEAT_DECAY;
+    }
+  }
+
+  return Math.max(0, Math.round(100 - penalty));
 }
 
 export function computeCoverageScore(routes: RouteInventory): number | null {

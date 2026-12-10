@@ -8,7 +8,7 @@
  *
  * Extraction to @qulib/analyzer is appropriate when:
  *   1. A consumer needs repo analysis without URL crawling
- *   2. The module grows to include PRD/Jira/Confluence ingestion
+ *   2. The module grows to include PRD/issue-tracker/wiki ingestion
  *   3. A standalone CLI command `qulib analyze-repo` is needed
  *
  * Before extraction: ensure RepoAnalysis schema is re-exported from @qulib/analyzer
@@ -29,8 +29,14 @@ function toPosix(path: string): string {
 }
 
 function normalizeRoutePath(path: string): string {
-  const normalized = `/${path}`.replace(/\/+/g, '/').replace(/\/$/, '');
-  return normalized === '' ? '/' : normalized;
+  const segments = path
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    // Strip Next.js route groups `(marketing)` and parallel route slots `@modal`
+    .filter((s) => !(s.startsWith('(') && s.endsWith(')')) && !s.startsWith('@'));
+  if (segments.length === 0) return '/';
+  return `/${segments.join('/')}`;
 }
 
 function detectTestType(filePath: string, content: string): RepoAnalysis['testFiles'][number]['type'] {
@@ -56,35 +62,79 @@ function extractCoveredPaths(content: string): string[] {
 export async function scanRepo(repoPath: string): Promise<RepoAnalysis> {
   const routes: RepoAnalysis['routes'] = [];
 
-  const appRouterFiles = await glob(['app/**/page.tsx', 'app/**/page.ts'], {
-    cwd: repoPath,
-    onlyFiles: true,
-    absolute: true,
-    ignore: IGNORE_PATTERNS,
-  });
+  const appRouterFiles = await glob(
+    [
+      'app/**/page.{tsx,ts,jsx,js}',
+      'src/app/**/page.{tsx,ts,jsx,js}',
+      'apps/*/app/**/page.{tsx,ts,jsx,js}',
+      'apps/*/src/app/**/page.{tsx,ts,jsx,js}',
+    ],
+    {
+      cwd: repoPath,
+      onlyFiles: true,
+      absolute: true,
+      ignore: IGNORE_PATTERNS,
+    }
+  );
   for (const file of appRouterFiles) {
     const rel = toPosix(relative(repoPath, file));
-    const routeSegment = rel.replace(/^app\//, '').replace(/\/page\.tsx?$/, '');
+    const routeSegment = rel
+      .replace(/^(?:apps\/[^/]+\/)?(?:src\/)?app\/?/, '')
+      .replace(/(?:^|\/)page\.(?:tsx|ts|jsx|js)$/, '');
     const routePath = normalizeRoutePath(routeSegment);
     routes.push({ path: routePath, file: rel, method: 'GET' });
   }
 
-  const pagesRouterFiles = await glob(['pages/**/*.tsx', 'pages/**/*.ts'], {
-    cwd: repoPath,
-    onlyFiles: true,
-    absolute: true,
-    ignore: IGNORE_PATTERNS,
-  });
+  const pagesRouterFiles = await glob(
+    [
+      'pages/**/*.{tsx,ts,jsx,js}',
+      'src/pages/**/*.{tsx,ts,jsx,js}',
+      'apps/*/pages/**/*.{tsx,ts,jsx,js}',
+      'apps/*/src/pages/**/*.{tsx,ts,jsx,js}',
+    ],
+    {
+      cwd: repoPath,
+      onlyFiles: true,
+      absolute: true,
+      ignore: [...IGNORE_PATTERNS, '**/pages/api/**', '**/src/pages/api/**'],
+    }
+  );
   for (const file of pagesRouterFiles) {
     const rel = toPosix(relative(repoPath, file));
     const name = basename(rel);
     if (name.startsWith('_')) continue;
-    const routeSegment = rel.replace(/^pages\//, '').replace(/\.tsx?$/, '');
+    const routeSegment = rel
+      .replace(/^(?:apps\/[^/]+\/)?(?:src\/)?pages\//, '')
+      .replace(/\.(?:tsx|ts|jsx|js)$/, '');
     const routePath =
       routeSegment === 'index'
         ? '/'
         : normalizeRoutePath(routeSegment.replace(/\/index$/, ''));
     routes.push({ path: routePath, file: rel, method: 'GET' });
+  }
+
+  const svelteAndAstroFiles = await glob(
+    [
+      'src/routes/**/+page.svelte',
+      'apps/*/src/routes/**/+page.svelte',
+      'src/pages/**/*.astro',
+      'apps/*/src/pages/**/*.astro',
+    ],
+    {
+      cwd: repoPath,
+      onlyFiles: true,
+      absolute: true,
+      ignore: IGNORE_PATTERNS,
+    }
+  );
+  for (const file of svelteAndAstroFiles) {
+    const rel = toPosix(relative(repoPath, file));
+    const routeSegment = rel
+      .replace(/^(?:apps\/[^/]+\/)?src\/(?:routes|pages)\/?/, '')
+      .replace(/(?:^|\/)\+page\.svelte$/, '')
+      .replace(/\.astro$/, '')
+      .replace(/(?:^|\/)index$/, '');
+    routes.push({ path: normalizeRoutePath(routeSegment), file: rel, method: 'GET' });
   }
 
   const expressFiles = await glob(['src/**/*.ts', 'src/**/*.js'], {
@@ -158,7 +208,15 @@ export async function scanRepo(repoPath: string): Promise<RepoAnalysis> {
     const hasInteractive = content.includes('<button') || content.includes('<input') || content.includes('<a ');
     if (hasInteractive) {
       interactiveTsxFilesScanned += 1;
-      if (!content.includes('data-testid')) {
+      const hasResilientSelectorHook =
+        content.includes('data-testid') ||
+        content.includes('data-cy') ||
+        content.includes('data-test') ||
+        content.includes('aria-label') ||
+        content.includes('aria-labelledby') ||
+        /\brole\s*=/.test(content) ||
+        /\bhtmlFor\s*=/.test(content);
+      if (!hasResilientSelectorHook) {
         missingTestIds.push(rel);
       }
     }

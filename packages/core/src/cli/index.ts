@@ -204,6 +204,10 @@ async function runAnalyze(options: {
   usernameSelector?: string;
   passwordSelector?: string;
   submitSelector?: string;
+  noEgress?: boolean;
+  llmProvider?: 'anthropic' | 'ollama';
+  llmModel?: string;
+  llmBaseUrl?: string;
 }): Promise<void> {
   if (options.ephemeral && options.agentSummary) {
     throw new Error('Use either --agent-summary or --ephemeral, not both — pick one stdout output mode.');
@@ -214,7 +218,14 @@ async function runAnalyze(options: {
   // no longer sets a default on the flag so we can distinguish the two cases).
   const configFileExplicit = options.configFile !== undefined;
   const baseConfig = await loadConfigFile(options.configFile ?? 'qulib.config.ts', configFileExplicit);
-  const config = mergeAuthFromCli(baseConfig, options);
+  const authMerged = mergeAuthFromCli(baseConfig, options);
+  const config: HarnessConfig = {
+    ...authMerged,
+    ...(options.noEgress ? { noEgress: true } : {}),
+    ...(options.llmProvider ? { llmProvider: options.llmProvider } : {}),
+    ...(options.llmModel ? { llmModel: options.llmModel } : {}),
+    ...(options.llmBaseUrl ? { llmBaseUrl: options.llmBaseUrl } : {}),
+  };
   const ephemeral = options.ephemeral ?? false;
   const agentSummary = options.agentSummary ?? false;
   const writeArtifacts = !ephemeral && !agentSummary;
@@ -342,6 +353,10 @@ program
   .option('--username-selector <sel>', 'Selector for username field')
   .option('--password-selector <sel>', 'Selector for password field')
   .option('--submit-selector <sel>', 'Selector for submit control')
+  .option('--no-egress', 'Enforce local-only execution (blocks cloud LLM calls and non-loopback LLM endpoints)')
+  .option('--llm-provider <provider>', 'LLM provider for scenario generation (anthropic | ollama)')
+  .option('--llm-model <model>', 'Override LLM model identifier (e.g. qwen3.5:9b)')
+  .option('--llm-base-url <url>', 'Loopback base URL for local Ollama provider (default http://127.0.0.1:11434)')
   .action(async (options) => {
     const authFormLogin = Boolean(options.authFormLogin);
     const loginUrl = options.loginUrl as string | undefined;
@@ -351,6 +366,11 @@ program
     if (authFormLogin && loginUrl === undefined) {
       throw new Error('--auth-form-login requires --login-url');
     }
+    if (options.llmProvider && options.llmProvider !== 'anthropic' && options.llmProvider !== 'ollama') {
+      throw new Error(`--llm-provider must be 'anthropic' or 'ollama' (got "${String(options.llmProvider)}")`);
+    }
+    // Note: Commander parses `--no-egress` as `options.egress === false` unless registered separately.
+    const noEgressFlag = options.egress === false || options.noEgress === true;
     await runAnalyze({
       url: options.url,
       repo: options.repo,
@@ -366,6 +386,10 @@ program
       usernameSelector: options.usernameSelector,
       passwordSelector: options.passwordSelector,
       submitSelector: options.submitSelector,
+      noEgress: noEgressFlag,
+      llmProvider: options.llmProvider as 'anthropic' | 'ollama' | undefined,
+      llmModel: options.llmModel as string | undefined,
+      llmBaseUrl: options.llmBaseUrl as string | undefined,
     });
   });
 

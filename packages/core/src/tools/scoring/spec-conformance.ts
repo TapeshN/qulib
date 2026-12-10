@@ -12,7 +12,7 @@
  * delimiter-neutralizer before they enter the prompt.
  */
 
-import { createProvider } from '../../llm/provider-registry.js';
+import { createProvider, isNoEgressActive } from '../../llm/provider-registry.js';
 import type { LlmProvider } from '../../llm/provider.interface.js';
 import {
   SpecValidationInputSchema,
@@ -31,14 +31,34 @@ export interface ValidateSpecConformanceOptions {
   llm?: Pick<LlmProvider, 'call' | 'model'>;
   /** Force deterministic fallback even when ANTHROPIC_API_KEY is set. */
   forceDeterministic?: boolean;
+  /** Optional LLM provider ('anthropic' | 'ollama'). */
+  llmProvider?: 'anthropic' | 'ollama';
+  /** Optional LLM model override (e.g. 'qwen3.5:9b'). */
+  llmModel?: string;
+  /** Optional loopback base URL for Ollama. */
+  llmBaseUrl?: string;
+  /** Enforce local-only execution (blocks cloud LLM calls). */
+  noEgress?: boolean;
 }
 
 const DETERMINISTIC_RATIONALE =
-  'spec conformance requires the LLM judge; set ANTHROPIC_API_KEY and pass enableLlmJudge to grade.';
+  'spec conformance requires the LLM judge; set ANTHROPIC_API_KEY (or --llm-provider ollama) and pass enableLlmJudge to grade.';
 
-function judgeConfigured(input: SpecValidationInput, forceDeterministic?: boolean): boolean {
-  if (forceDeterministic) return false;
+function judgeConfigured(
+  input: SpecValidationInput,
+  options: ValidateSpecConformanceOptions
+): boolean {
+  if (options.forceDeterministic) return false;
   if (input.enableLlmJudge !== true) return false;
+  if (options.llm) return true;
+  const provider = options.llmProvider ?? 'anthropic';
+  const noEgress = isNoEgressActive(options.noEgress);
+  if (noEgress && provider !== 'ollama') {
+    return false;
+  }
+  if (provider === 'ollama') {
+    return true;
+  }
   const key = process.env.ANTHROPIC_API_KEY?.trim();
   return Boolean(key);
 }
@@ -179,7 +199,7 @@ export async function validateSpecConformance(
 ): Promise<SpecConformanceResult> {
   const parsed = SpecValidationInputSchema.parse(input);
 
-  if (!judgeConfigured(parsed, options.forceDeterministic)) {
+  if (!judgeConfigured(parsed, options)) {
     // Deterministic / no-key path: honest unknown for every requirement.
     const requirements: RequirementVerdict[] = parsed.requirements.map((req) => ({
       id: req.id,
@@ -199,10 +219,14 @@ export async function validateSpecConformance(
     });
   }
 
+  const provider = options.llmProvider ?? 'anthropic';
   const llm =
     options.llm ??
     createProvider({
-      llmModel: BUG_REPORT_JUDGE_MODEL,
+      llmProvider: provider,
+      llmModel: options.llmModel ?? (provider === 'anthropic' ? BUG_REPORT_JUDGE_MODEL : undefined),
+      llmBaseUrl: options.llmBaseUrl,
+      noEgress: options.noEgress,
     });
 
   const observedSummary = parsed.observed.summary;

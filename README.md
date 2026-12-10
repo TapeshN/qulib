@@ -40,7 +40,7 @@ On npm: **`@qulib/core`** (engine + CLI `qulib`) and **`@qulib/mcp`** (MCP serve
 
 ## Open-core — what's MIT, what's hosted
 
-Qulib is **genuinely open**, not a teaser. `@qulib/core` and `@qulib/mcp` are MIT-licensed, run **locally**, and need **no Qulib account** — bring your own `ANTHROPIC_API_KEY` for the optional LLM paths and every tool works. The verdict engine, the schemas, the deterministic collectors, the judge harness, and the MCP server are all here, complete, with **nothing gated behind a paywall and no crippled code paths**.
+Qulib is **genuinely open**, not a teaser. `@qulib/core` and `@qulib/mcp` are MIT-licensed, run **locally**, and need **no Qulib account** — bring your own `ANTHROPIC_API_KEY` or run **100% locally with `--no-egress --llm-provider ollama`** (e.g. `qwen3.5:9b` on loopback) and every tool works. Local `stdio` runs of `@qulib/mcp` unlock all OSS tools out of the box (tier entitlements in `entitlements.ts` activate only in hosted multi-tenant gateway mode via `QULIB_HOSTED_MODE=1` or explicit `TAP_TIER`).
 
 What is **not** in this repo, by design, is the part you can't meaningfully open-source: the **calibrated benchmark packs** (continuously-tuned weights and rubrics), the **cross-project signal** that sharpens the judges over time, and the **hosted service** (managed runs, history, team, CI-gate-as-a-service). The open tool ships an honest **baseline** rubric — useful standalone and clearly labelled as baseline; the hosted tier is the calibrated, networked upgrade. **We gate on data and service, never on crippled code.**
 
@@ -97,16 +97,18 @@ npx @qulib/core confidence --url "$DEPLOY_URL" --repo . --fail-on hold --min-sco
 - `--min-score <n>` exits non-zero when the 0–100 confidence score is below `n` (a `null` score — nothing evaluable — always fails).
 - Combine with `--json` to capture the full report on stdout while the gate line goes to stderr. This is the "should we ship?" question wired straight into your pipeline.
 
-**Analyze (full gap report):**
+**Analyze (full gap report — cloud, deterministic, or 100% local no-egress Ollama):**
 
 ```bash
 npx @qulib/core analyze --url https://example.com
+# Strict local no-egress mode with loopback Ollama:
+npx @qulib/core analyze --url https://example.com --no-egress --llm-provider ollama --llm-model qwen3.5:9b --ephemeral
 ```
 
-**Scaffold a test suite:**
+**Scaffold a test suite (with hardened E2E recipes: `auth,a11y,nav,seed,forms,rbac,api-health`):**
 
 ```bash
-npx @qulib/core scaffold --url https://example.com --framework cypress-e2e
+npx @qulib/core scaffold --url https://example.com --framework playwright --recipes auth,a11y,nav,forms,rbac,api-health
 ```
 
 **Score automation maturity (repo only, no URL needed):**
@@ -231,7 +233,7 @@ The agent will call **`qulib_score_confidence`** for the fused release verdict, 
 | `qulib_scaffold_tests` | Ready-to-run Cypress spec + config, generated from a live crawl. |
 | **`qulib_diff`** | Structured diff between two analyze outputs — added findings, resolved findings, severity changes, and a confidence delta. |
 | **`qulib_detect_prompt_leakage`** | Scan a page surface for signals that AI system prompts or agent instructions are inadvertently exposed publicly. |
-| **`qulib_score_bug_report`** | LLM-as-judge of a learner bug report against a planted-bug target — matched verdict, rubric (coverage/severity/repro/evidence), and feedback. Falls back to deterministic scoring without `ANTHROPIC_API_KEY`. |
+| **`qulib_score_bug_report`** *(opt-in: `QULIB_ENABLE_EVAL_TOOLS=1`)* | LLM-as-judge of a learner bug report against a planted-bug target — matched verdict, rubric (coverage/severity/repro/evidence), and feedback. Falls back to deterministic scoring without `ANTHROPIC_API_KEY`. |
 | **`qulib_score_decisions`** | Pivotal-decision evaluation — scores senior-correctness at agent decision forks from a JSONL file. Deterministic by default; optional LLM refinement. |
 | **`qulib_validate_spec`** | Spec-grounded conformance — grades whether the observed app behavior conforms to a supplied spec (PRD / requirements). Returns per-requirement verdicts (yes/no/unknown) + a fused verdict (conforms/partial/violates/insufficient-evidence). LLM judge optional; honest unknown without it. |
 | `qulib_explore_auth` | All sign-in paths (OAuth, SSO, forms, magic link) and what to collect before scanning. |

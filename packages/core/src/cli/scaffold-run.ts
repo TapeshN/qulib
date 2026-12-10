@@ -290,7 +290,7 @@ export function registerScaffoldCommand(program: Command): void {
     .option('--json', 'Do not write to disk — print the full scaffold result as JSON on stdout (use for MCP/CI)', false)
     .option(
       '--recipes <ids>',
-      'Comma-separated recipe ids to append proven test patterns: auth,a11y,nav,seed (e.g. --recipes auth,a11y)'
+      'Comma-separated recipe ids to append proven test patterns: auth,a11y,nav,seed,forms,rbac,api-health (e.g. --recipes auth,a11y,rbac)'
     )
     .option(
       '--validate-specs',
@@ -329,7 +329,9 @@ export function registerScaffoldCommand(program: Command): void {
           const parsed = ids.map((id) => RecipeIdSchema.safeParse(id));
           const invalid = parsed.map((p, i) => (!p.success ? ids[i] : null)).filter(Boolean);
           if (invalid.length > 0) {
-            throw new Error(`Invalid --recipes value(s): ${invalid.join(', ')}. Supported: auth, a11y, nav, seed.`);
+            throw new Error(
+              `Invalid --recipes value(s): ${invalid.join(', ')}. Supported: auth, a11y, nav, seed, forms, rbac, api-health.`
+            );
           }
           recipes = parsed.map((p) => (p.success ? p.data : null)).filter(Boolean) as RecipeId[];
         }

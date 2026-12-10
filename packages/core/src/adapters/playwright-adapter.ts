@@ -71,17 +71,65 @@ function renderStep(step: TestStep): string {
  */
 function renderRecipeStep(step: TestStep, scenario: NeutralScenario): string | null {
   const tags = scenario.tags ?? [];
+  const isRecipe = tags.some((tag) => tag.startsWith('recipe-'));
+  if (!isRecipe) return null;
+
+  const t = step.target != null ? JSON.stringify(step.target) : null;
+  const v = step.value != null ? JSON.stringify(step.value) : null;
+  const isMultiSelector = Boolean(step.target && step.target.includes(','));
+
   // a11y recipe: title assertion — page.title() instead of page.locator('title')
   if (tags.includes('recipe-a11y') && step.action === 'assert-text' && step.target === 'title') {
     return `    expect(await page.title()).not.toBe('');`;
   }
-  // a11y recipe: nav count using Playwright count()
-  if (tags.includes('recipe-a11y') && step.action === 'assert-count') {
-    const t = step.target != null ? JSON.stringify(step.target) : null;
-    if (t) {
-      return `    expect(await page.locator(${t}).count()).toBeGreaterThanOrEqual(${parseInt(step.value ?? '1', 10)});`;
+
+  // Exact zero-count guard vs >= N
+  if (step.action === 'assert-count' && t) {
+    const expectedCount = parseInt(step.value ?? '1', 10);
+    if (expectedCount === 0) {
+      return `    await expect(page.locator(${t})).toHaveCount(0);`;
+    }
+    if (tags.includes('recipe-a11y')) {
+      return `    expect(await page.locator(${t}).count()).toBeGreaterThanOrEqual(${expectedCount});`;
     }
   }
+
+  // nav recipe: real browser history back traversal + pathname check
+  if (tags.includes('recipe-nav') && step.action === 'wait' && step.target === 'history:back') {
+    const expectedRoot = step.value ?? '/';
+    return `    await page.goBack();\n    expect(new URL(page.url()).pathname).toBe(${JSON.stringify(expectedRoot)});`;
+  }
+
+  // seed / rbac / api-health: method-aware and status-aware request assertions
+  if (step.action === 'api-call') {
+    const urlLit = JSON.stringify(step.target ?? '/');
+    if (step.value === 'POST') {
+      return `    expect([200, 201, 204]).toContain((await page.request.post(${urlLit})).status());`;
+    }
+    if (step.value === 'EXPECT_AUTH_DENIED') {
+      return `    expect([401, 403, 404]).toContain((await page.request.get(${urlLit})).status());`;
+    }
+    if (step.value === 'EXPECT_NO_5XX') {
+      return `    expect((await page.request.get(${urlLit})).status()).toBeLessThan(500);`;
+    }
+  }
+
+  // Playwright strict mode fails if a comma-separated fallback chain resolves to >1 element; scope with .first()
+  if (isMultiSelector && t) {
+    if (step.action === 'click') {
+      return `    await page.locator(${t}).first().click();`;
+    }
+    if (step.action === 'type' && v) {
+      return `    await page.locator(${t}).first().fill(${v});`;
+    }
+    if (step.action === 'key-press' && v) {
+      return `    await page.locator(${t}).first().press(${v});`;
+    }
+    if (step.action === 'assert-visible') {
+      return `    await expect(page.locator(${t}).first()).toBeVisible();`;
+    }
+  }
+
   return null;
 }
 

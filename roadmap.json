@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
-  "lastUpdated": "2026-06-22",
+  "lastUpdated": "2026-12-10",
   "positioning": "Release confidence for deployed web apps — the one question: should this ship?",
   "version": {
-    "current": "0.10.0",
-    "published": "0.10.0",
+    "current": "0.14.1",
+    "published": "0.14.1",
     "target": "1.0.0"
   },
   "direction": {
@@ -81,6 +81,20 @@
       "summary": "Release-confidence output and provenance replay trace are available programmatically; delivery traffic, inbox, and audit sinks are planned.",
       "tools": [],
       "shippedIn": "0.9.0"
+    },
+    {
+      "id": "local-no-egress-ollama",
+      "title": "Strict no-egress mode and loopback Ollama provider",
+      "summary": "Local-only --no-egress execution floor and loopback Ollama LLM provider (qwen3.5:9b default) for privacy-sensitive deployments and spec conformance grading.",
+      "tools": ["qulib_analyze_app", "qulib_validate_spec"],
+      "shippedIn": "0.15.0"
+    },
+    {
+      "id": "hardened-recipe-catalog",
+      "title": "Hardened E2E recipe catalog (7 domain-neutral recipes)",
+      "summary": "Resilient selector fallback chains and real HTTP/history assertions across auth, a11y, nav, seed, forms, rbac, and api-health for Cypress and Playwright.",
+      "tools": ["qulib_scaffold_tests"],
+      "shippedIn": "0.15.0"
     }
   ],
   "planned": [

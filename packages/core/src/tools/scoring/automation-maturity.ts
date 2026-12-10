@@ -97,22 +97,37 @@ export function computeAutomationMaturity(
     );
     if (covered) coveredRoutes++;
   }
-  const breadthScore =
-    routePaths.length === 0 ? 100 : Math.round((100 * coveredRoutes) / routePaths.length);
+  let breadthScore = 0;
+  let breadthApplicability: AutomationMaturityApplicability = 'applicable';
+  let breadthReason: string | undefined;
+  let breadthGuidance: string | undefined;
+  const breadthEvidence: string[] = [];
+
+  if (routePaths.length === 0) {
+    breadthApplicability = 'unknown';
+    breadthReason = 'No static routes inferred from repo layout — cannot compute route coverage breadth honestly.';
+    breadthGuidance =
+      'Run qulib with --url against a deployed instance or use a supported router layout so route coverage breadth can be measured.';
+    breadthEvidence.push(breadthReason);
+  } else {
+    breadthScore = Math.round((100 * coveredRoutes) / routePaths.length);
+    breadthEvidence.push(
+      `${coveredRoutes}/${routePaths.length} inferred routes appear in at least one test coveredPaths`
+    );
+  }
+
   const breadthDim: AutomationMaturityDimension = {
     dimension: 'test-coverage-breadth',
     score: breadthScore,
     weight: W_TEST_BREADTH,
-    evidence:
-      routePaths.length === 0
-        ? ['No static routes inferred from repo layout']
-        : [
-            `${coveredRoutes}/${routePaths.length} inferred routes appear in at least one test coveredPaths`,
-          ],
+    evidence: breadthEvidence,
     recommendations:
-      breadthScore >= 80
-        ? []
-        : ['Add route-level smoke tests that assert critical paths referenced in production URLs.'],
+      breadthApplicability === 'applicable' && breadthScore < 80
+        ? ['Add route-level smoke tests that assert critical paths referenced in production URLs.']
+        : [],
+    applicability: breadthApplicability,
+    ...(breadthReason && { reason: breadthReason }),
+    ...(breadthGuidance && { guidance: breadthGuidance }),
   };
 
   const types = new Set(repo.testFiles.map((t) => t.type));

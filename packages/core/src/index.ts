@@ -69,7 +69,16 @@ export type { ValidateSpecConformanceOptions } from './tools/scoring/spec-confor
 export type { ApiCoverageResult, ApiEndpointCoverage } from './tools/scoring/api-coverage.js';
 export { scaffoldTests } from './scaffold-tests.js';
 export type { ScaffoldOptions, ScaffoldResult, ProjectConfig } from './scaffold-tests.js';
-export { expandRecipes, buildAuthScenarios, buildA11yScenarios, buildNavScenarios, buildSeedScenarios } from './recipes/index.js';
+export {
+  expandRecipes,
+  buildAuthScenarios,
+  buildA11yScenarios,
+  buildNavScenarios,
+  buildSeedScenarios,
+  buildFormsScenarios,
+  buildRbacScenarios,
+  buildApiHealthScenarios,
+} from './recipes/index.js';
 export {
   importRecorderFlow,
   isRecorderFlow,
@@ -105,7 +114,15 @@ export {
 } from './schemas/journey-health.schema.js';
 export { NeutralScenarioSchema } from './schemas/gap-analysis.schema.js';
 export type { NeutralScenario, TestStep } from './schemas/gap-analysis.schema.js';
-export { createProvider } from './llm/provider-registry.js';
+export { createProvider, isNoEgressActive } from './llm/provider-registry.js';
+export {
+  OllamaProvider,
+  DEFAULT_OLLAMA_BASE_URL,
+  DEFAULT_OLLAMA_MODEL,
+  isLoopbackUrl,
+  assertLoopbackBaseUrl,
+} from './llm/providers/ollama.js';
+export type { OllamaProviderOptions } from './llm/providers/ollama.js';
 export { resolveMaxOutputTokensPerLlmCall } from './schemas/config.schema.js';
 export { resolveScanStateBaseDir, resolveReportDir } from './harness/state-manager.js';
 export type { AnalyzeOptions, AnalyzeResult, AnalyzeStatus } from './analyze.js';

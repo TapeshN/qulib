@@ -69,8 +69,13 @@ export const HarnessConfigSchema = z.object({
     ),
   defaultAdapter: z.enum(['playwright', 'cypress-e2e', 'cypress-component', 'api', 'accessibility']).default('playwright'),
   adapters: z.array(z.enum(['playwright', 'cypress-e2e', 'cypress-component', 'api', 'accessibility'])).default(['playwright']),
-  llmProvider: z.enum(['anthropic']).optional(),
+  llmProvider: z.enum(['anthropic', 'ollama']).optional(),
   llmModel: z.string().optional(),
+  llmBaseUrl: z.string().url().optional(),
+  noEgress: z
+    .boolean()
+    .optional()
+    .describe('When true, forbids cloud LLM egress and non-loopback LLM endpoints; enforces local-only execution.'),
   outputDir: z.string().optional(),
   scoringWeights: z
     .object({

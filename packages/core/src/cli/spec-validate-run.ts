@@ -185,7 +185,11 @@ export function registerSpecValidateCommand(program: Command): void {
     .option('--url <url>', 'URL of the deployed app to analyze (runs analyzeApp internally)')
     .option('--report <file>', 'Path to an existing qulib analyze report.json to use as observed summary')
     .option('--json', 'Emit the full SpecConformanceResult as JSON to stdout', false)
-    .option('--enable-llm-judge', 'Enable the LLM judge (requires ANTHROPIC_API_KEY)', false)
+    .option('--enable-llm-judge', 'Enable the LLM judge (requires ANTHROPIC_API_KEY or --llm-provider ollama)', false)
+    .option('--no-egress', 'Enforce local-only execution (blocks cloud LLM calls; pair with --llm-provider ollama)')
+    .option('--llm-provider <provider>', 'LLM provider for judge grading (anthropic | ollama)')
+    .option('--llm-model <model>', 'Override LLM judge model identifier (e.g. qwen3.5:9b)')
+    .option('--llm-base-url <url>', 'Loopback base URL for local Ollama judge (default http://127.0.0.1:11434)')
     .option(
       '--fail-on-violation',
       'Exit code 1 when verdict is "violates" or "partial". ' +
@@ -199,6 +203,11 @@ export function registerSpecValidateCommand(program: Command): void {
         report?: string;
         json: boolean;
         enableLlmJudge: boolean;
+        egress?: boolean;
+        noEgress?: boolean;
+        llmProvider?: string;
+        llmModel?: string;
+        llmBaseUrl?: string;
         failOnViolation: boolean;
       }) => {
         if (!options.url && !options.report) {
@@ -207,6 +216,10 @@ export function registerSpecValidateCommand(program: Command): void {
         if (options.url && options.report) {
           throw new Error('qulib validate requires exactly one of --url or --report, not both.');
         }
+        if (options.llmProvider && options.llmProvider !== 'anthropic' && options.llmProvider !== 'ollama') {
+          throw new Error(`--llm-provider must be 'anthropic' or 'ollama' (got "${options.llmProvider}")`);
+        }
+        const noEgressFlag = options.egress === false || options.noEgress === true;
 
         // Validate + read spec file.
         const specAbs = await validateSpecPath(options.spec);
@@ -233,15 +246,22 @@ export function registerSpecValidateCommand(program: Command): void {
             observed: { url: options.url, summary: observedSummary },
             enableLlmJudge: options.enableLlmJudge,
           },
-          {}
+          {
+            llmProvider: options.llmProvider as 'anthropic' | 'ollama' | undefined,
+            llmModel: options.llmModel,
+            llmBaseUrl: options.llmBaseUrl,
+            noEgress: noEgressFlag,
+          }
         );
 
         // Honest fallback note: warn (stderr → JSON-safe) iff the LLM judge was
-        // requested with a key present but every requirement came back deterministic.
+        // requested with a key/provider present but every requirement came back deterministic.
         const llmFellBack =
           result.requirements.length > 0 &&
           result.requirements.every((r) => r.scoringPath === 'deterministic-fallback');
-        noteLlmFallback(Boolean(options.enableLlmJudge) && anthropicKeyPresent(), llmFellBack);
+        const providerConfigured =
+          options.llmProvider === 'ollama' ? true : !noEgressFlag && anthropicKeyPresent();
+        noteLlmFallback(Boolean(options.enableLlmJudge) && providerConfigured, llmFellBack);
 
         if (options.json) {
           console.log(JSON.stringify(result, null, 2));

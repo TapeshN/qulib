@@ -1,6 +1,6 @@
 /**
- * Journey suite health-score artifact — the JSON shape TapQuality (and the
- * `qulib journey-health` CLI) emit after parsing a Cypress run results file.
+ * Journey suite health-score artifact — the JSON shape the
+ * `qulib journey-health` CLI emits after parsing a Cypress run results file.
  *
  * Additive schema only. Pure scoring lives in
  * `tools/scoring/journey-health-score.ts`.

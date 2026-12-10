@@ -4,6 +4,7 @@ import type { LlmUsageRecord } from '../schemas/cost-intelligence.schema.js';
 import { StateManager } from '../harness/state-manager.js';
 import { logDecision } from '../harness/decision-logger.js';
 import { callLLM, generateScenariosFromTemplate } from '../llm/provider.js';
+import { isNoEgressActive } from '../llm/provider-registry.js';
 import { buildGapPrompt } from '../llm/context-builder.js';
 import { assembleCostIntelligence } from '../llm/cost-intelligence.js';
 import { hashForCostIntelligence } from '../llm/content-hash.js';
@@ -34,6 +35,9 @@ export async function finalizeGapAnalysisFromDraft(
   const llmRecords: LlmUsageRecord[] = [];
   const maxOut = resolveMaxOutputTokensPerLlmCall(config);
 
+  const noEgress = isNoEgressActive(config.noEgress);
+  const providerKind = config.llmProvider ?? 'anthropic';
+
   if (!config.enableLlmScenarios) {
     await logDecision(
       {
@@ -55,7 +59,28 @@ export async function finalizeGapAnalysisFromDraft(
       dataQuality: 'none',
       notes: 'No LLM call: enableLlmScenarios is false in harness config.',
     });
-  } else if (!process.env.ANTHROPIC_API_KEY) {
+  } else if (noEgress && providerKind !== 'ollama') {
+    await logDecision(
+      {
+        timestamp: new Date().toISOString(),
+        phase: 'think',
+        decision: 'llm-scenarios-skipped-no-egress',
+        reason: 'Skipped cloud LLM scenario generation because noEgress is active without loopback ollama provider',
+      },
+      logOpts
+    );
+    generatedScenarios = generateScenariosFromTemplate(partialAnalysis.gaps);
+    llmRecords.push({
+      provider: 'none',
+      model: 'none',
+      inputTokens: 0,
+      outputTokens: 0,
+      operationType: 'scenario-generation',
+      timestamp: new Date().toISOString(),
+      dataQuality: 'none',
+      notes: 'No LLM call: noEgress active; cloud provider suppressed in favor of deterministic template scenarios.',
+    });
+  } else if (providerKind === 'anthropic' && !process.env.ANTHROPIC_API_KEY) {
     await logDecision(
       {
         timestamp: new Date().toISOString(),
@@ -83,7 +108,9 @@ export async function finalizeGapAnalysisFromDraft(
       const llmResult = await callLLM(prompt, maxOut, {
         llmProvider: config.llmProvider,
         llmModel: config.llmModel,
-        telemetry: artifacts.telemetry,
+        llmBaseUrl: config.llmBaseUrl,
+        noEgress: config.noEgress,
+        telemetry: noEgress ? undefined : artifacts.telemetry,
         telemetrySessionId: artifacts.telemetrySessionId,
       });
       const resultHash = hashForCostIntelligence(llmResult.text);

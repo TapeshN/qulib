@@ -29,6 +29,8 @@ export interface ConfidenceOptions {
   url?: string;
   repo?: string;
   json?: boolean;
+  noEgress?: boolean;
+  authStorageState?: string;
 }
 
 /** Verdict severity, best (0) → worst (3). Used by the CI gate. */
@@ -194,6 +196,10 @@ export async function runConfidence(
       explorer: 'playwright',
       defaultAdapter: 'playwright',
       adapters: ['playwright'],
+      ...(options.noEgress ? { noEgress: true } : {}),
+      ...(options.authStorageState
+        ? { auth: { type: 'storage-state' as const, path: options.authStorageState } }
+        : {}),
     };
     analyzeResult = await analyzeApp({
       url: options.url,
@@ -245,6 +251,8 @@ export function registerConfidenceCommand(program: Command): void {
     )
     .option('--url <url>', 'URL of the deployed app to analyze')
     .option('--repo <path>', 'Path to the local repository to score')
+    .option('--auth-storage-state <path>', 'Path to Playwright storage-state JSON for authenticated scans')
+    .option('--no-egress', 'Enforce local-only execution (blocks cloud LLM calls and external telemetry)')
     .option('--json', 'Emit the full ReleaseConfidence object as JSON to stdout', false)
     .option(
       '--fail-on <verdict>',
@@ -256,10 +264,22 @@ export function registerConfidenceCommand(program: Command): void {
       (v) => parseInt(v, 10)
     )
     .action(
-      async (options: { url?: string; repo?: string; json?: boolean; failOn?: string; minScore?: number }) => {
+      async (options: {
+        url?: string;
+        repo?: string;
+        authStorageState?: string;
+        egress?: boolean;
+        noEgress?: boolean;
+        json?: boolean;
+        failOn?: string;
+        minScore?: number;
+      }) => {
+        const noEgressFlag = options.egress === false || options.noEgress === true;
         const rc = await runConfidence({
           url: options.url,
           repo: options.repo,
+          authStorageState: options.authStorageState,
+          noEgress: noEgressFlag,
           json: Boolean(options.json),
         });
 

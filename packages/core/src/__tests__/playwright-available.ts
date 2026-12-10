@@ -20,15 +20,14 @@
  *   if (!chromiumAvailable) { t.skip(); return; }
  */
 
-import { chromium } from '@playwright/test';
-import { existsSync } from 'node:fs';
+import { resolveChromiumExecutablePath } from '../tools/explorers/browser.js';
 
 /**
  * True when a Playwright Chromium browser binary is present on disk AND the
  * caller has not set PLAYWRIGHT_SKIP=1.
  */
 export const chromiumAvailable: boolean =
-  !process.env['PLAYWRIGHT_SKIP'] && existsSync(chromium.executablePath());
+  !process.env['PLAYWRIGHT_SKIP'] && resolveChromiumExecutablePath() !== null;
 
 /**
  * Human-readable reason string passed to `t.skip()` / `skipMessage` so the

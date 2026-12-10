@@ -65,6 +65,20 @@ else
   pass "tag v${VERSION} not yet on remote"
 fi
 
+# 8b. Optional local vocabulary hygiene blocklist check on release diff
+VOCAB_BLOCKLIST_FILE="${QULIB_VOCAB_BLOCKLIST:-${TAP_CORE_BLOCKLIST:-}}"
+if [[ -n "${VOCAB_BLOCKLIST_FILE}" && -f "${VOCAB_BLOCKLIST_FILE}" ]]; then
+  LAST_TAG=$(git -C "$ROOT" describe --tags --abbrev=0 2>/dev/null || echo "")
+  if [[ -n "$LAST_TAG" ]]; then
+    ADDED_DIFF=$(git -C "$ROOT" diff "${LAST_TAG}..HEAD" -- ':!package-lock.json' | grep -E '^\+[^+]' || true)
+    if [[ -n "$ADDED_DIFF" ]] && echo "$ADDED_DIFF" | grep -i -F -f "$VOCAB_BLOCKLIST_FILE" >/dev/null 2>&1; then
+      fail "vocabulary hygiene blocklist" "added lines since $LAST_TAG matched configured blocklist"
+    else
+      pass "vocabulary hygiene check clean since $LAST_TAG"
+    fi
+  fi
+fi
+
 # 9. Build + test
 echo ""
 echo "── build + test ─────────────────────────"

@@ -45,6 +45,7 @@ import { log } from './logger.js';
 import { safeErrorDetail, toolError } from './tool-error.js';
 import { getJudgeRateLimiter, sessionKey } from './rate-limit.js';
 import {
+  TAP_TIER_ENV,
   buildEntitlementNotice,
   entitlementBlockedPayload,
   resolveEntitlementContext,
@@ -120,6 +121,10 @@ const AnalyzeInputSchema = z.object({
   llmMaxOutputTokensPerCall: z.number().int().positive().optional(),
   testGenerationLimit: z.number().int().positive().max(50).optional(),
   enableLlmScenarios: z.boolean().optional(),
+  noEgress: z.boolean().optional().describe('Enforce local-only execution (blocks cloud LLM calls and non-loopback endpoints).'),
+  llmProvider: z.enum(['anthropic', 'ollama']).optional().describe('LLM provider for scenario generation (anthropic | ollama).'),
+  llmModel: z.string().optional().describe('Optional LLM model override (e.g. qwen3.5:9b).'),
+  llmBaseUrl: z.string().url().optional().describe('Optional loopback base URL for local Ollama.'),
 });
 
 const ScoreAutomationInputSchema = z.object({
@@ -155,11 +160,10 @@ const mcpServer = new McpServer(
   }
 );
 
-if (!process.env.ANTHROPIC_API_KEY) {
+if (!process.env.ANTHROPIC_API_KEY && process.env.QULIB_NO_EGRESS !== '1' && !process.env.QULIB_OLLAMA_MODEL) {
   process.stderr.write(
     '[qulib] WARN  ANTHROPIC_API_KEY is not set.\n' +
-      '              LLM scenario generation will be skipped — only template scenarios will run.\n' +
-      '              Add your key to the env block in your MCP host config.\n' +
+      '              Cloud LLM scenario generation will be skipped — pass llmProvider="ollama" for local inference or run deterministic template checks.\n' +
       '              See: https://github.com/TapeshN/qulib#setup\n'
   );
 }
@@ -275,6 +279,10 @@ type AnalyzeInput = {
   llmMaxOutputTokensPerCall?: number;
   testGenerationLimit?: number;
   enableLlmScenarios?: boolean;
+  noEgress?: boolean;
+  llmProvider?: 'anthropic' | 'ollama';
+  llmModel?: string;
+  llmBaseUrl?: string;
 };
 
 async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type: 'text'; text: string }] }> {
@@ -320,6 +328,10 @@ async function handleAnalyzeApp(input: AnalyzeInput): Promise<{ content: [{ type
       defaultAdapter: 'playwright',
       adapters: ['playwright'],
       ...(authConfig && { auth: authConfig }),
+      ...(input.noEgress !== undefined && { noEgress: input.noEgress }),
+      ...(input.llmProvider && { llmProvider: input.llmProvider }),
+      ...(input.llmModel && { llmModel: input.llmModel }),
+      ...(input.llmBaseUrl && { llmBaseUrl: input.llmBaseUrl }),
     };
 
     const result = await analyzeApp({
@@ -431,11 +443,14 @@ const ScaffoldTestsInputSchema = z.object({
     .optional()
     .describe(
       'Optional list of reusable test-pattern recipes to append to the scaffold. ' +
-        'Each recipe adds proven NQ-2/CaseLoom-derived scenarios: ' +
-        '"auth" = login/logout/protected-route flows; ' +
-        '"a11y" = heading/landmark/title accessibility checks; ' +
+        'Each recipe adds field-proven E2E scenarios: ' +
+        '"auth" = login/empty-submit/invalid-credentials/protected-route flows; ' +
+        '"a11y" = heading/landmark/title/unlabeled-image accessibility checks; ' +
         '"nav" = deep-link/browser-back/404 handling; ' +
-        '"seed" = data-seeding/state-reset helpers. ' +
+        '"seed" = POST data-seeding/state-reset helpers; ' +
+        '"forms" = special-character escaping and keyboard Enter submission; ' +
+        '"rbac" = anonymous admin UI and protected API 401/403/404 boundary guards; ' +
+        '"api-health" = liveness probe and unknown-route non-5xx resilience. ' +
         'Recipe scenarios are APPENDED to crawl-derived scenarios — they never replace them. ' +
         'Example: ["auth", "a11y"] adds 6 ready-to-run test scenarios.'
     ),
@@ -530,7 +545,7 @@ mcpServer.registerTool(
   'qulib_scaffold_tests',
   {
     description:
-      'Generate a ready-to-run test scaffold for a deployed web app. Crawls the URL, identifies quality gaps and user flows, then produces framework-specific test files plus the project config and package.json deps. Returns generatedTests (array of {filename, code, outputPath}) and projectConfig so an agent can write the files directly to a repo without any manual test-writing. Supported frameworks: cypress-e2e (default) and playwright — both fully implemented (real generated specs, project config, and dry-run TypeScript compile validation). Optionally pass recipes (e.g. ["auth","a11y"]) to append proven NQ-2/CaseLoom-derived test patterns for common flows — auth adds login/logout/protected-route tests, a11y adds heading/landmark/title checks, nav adds deep-link/404 tests, seed adds state-reset helpers. Optionally pass journeys — pre-recorded user flows (Chrome DevTools Recorder JSON exports, or already-shaped qulib scenarios) — to scaffold from those instead of crawling; format is auto-detected per entry.',
+      'Generate a ready-to-run test scaffold for a deployed web app. Crawls the URL, identifies quality gaps and user flows, then produces framework-specific test files plus the project config and package.json deps. Returns generatedTests (array of {filename, code, outputPath}) and projectConfig so an agent can write the files directly to a repo without any manual test-writing. Supported frameworks: cypress-e2e (default) and playwright — both fully implemented (real generated specs, project config, and dry-run TypeScript compile validation). Optionally pass recipes (e.g. ["auth","a11y"]) to append field-proven E2E test patterns for common flows — auth adds login/logout/protected-route tests, a11y adds heading/landmark/title checks, nav adds deep-link/404 tests, seed adds state-reset helpers. Optionally pass journeys — pre-recorded user flows (Chrome DevTools Recorder JSON exports, or already-shaped qulib scenarios) — to scaffold from those instead of crawling; format is auto-detected per entry.',
     inputSchema: ScaffoldTestsInputSchema,
   },
   handleScaffoldTests
@@ -1056,14 +1071,18 @@ export async function handleScoreBugReport(
   }
 }
 
-mcpServer.registerTool(
-  'qulib_score_bug_report',
-  {
-    description: SCORE_BUG_REPORT_DESCRIPTION,
-    inputSchema: ScoreBugReportInputSchema,
-  },
-  handleScoreBugReport
-);
+// Training/eval-only tool: hidden from the default OSS MCP surface unless
+// QULIB_ENABLE_EVAL_TOOLS=1 so agent context windows stay focused on release confidence.
+if (process.env.QULIB_ENABLE_EVAL_TOOLS === '1') {
+  mcpServer.registerTool(
+    'qulib_score_bug_report',
+    {
+      description: SCORE_BUG_REPORT_DESCRIPTION,
+      inputSchema: ScoreBugReportInputSchema,
+    },
+    handleScoreBugReport
+  );
+}
 
 const ScoreDecisionsInputSchema = z.object({
   forksPath: z
@@ -1172,10 +1191,14 @@ const ValidateSpecInputSchema = z.object({
     .boolean()
     .optional()
     .describe(
-      'When true and ANTHROPIC_API_KEY is set, grade each requirement with the pinned LLM judge. ' +
+      'When true and ANTHROPIC_API_KEY is set (or llmProvider="ollama"), grade each requirement with the LLM judge. ' +
       'Default false: all requirements return conforms=unknown and verdict=insufficient-evidence ' +
       '(honesty — never fabricates without the judge).'
     ),
+  noEgress: z.boolean().optional().describe('Enforce local-only execution (pair with llmProvider="ollama").'),
+  llmProvider: z.enum(['anthropic', 'ollama']).optional().describe('Optional LLM judge provider (anthropic | ollama).'),
+  llmModel: z.string().optional().describe('Optional LLM judge model override (e.g. qwen3.5:9b).'),
+  llmBaseUrl: z.string().url().optional().describe('Optional loopback base URL for local Ollama judge.'),
 });
 
 const VALIDATE_SPEC_DESCRIPTION =
@@ -1202,7 +1225,12 @@ export async function handleValidateSpec(
     log.info(
       `qulib_validate_spec requirements=${effectiveInput.requirements.length} enableLlmJudge=${effectiveInput.enableLlmJudge ?? false}`
     );
-    const result = await validateSpecConformance(effectiveInput);
+    const result = await validateSpecConformance(effectiveInput, {
+      llmProvider: effectiveInput.llmProvider,
+      llmModel: effectiveInput.llmModel,
+      llmBaseUrl: effectiveInput.llmBaseUrl,
+      noEgress: effectiveInput.noEgress,
+    });
     log.info(
       `qulib_validate_spec done verdict=${result.verdict} conformanceRate=${result.conformanceRate} unmet=${result.unmet.length}`
     );
@@ -1239,6 +1267,11 @@ mcpServer.registerTool(
 );
 
 async function startMcpServer(): Promise<void> {
+  // Local OSS stdio contract: unlock all tools by default unless running in hosted
+  // gateway mode (QULIB_HOSTED_MODE=1) or when an explicit TAP_TIER is set.
+  if (!process.env[TAP_TIER_ENV] && process.env.QULIB_HOSTED_MODE !== '1') {
+    process.env[TAP_TIER_ENV] = 'enterprise';
+  }
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
 }

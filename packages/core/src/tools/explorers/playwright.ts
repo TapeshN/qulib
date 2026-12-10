@@ -1,4 +1,4 @@
-import type { BrowserContext } from '@playwright/test';
+import type { BrowserContext, Page } from '@playwright/test';
 import { launchBrowser } from './browser.js';
 import { AxeBuilder } from '@axe-core/playwright';
 import type { AppExplorer } from './types.js';
@@ -25,6 +25,56 @@ function debugMode(): boolean {
   return process.env.QULIB_DEBUG === '1';
 }
 
+const HEAD_FALLBACK_STATUSES = new Set([403, 405, 501]);
+const MAX_BODY_SNIPPET_CHARS = 8000;
+const MAX_SERVER_ERRORS_PER_PAGE = 10;
+
+interface LinkProbeOutcome {
+  broken: boolean;
+  status: number | null;
+  reason?: string;
+}
+
+async function probeInternalLink(
+  page: Page,
+  link: string,
+  cache: Map<string, LinkProbeOutcome>
+): Promise<LinkProbeOutcome> {
+  const cached = cache.get(link);
+  if (cached) return cached;
+
+  try {
+    let response = await page.request.head(link, { timeout: 5000 });
+    if (HEAD_FALLBACK_STATUSES.has(response.status())) {
+      response = await page.request.get(link, { timeout: 5000 });
+    }
+    const status = response.status();
+    const outcome: LinkProbeOutcome = {
+      broken: status >= 400,
+      status,
+    };
+    cache.set(link, outcome);
+    return outcome;
+  } catch (err) {
+    const outcome: LinkProbeOutcome = {
+      broken: true,
+      status: null,
+      reason: String(err),
+    };
+    cache.set(link, outcome);
+    return outcome;
+  }
+}
+
+async function settlePageForSpa(page: Page, timeoutMs: number): Promise<void> {
+  const settleBudgetMs = Math.min(1500, Math.max(250, Math.floor(timeoutMs / 12)));
+  try {
+    await page.waitForLoadState('networkidle', { timeout: settleBudgetMs });
+  } catch {
+    // Expected for apps with long-polling, SSE, or analytics heartbeats — proceed cleanly.
+  }
+}
+
 export class PlaywrightExplorer implements AppExplorer {
   async explore(baseUrl: string, config: HarnessConfig, artifacts?: RunArtifactsOptions): Promise<RouteInventory> {
     const progress = artifacts?.progressLog;
@@ -48,6 +98,7 @@ export class PlaywrightExplorer implements AppExplorer {
     }
 
     const visited = new Set<string>();
+    const linkProbeCache = new Map<string, LinkProbeOutcome>();
     const queue: string[] = [baseUrl];
     const routes: Route[] = [];
     let budgetExceeded = false;
@@ -70,10 +121,36 @@ export class PlaywrightExplorer implements AppExplorer {
 
         const page = await context.newPage();
         const consoleErrors: string[] = [];
+        const recordedServerErrors = new Set<string>();
 
         page.on('console', (msg) => {
           if (msg.type() === 'error') {
             consoleErrors.push(msg.text());
+          }
+        });
+
+        page.on('pageerror', (err) => {
+          consoleErrors.push(`Uncaught exception: ${err.message || String(err)}`);
+        });
+
+        page.on('response', (res) => {
+          try {
+            const status = res.status();
+            if (status < 500 || recordedServerErrors.size >= MAX_SERVER_ERRORS_PER_PAGE) return;
+            const resUrl = res.url();
+            if (!isInternalHref(resUrl, baseUrl)) return;
+            const resourceType = res.request().resourceType();
+            if (resourceType !== 'xhr' && resourceType !== 'fetch' && resourceType !== 'document') {
+              return;
+            }
+            const resPath = new URL(resUrl).pathname || '/';
+            const label = `HTTP ${status} (${resourceType}): ${resPath}`;
+            if (!recordedServerErrors.has(label)) {
+              recordedServerErrors.add(label);
+              consoleErrors.push(label);
+            }
+          } catch {
+            // Ignore malformed URLs on auxiliary responses.
           }
         });
 
@@ -82,10 +159,14 @@ export class PlaywrightExplorer implements AppExplorer {
             timeout: config.timeoutMs,
             waitUntil: 'domcontentloaded',
           });
+          await settlePageForSpa(page, config.timeoutMs);
+
           const httpStatus = navResponse?.status() ?? 0;
+          const headers = navResponse ? navResponse.headers() : undefined;
+          const html = await page.content();
+          const bodySnippet = html.slice(0, MAX_BODY_SNIPPET_CHARS);
 
           if (debugMode()) {
-            const html = await page.content();
             progress?.debug(`page HTML byteLength=${Buffer.byteLength(html, 'utf8')} url=${normalized}`);
           }
 
@@ -111,15 +192,20 @@ export class PlaywrightExplorer implements AppExplorer {
             }
           }
 
+          // Mark already-visited 2xx/3xx pages in cache to avoid redundant network probes.
+          if (httpStatus >= 200 && httpStatus < 400) {
+            linkProbeCache.set(normalized, { broken: false, status: httpStatus });
+          }
+
           const brokenLinks: Route['brokenLinks'] = [];
           for (const link of uniqueInternal.slice(0, 20)) {
-            try {
-              const response = await page.request.head(link, { timeout: 5000 });
-              if (response.status() >= 400) {
-                brokenLinks.push({ url: link, status: response.status() });
-              }
-            } catch (err) {
-              brokenLinks.push({ url: link, status: null, reason: String(err) });
+            const probe = await probeInternalLink(page, link, linkProbeCache);
+            if (probe.broken) {
+              brokenLinks.push({
+                url: link,
+                status: probe.status,
+                ...(probe.reason ? { reason: probe.reason } : {}),
+              });
             }
           }
 
@@ -155,6 +241,8 @@ export class PlaywrightExplorer implements AppExplorer {
             brokenLinks,
             a11yViolations,
             statusCode: httpStatus,
+            ...(headers ? { headers } : {}),
+            ...(bodySnippet ? { bodySnippet } : {}),
           });
         } catch (err) {
           const path = (() => {

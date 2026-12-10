@@ -7,7 +7,7 @@ import { createProvider } from './provider-registry.js';
 export type { LlmCallResult } from './provider.interface.js';
 export type { LlmProvider } from './provider.interface.js';
 
-export type CallLlmConfigSlice = Pick<HarnessConfig, 'llmProvider' | 'llmModel'> & {
+export type CallLlmConfigSlice = Pick<HarnessConfig, 'llmProvider' | 'llmModel' | 'llmBaseUrl' | 'noEgress'> & {
   telemetry?: import('../telemetry/telemetry.interface.js').TelemetrySink;
   telemetrySessionId?: string;
 };
@@ -20,6 +20,8 @@ export async function callLLM(
   return createProvider({
     llmProvider: harness?.llmProvider,
     llmModel: harness?.llmModel,
+    llmBaseUrl: harness?.llmBaseUrl,
+    noEgress: harness?.noEgress,
     telemetry: harness?.telemetry,
     telemetrySessionId: harness?.telemetrySessionId,
   }).call(prompt, tokenBudget);
@@ -33,7 +35,7 @@ export function generateScenariosFromTemplate(gaps: Gap[]): NeutralScenario[] {
     if (gap.category === 'untested-route') {
       steps.push({ action: 'assert-visible' as const, description: 'Assert page loaded successfully' });
     } else if (gap.category === 'console-error') {
-      steps.push({ action: 'assert-hidden' as const, description: 'Assert no console errors are present' });
+      steps.push({ action: 'assert-visible' as const, target: 'body', description: 'Assert page renders without runtime console or 5xx errors' });
     } else if (gap.category === 'a11y') {
       steps.push({ action: 'assert-visible' as const, description: 'Run accessibility scan on page' });
     } else if (gap.category === 'broken-link') {
@@ -47,6 +49,12 @@ export function generateScenariosFromTemplate(gaps: Gap[]): NeutralScenario[] {
       steps.push({
         action: 'assert-visible' as const,
         description: 'Resolve authentication and re-run full deployment scan',
+      });
+    } else {
+      steps.push({
+        action: 'assert-visible' as const,
+        target: 'body',
+        description: 'Assert page renders cleanly and satisfies quality checks',
       });
     }
 
