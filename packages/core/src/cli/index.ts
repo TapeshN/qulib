@@ -32,6 +32,7 @@ import { registerScoreBugReportCommand } from './score-bug-report-run.js';
 import { registerGenerateCypressCommand } from './generate-cypress-run.js';
 import { registerJourneyHealthCommand } from './journey-health-run.js';
 import { registerBlastRadiusCommand } from './blast-radius-run.js';
+import { registerManifestCommand } from './manifest-run.js';
 import { computeBlastRadius } from '../tools/repo/blast-radius.js';
 
 const program = new Command();
@@ -256,6 +257,7 @@ registerScoreBugReportCommand(program);
 registerGenerateCypressCommand(program);
 registerJourneyHealthCommand(program);
 registerBlastRadiusCommand(program);
+registerManifestCommand(program);
 
 program
   .command('clean')

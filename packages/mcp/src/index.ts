@@ -52,6 +52,11 @@ import {
   parseAllowedFilesystemRootsEnv,
   parseAllowedReportRootsEnv,
   assertHttpUrl,
+  QulibProductManifestSchema,
+  inferProductManifestFromRepo,
+  compileStandardsCapsule,
+  validateArtifactAgainstStandards,
+  ARTIFACT_KINDS,
 } from '@qulib/core';
 import type {
   AnalyzeDiffResult,
@@ -1971,6 +1976,188 @@ mcpServer.registerTool(
     inputSchema: ValidateSpecInputSchema,
   },
   handleValidateSpec
+);
+
+// ---------------------------------------------------------------------------
+// Product & FE/BE Engineering Standards Manifest tools (0.16 — local OSS, deterministic, zero-LLM)
+// ---------------------------------------------------------------------------
+
+export const InferProductManifestInputSchema = z.object({
+  repoPath: z
+    .string()
+    .min(1)
+    .describe('Absolute path to the repository on the MCP host filesystem'),
+  productName: z
+    .string()
+    .min(1)
+    .max(160)
+    .optional()
+    .describe('Optional override for the inferred product name'),
+  stagingUrl: CredentialFreeHttpUrlSchema.optional().describe(
+    'Optional credential-free staging HTTP(S) URL to include in manifest environments'
+  ),
+  productionUrl: CredentialFreeHttpUrlSchema.optional().describe(
+    'Optional credential-free production HTTP(S) URL to include in manifest environments'
+  ),
+});
+
+const INFER_PRODUCT_MANIFEST_DESCRIPTION =
+  'Deterministically infer a secret-free Qulib Product & FE/BE Engineering Standards Manifest (qulib.manifest.json) from a local repository. Reuses repo scanning, framework detection, API surface discovery, CI probes, and sanitized AGENTS.md/CLAUDE.md/CONTRIBUTING.md rules. Zero LLM calls, zero network egress, read-only.';
+
+export async function handleInferProductManifest(
+  input: z.infer<typeof InferProductManifestInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const absRepoPath = validateAbsoluteRepoPath(input.repoPath);
+    if (input.stagingUrl) {
+      assertCredentialFreeCliUrl(input.stagingUrl, 'stagingUrl');
+    }
+    if (input.productionUrl) {
+      assertCredentialFreeCliUrl(input.productionUrl, 'productionUrl');
+    }
+    log.info(`qulib_infer_product_manifest repoPath=${absRepoPath}`);
+    const manifest = await inferProductManifestFromRepo({
+      repoPath: absRepoPath,
+      ...(input.productName ? { productName: input.productName } : {}),
+      ...(input.stagingUrl ? { stagingUrl: input.stagingUrl } : {}),
+      ...(input.productionUrl ? { productionUrl: input.productionUrl } : {}),
+    });
+    log.info(
+      `qulib_infer_product_manifest done product=${manifest.product.name} runner=${manifest.standards.fe.runner}`
+    );
+    return {
+      content: [{ type: 'text', text: JSON.stringify(manifest, null, 2) }],
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      msg.includes('repoPath must') ||
+      msg.includes('QULIB_MCP_ALLOWED_ROOTS') ||
+      msg.includes('Security policy:') ||
+      msg.includes('Security violation:') ||
+      msg.includes('does not exist') ||
+      msg.includes('is not a directory') ||
+      err instanceof z.ZodError
+    ) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_infer_product_manifest failed: ${msg}`);
+    return toolError('QULIB_MANIFEST_INFER_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_infer_product_manifest',
+  {
+    description: INFER_PRODUCT_MANIFEST_DESCRIPTION,
+    inputSchema: InferProductManifestInputSchema,
+  },
+  handleInferProductManifest
+);
+
+export const CompileStandardsCapsuleInputSchema = z.object({
+  manifest: QulibProductManifestSchema.describe(
+    'Validated secret-free QulibProductManifest object (schemaVersion: "1.0")'
+  ),
+  maxBytes: z
+    .number()
+    .int()
+    .min(256)
+    .max(16384)
+    .optional()
+    .describe('Maximum UTF-8 byte length for the compiled Markdown capsule (default 4096, range 256–16384)'),
+});
+
+const COMPILE_STANDARDS_CAPSULE_DESCRIPTION =
+  'Deterministically compile a secret-free QulibProductManifest into a compact <=4 KB Markdown Standards Capsule ({ markdown, byteLength, sha256 }) ready for injection into local or frontier coding/triage workers. Zero LLM calls, zero network egress.';
+
+export async function handleCompileStandardsCapsule(
+  input: z.infer<typeof CompileStandardsCapsuleInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsedInput = CompileStandardsCapsuleInputSchema.parse(input);
+    const result = compileStandardsCapsule(parsedInput.manifest, {
+      ...(parsedInput.maxBytes !== undefined ? { maxBytes: parsedInput.maxBytes } : {}),
+    });
+    log.info(
+      `qulib_compile_standards_capsule done product=${parsedInput.manifest.product.name} byteLength=${result.byteLength}`
+    );
+    return {
+      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof z.ZodError || msg.includes('maxBytes') || msg.includes('Secret-free')) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_compile_standards_capsule failed: ${msg}`);
+    return toolError('QULIB_STANDARDS_CAPSULE_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_compile_standards_capsule',
+  {
+    description: COMPILE_STANDARDS_CAPSULE_DESCRIPTION,
+    inputSchema: CompileStandardsCapsuleInputSchema,
+  },
+  handleCompileStandardsCapsule
+);
+
+export const ValidateStandardsConformanceInputSchema = z.object({
+  manifest: QulibProductManifestSchema.describe(
+    'Validated secret-free QulibProductManifest object (schemaVersion: "1.0")'
+  ),
+  artifact: z
+    .object({
+      kind: z
+        .enum(ARTIFACT_KINDS)
+        .describe('Artifact kind to validate (gherkin_feature | test_code | code_patch | commit_message | branch_name | bug_ticket)'),
+      content: z
+        .string()
+        .max(262144)
+        .describe('Artifact text content to lint deterministically (max 256 KiB)'),
+      fileName: z
+        .string()
+        .max(260)
+        .optional()
+        .describe('Optional artifact filename used for context-aware checks (e.g. checkout.spec.ts)'),
+    })
+    .strict(),
+});
+
+const VALIDATE_STANDARDS_CONFORMANCE_DESCRIPTION =
+  'Deterministically lint an artifact (gherkin_feature, test_code, code_patch, commit_message, branch_name, or bug_ticket) against a QulibProductManifest. Flags raw selectors or hardcoded URLs in specs, hardcoded numeric waits, secret leaks, commit/branch naming mismatches, and ticket/diff policy violations. Zero LLM calls, zero network egress.';
+
+export async function handleValidateStandardsConformance(
+  input: z.infer<typeof ValidateStandardsConformanceInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsedInput = ValidateStandardsConformanceInputSchema.parse(input);
+    const result = validateArtifactAgainstStandards(parsedInput.manifest, parsedInput.artifact);
+    log.info(
+      `qulib_validate_standards_conformance done kind=${parsedInput.artifact.kind} ok=${result.ok} violations=${result.violations.length}`
+    );
+    return {
+      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof z.ZodError || msg.includes('Secret-free')) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_validate_standards_conformance failed: ${msg}`);
+    return toolError('QULIB_STANDARDS_VALIDATE_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_validate_standards_conformance',
+  {
+    description: VALIDATE_STANDARDS_CONFORMANCE_DESCRIPTION,
+    inputSchema: ValidateStandardsConformanceInputSchema,
+  },
+  handleValidateStandardsConformance
 );
 
 async function startMcpServer(): Promise<void> {

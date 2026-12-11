@@ -1,0 +1,577 @@
+import { z } from 'zod';
+import { CredentialFreeHttpUrlSchema } from '../security/url-safety.js';
+
+/**
+ * Secret-reference URI schema for `qulib.manifest.json`.
+ *
+ * Manifests are checked into version control and shared across local and frontier
+ * agents; raw secrets, passwords, API keys, and tokens MUST never appear in them.
+ * All credential references use opaque `vault://<path>` pointers resolved out-of-band.
+ */
+export const VAULT_REF_PATTERN = /^vault:\/\/[a-z0-9][a-z0-9._/-]{1,120}$/i;
+
+export const VaultRefSchema = z
+  .string()
+  .regex(
+    VAULT_REF_PATTERN,
+    'credentialRef must be a secret-free vault:// URI matching /^vault:\\/\\/[a-z0-9][a-z0-9._\\/-]{1,120}$/i'
+  )
+  .refine(
+    (val) => {
+      const rest = val.slice('vault://'.length);
+      return !rest.includes('..') && !rest.includes('//') && !rest.endsWith('/');
+    },
+    'credentialRef must not contain "..", empty path segments ("//"), or a trailing slash'
+  );
+
+export type VaultRef = z.infer<typeof VaultRefSchema>;
+
+/**
+ * Credential-free secret-pattern rules applied to every string field inside a
+ * product manifest AND reused by deterministic artifact conformance validation.
+ */
+const MANIFEST_SECRET_PATTERNS: ReadonlyArray<{ readonly label: string; readonly re: RegExp }> = [
+  {
+    label: 'embedded URL credentials (user:pass@)',
+    re: /https?:\/\/[^\s/@"'<>]+:[^\s/@"'<>]*@/i,
+  },
+  {
+    label: 'embedded URL userinfo (user@host)',
+    re: /https?:\/\/[^\s/@"'<>]+@[^\s/@"'<>]+/i,
+  },
+  {
+    label: 'PEM private key block',
+    re: /-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY-----/i,
+  },
+  {
+    label: 'provider secret prefix (sk_)',
+    re: /\bsk_[A-Za-z0-9_-]{3,}/,
+  },
+  {
+    label: 'provider API key prefix (sk-)',
+    re: /\bsk-[A-Za-z0-9_-]{12,}/,
+  },
+  {
+    label: 'restricted API key prefix (rk_)',
+    re: /\brk_(?:live|test)_[A-Za-z0-9]{4,}/,
+  },
+  {
+    label: 'GitHub personal access token prefix (ghp_/gho_/ghu_/ghs_/ghr_/github_pat_)',
+    re: /\b(?:gh[pousr]_[A-Za-z0-9_]{3,}|github_pat_[A-Za-z0-9_]{3,})/,
+  },
+  {
+    label: 'GitLab personal access token prefix (glpat-)',
+    re: /\bglpat-[A-Za-z0-9_-]{3,}/,
+  },
+  {
+    label: 'JWT / encoded JSON token prefix (eyJ)',
+    re: /\beyJ[A-Za-z0-9_-]{3,}/,
+  },
+  {
+    label: 'AWS access key ID prefix (AKIA/ASIA)',
+    re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
+  },
+  {
+    label: 'Slack token prefix (xox*-)',
+    re: /\bxox[baprs]-[A-Za-z0-9-]{8,}/,
+  },
+  {
+    label: 'npm automation token prefix (npm_)',
+    re: /\bnpm_[A-Za-z0-9]{12,}/,
+  },
+  {
+    label: 'Google API key prefix (AIza)',
+    re: /\bAIza[0-9A-Za-z_-]{20,}/,
+  },
+  {
+    label: 'webhook signing secret prefix (whsec_)',
+    re: /\bwhsec_[A-Za-z0-9_-]{8,}/,
+  },
+  {
+    label: 'Authorization Bearer/Basic credential',
+    re: /\b(?:Bearer|Basic)\s+(?!\[REDACTED\])(?:(?=[A-Za-z0-9._~+/=-]*[0-9._+/=-])[A-Za-z0-9._~+/=-]{8,}|[A-Za-z0-9._~+/=-]{20,})/i,
+  },
+  {
+    label: 'raw Authorization header value',
+    re: /\b(?:Proxy-)?Authorization\s*:\s*[A-Za-z0-9._-]+\s+(?!\[REDACTED\])[^\s"',;\r\n]{4,}/i,
+  },
+  {
+    label: 'raw Cookie/Set-Cookie credential header',
+    re: /\b(?:Set-Cookie|Cookie)\s*:\s*[^=\r\n;]+=(?!\[REDACTED\])[^\s;,\r\n"']{3,}/i,
+  },
+  {
+    label: 'raw custom auth/API key header',
+    re: /\bX-(?:API|Auth|Session|Access)[-_]?(?:Key|Token|Secret)\s*:\s*(?!\[REDACTED\])[^\s"',;\r\n]{6,}/i,
+  },
+  {
+    label: 'inline secret assignment',
+    re: /\b(?:password|passwd|api_key|apiKey|client_secret|clientSecret|access_token|accessToken|refresh_token|refreshToken|private_key|privateKey)\s*=\s*["']?(?!vault:\/\/)(?!\[REDACTED)(?!<)(?!\{)(?!\$)(?!process\.env)[^\s"',;\r\n]{6,}/i,
+  },
+];
+
+/**
+ * Scans a string value for raw credentials, tokens, API keys, JWTs, or embedded URL userinfo.
+ * Returns a human-readable violation label if matched, or `null` when clean.
+ */
+export function findSecretViolationInString(value: string): string | null {
+  if (!value) return null;
+  for (const { label, re } of MANIFEST_SECRET_PATTERNS) {
+    if (re.test(value)) {
+      return label;
+    }
+  }
+  return null;
+}
+
+function secretFreeString(min: number, max: number, fieldLabel?: string) {
+  const base = min > 0 ? z.string().min(min).max(max) : z.string().max(max);
+  return base.superRefine((val, ctx) => {
+    const hit = findSecretViolationInString(val);
+    if (hit) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Secret-free manifest policy violation${fieldLabel ? ` in ${fieldLabel}` : ''}: detected ${hit}. Replace raw secrets with a vault:// reference.`,
+      });
+    }
+  });
+}
+
+/**
+ * Credential-free HTTP(S) URL schema for manifest environment and VCS repository URLs.
+ * Enforces `http:`/`https:`, rejects embedded `user:pass@`, rejects credential query/fragment
+ * parameters and high-entropy credential path tokens, and checks manifest secret prefixes.
+ */
+export const ManifestHttpUrlSchema = CredentialFreeHttpUrlSchema.superRefine((val, ctx) => {
+  const hit = findSecretViolationInString(val);
+  if (hit) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `Secret-free manifest policy violation in URL: detected ${hit}.`,
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Component Schemas
+// ---------------------------------------------------------------------------
+
+export const ProductSurfaceSchema = z.enum(['web', 'api', 'mobile', 'desktop']);
+export type ProductSurface = z.infer<typeof ProductSurfaceSchema>;
+
+export const ReleaseCadenceSchema = z.enum([
+  'continuous',
+  'daily',
+  'weekly',
+  'biweekly',
+  'monthly',
+  'adhoc',
+]);
+export type ReleaseCadence = z.infer<typeof ReleaseCadenceSchema>;
+
+export const ProductInfoSchema = z
+  .object({
+    name: secretFreeString(1, 160, 'product.name'),
+    surfaces: z.array(ProductSurfaceSchema).min(1),
+    frameworks: z
+      .object({
+        frontend: z.array(secretFreeString(1, 80, 'product.frameworks.frontend')),
+        backend: z.array(secretFreeString(1, 80, 'product.frameworks.backend')),
+      })
+      .strict(),
+    releaseCadence: ReleaseCadenceSchema.optional(),
+  })
+  .strict();
+
+export const EnvironmentTierSchema = z.enum(['production', 'staging', 'preview', 'custom']);
+export const EnvironmentAccessSchema = z.enum(['public', 'protected', 'vpn']);
+export const EnvironmentAuthStrategySchema = z.enum([
+  'none',
+  'form_login',
+  'storage_state',
+  'oidc_sso',
+  'b2c_oidc',
+  'magic_link',
+]);
+
+export const ProductEnvironmentSchema = z
+  .object({
+    id: secretFreeString(1, 80, 'environments[].id'),
+    name: secretFreeString(1, 120, 'environments[].name'),
+    tier: EnvironmentTierSchema,
+    url: ManifestHttpUrlSchema.nullable().optional(),
+    access: EnvironmentAccessSchema,
+    authStrategy: EnvironmentAuthStrategySchema.optional(),
+    credentialRef: VaultRefSchema.optional(),
+  })
+  .strict();
+
+export const ProductInfraSchema = z
+  .object({
+    cloudHosts: z.array(secretFreeString(1, 80, 'infra.cloudHosts')),
+    database: secretFreeString(1, 120, 'infra.database').optional(),
+    authProvider: secretFreeString(1, 120, 'infra.authProvider').optional(),
+    networkWaf: z.array(secretFreeString(1, 80, 'infra.networkWaf')),
+    primaryRegion: secretFreeString(1, 80, 'infra.primaryRegion').optional(),
+  })
+  .strict();
+
+export const VcsProviderSchema = z.enum(['github', 'gitlab', 'azure_repos', 'bitbucket', 'other']);
+export const VcsScopeTagSchema = z.enum(['web', 'api', 'mobile', 'qa_suite', 'monorepo']);
+export const VcsAccessTierSchema = z.enum(['tier0_invite', 'tier1_read', 'tier2_write']);
+
+export const ProductVcsToolSchema = z
+  .object({
+    id: secretFreeString(1, 80, 'tools.vcs[].id'),
+    provider: VcsProviderSchema,
+    label: secretFreeString(1, 120, 'tools.vcs[].label'),
+    repoUrl: ManifestHttpUrlSchema.optional(),
+    defaultBranch: secretFreeString(1, 120, 'tools.vcs[].defaultBranch'),
+    scopeTag: VcsScopeTagSchema.optional(),
+    accessTier: VcsAccessTierSchema,
+    credentialRef: VaultRefSchema.optional(),
+  })
+  .strict();
+
+export const TrackerProviderSchema = z.enum([
+  'linear',
+  'jira',
+  'github_issues',
+  'azure_boards',
+  'other',
+]);
+export const TrackerPublishPolicySchema = z.enum([
+  'auto_publish_verified',
+  'manual_one_click',
+  'portal_only',
+]);
+
+export const ProductTrackerToolSchema = z
+  .object({
+    provider: TrackerProviderSchema.optional(),
+    projectOrBoard: secretFreeString(1, 160, 'tools.tracker.projectOrBoard').optional(),
+    publishPolicy: TrackerPublishPolicySchema,
+    externalTestPlanId: secretFreeString(1, 120, 'tools.tracker.externalTestPlanId').optional(),
+    credentialRef: VaultRefSchema.optional(),
+  })
+  .strict();
+
+export const TelemetryProviderSchema = z.enum([
+  'sentry',
+  'azure_app_insights',
+  'vercel',
+  'supabase',
+  'datadog',
+  'other',
+]);
+
+export const ProductTelemetryToolSchema = z
+  .object({
+    provider: TelemetryProviderSchema,
+    projectRef: secretFreeString(1, 160, 'tools.telemetry[].projectRef').optional(),
+    credentialRef: VaultRefSchema.optional(),
+  })
+  .strict();
+
+export const ProductCicdToolSchema = z
+  .object({
+    provider: secretFreeString(1, 80, 'tools.cicd[].provider'),
+    workflowOrBranch: secretFreeString(1, 200, 'tools.cicd[].workflowOrBranch').optional(),
+    targetTier: z.enum(['staging', 'production', 'preview']).optional(),
+  })
+  .strict();
+
+export const ProductToolsSchema = z
+  .object({
+    vcs: z.array(ProductVcsToolSchema),
+    tracker: ProductTrackerToolSchema,
+    telemetry: z.array(ProductTelemetryToolSchema),
+    cicd: z.array(ProductCicdToolSchema),
+  })
+  .strict();
+
+export const SpecFormatSchema = z.enum(['gherkin_bdd', 'playwright_ts', 'cypress_mocha']);
+export const SpecLayerSchema = z.enum(['fe', 'api', 'etl', 'db']);
+
+export const SpecStandardsSchema = z
+  .object({
+    format: SpecFormatSchema,
+    layers: z.array(SpecLayerSchema).min(1),
+    enforceSingleLayerPerSpec: z.boolean(),
+    requiredTags: z.array(secretFreeString(1, 64, 'standards.spec.requiredTags')),
+    traceabilityTagPrefix: secretFreeString(1, 64, 'standards.spec.traceabilityTagPrefix').optional(),
+  })
+  .strict();
+
+export const FeRunnerSchema = z.enum(['playwright', 'cypress-cucumber', 'cypress-e2e']);
+export const FePatternSchema = z.enum(['page-object-model', 'screenplay', 'commands']);
+export const FeSelectorPrioritySchema = z.enum([
+  'data-testid',
+  'aria-role',
+  'semantic-id',
+  'text',
+]);
+export const TestIdCasingSchema = z.enum(['kebab-case', 'camelCase', 'snake_case']);
+export const FeAsyncPolicySchema = z.enum(['poll-only-no-hard-waits', 'standard']);
+
+export const FeStandardsSchema = z
+  .object({
+    runner: FeRunnerSchema,
+    pattern: FePatternSchema,
+    selectorPriority: z.array(FeSelectorPrioritySchema).min(1),
+    testIdCasing: TestIdCasingSchema,
+    forbidSelectorsInSpecs: z.boolean(),
+    asyncPolicy: FeAsyncPolicySchema,
+  })
+  .strict();
+
+export const BeClientPatternSchema = z.enum([
+  'typed-api-client',
+  'openapi-contract',
+  'graphql-typed',
+]);
+export const BeAuthInjectionSchema = z.enum([
+  'oidc-bearer-helper',
+  'session-cookie',
+  'vault-api-key',
+  'none',
+]);
+export const BeFixtureStrategySchema = z.enum([
+  'template-placeholders',
+  'ephemeral-seed-teardown',
+  'inline',
+]);
+
+export const BeStandardsSchema = z
+  .object({
+    clientPattern: BeClientPatternSchema,
+    authInjection: BeAuthInjectionSchema,
+    requireJsonSchemaValidation: z.boolean(),
+    defaultP95BudgetMs: z.number().int().positive().max(600000),
+    fixtureStrategy: BeFixtureStrategySchema,
+  })
+  .strict();
+
+export const CommitConventionSchema = z.enum(['conventional-commits', 'freeform']);
+
+export const CodeAndPrStandardsSchema = z
+  .object({
+    commitConvention: CommitConventionSchema,
+    allowedCommitTypes: z.array(secretFreeString(1, 32, 'standards.codeAndPr.allowedCommitTypes')),
+    fixBranchPattern: secretFreeString(1, 160, 'standards.codeAndPr.fixBranchPattern'),
+    targetBranch: secretFreeString(1, 120, 'standards.codeAndPr.targetBranch'),
+    agentRulesMarkdown: secretFreeString(0, 4000, 'standards.codeAndPr.agentRulesMarkdown'),
+  })
+  .strict();
+
+export const SeverityMappingSchema = z
+  .object({
+    critical: secretFreeString(1, 64, 'standards.tickets.severityMapping.critical'),
+    high: secretFreeString(1, 64, 'standards.tickets.severityMapping.high'),
+    medium: secretFreeString(1, 64, 'standards.tickets.severityMapping.medium'),
+    low: secretFreeString(1, 64, 'standards.tickets.severityMapping.low'),
+  })
+  .strict();
+
+export const TicketStandardsSchema = z
+  .object({
+    titleTemplate: secretFreeString(1, 200, 'standards.tickets.titleTemplate'),
+    severityMapping: SeverityMappingSchema,
+    defaultLabels: z.array(secretFreeString(1, 64, 'standards.tickets.defaultLabels')),
+    areaPath: secretFreeString(1, 200, 'standards.tickets.areaPath').optional(),
+    iterationPath: secretFreeString(1, 200, 'standards.tickets.iterationPath').optional(),
+    includeCodeDiffInTicket: z.boolean(),
+  })
+  .strict();
+
+export const ProductStandardsSchema = z
+  .object({
+    spec: SpecStandardsSchema,
+    fe: FeStandardsSchema,
+    be: BeStandardsSchema,
+    codeAndPr: CodeAndPrStandardsSchema,
+    tickets: TicketStandardsSchema,
+  })
+  .strict();
+
+// ---------------------------------------------------------------------------
+// Root Manifest Schema
+// ---------------------------------------------------------------------------
+
+/**
+ * Canonical, secret-free Qulib Product & FE/BE Engineering Standards Manifest
+ * (`qulib.manifest.json`).
+ *
+ * All nested objects use `.strict()` so inline secret fields (`password`, `apiKey`,
+ * `token`, `secret`, etc.) are rejected at schema construction time, and every string
+ * & URL field rejects embedded credentials, raw tokens, and JWT prefixes.
+ */
+export const QulibProductManifestSchema = z
+  .object({
+    schemaVersion: z.literal('1.0'),
+    product: ProductInfoSchema,
+    environments: z.array(ProductEnvironmentSchema),
+    infra: ProductInfraSchema,
+    tools: ProductToolsSchema,
+    standards: ProductStandardsSchema,
+  })
+  .strict();
+
+export type QulibProductManifest = z.infer<typeof QulibProductManifestSchema>;
+
+/**
+ * Constructs a validated, secret-free default `QulibProductManifest` merged with
+ * optional top-level (or section-level) overrides. Always re-validates through
+ * `QulibProductManifestSchema.parse` so invalid or secret-bearing overrides fail closed.
+ */
+export function createDefaultProductManifest(
+  overrides?: Partial<QulibProductManifest>
+): QulibProductManifest {
+  const defaults: QulibProductManifest = {
+    schemaVersion: '1.0',
+    product: {
+      name: 'untitled-product',
+      surfaces: ['web'],
+      frameworks: {
+        frontend: [],
+        backend: [],
+      },
+      releaseCadence: 'weekly',
+    },
+    environments: [],
+    infra: {
+      cloudHosts: [],
+      networkWaf: [],
+    },
+    tools: {
+      vcs: [],
+      tracker: {
+        publishPolicy: 'manual_one_click',
+      },
+      telemetry: [],
+      cicd: [],
+    },
+    standards: {
+      spec: {
+        format: 'playwright_ts',
+        layers: ['fe', 'api'],
+        enforceSingleLayerPerSpec: true,
+        requiredTags: [],
+      },
+      fe: {
+        runner: 'playwright',
+        pattern: 'page-object-model',
+        selectorPriority: ['data-testid', 'aria-role', 'semantic-id', 'text'],
+        testIdCasing: 'kebab-case',
+        forbidSelectorsInSpecs: true,
+        asyncPolicy: 'poll-only-no-hard-waits',
+      },
+      be: {
+        clientPattern: 'typed-api-client',
+        authInjection: 'session-cookie',
+        requireJsonSchemaValidation: true,
+        defaultP95BudgetMs: 1000,
+        fixtureStrategy: 'ephemeral-seed-teardown',
+      },
+      codeAndPr: {
+        commitConvention: 'conventional-commits',
+        allowedCommitTypes: [
+          'feat',
+          'fix',
+          'chore',
+          'refactor',
+          'docs',
+          'test',
+          'perf',
+          'ci',
+          'build',
+          'revert',
+        ],
+        fixBranchPattern: 'fix/*',
+        targetBranch: 'main',
+        agentRulesMarkdown: '',
+      },
+      tickets: {
+        titleTemplate: '[{severity}] {area}: {summary}',
+        severityMapping: {
+          critical: 'P0',
+          high: 'P1',
+          medium: 'P2',
+          low: 'P3',
+        },
+        defaultLabels: ['qa-verified'],
+        includeCodeDiffInTicket: false,
+      },
+    },
+  };
+
+  if (!overrides) {
+    return QulibProductManifestSchema.parse(defaults);
+  }
+
+  const merged: unknown = {
+    ...defaults,
+    ...overrides,
+    product: overrides.product
+      ? {
+          ...defaults.product,
+          ...overrides.product,
+          frameworks: overrides.product.frameworks
+            ? {
+                ...defaults.product.frameworks,
+                ...overrides.product.frameworks,
+              }
+            : defaults.product.frameworks,
+        }
+      : defaults.product,
+    infra: overrides.infra
+      ? {
+          ...defaults.infra,
+          ...overrides.infra,
+        }
+      : defaults.infra,
+    tools: overrides.tools
+      ? {
+          ...defaults.tools,
+          ...overrides.tools,
+          tracker: overrides.tools.tracker
+            ? {
+                ...defaults.tools.tracker,
+                ...overrides.tools.tracker,
+              }
+            : defaults.tools.tracker,
+        }
+      : defaults.tools,
+    standards: overrides.standards
+      ? {
+          ...defaults.standards,
+          ...overrides.standards,
+          spec: overrides.standards.spec
+            ? { ...defaults.standards.spec, ...overrides.standards.spec }
+            : defaults.standards.spec,
+          fe: overrides.standards.fe
+            ? { ...defaults.standards.fe, ...overrides.standards.fe }
+            : defaults.standards.fe,
+          be: overrides.standards.be
+            ? { ...defaults.standards.be, ...overrides.standards.be }
+            : defaults.standards.be,
+          codeAndPr: overrides.standards.codeAndPr
+            ? { ...defaults.standards.codeAndPr, ...overrides.standards.codeAndPr }
+            : defaults.standards.codeAndPr,
+          tickets: overrides.standards.tickets
+            ? {
+                ...defaults.standards.tickets,
+                ...overrides.standards.tickets,
+                severityMapping: overrides.standards.tickets.severityMapping
+                  ? {
+                      ...defaults.standards.tickets.severityMapping,
+                      ...overrides.standards.tickets.severityMapping,
+                    }
+                  : defaults.standards.tickets.severityMapping,
+              }
+            : defaults.standards.tickets,
+        }
+      : defaults.standards,
+  };
+
+  return QulibProductManifestSchema.parse(merged);
+}
