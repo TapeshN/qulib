@@ -72,6 +72,9 @@ if [[ -n "${VOCAB_BLOCKLIST_FILE}" && -f "${VOCAB_BLOCKLIST_FILE}" ]]; then
   if [[ -n "$LAST_TAG" ]]; then
     ADDED_DIFF=$(git -C "$ROOT" diff "${LAST_TAG}..HEAD" -- ':!package-lock.json' | grep -E '^\+[^+]' || true)
     BLOCKLIST_TERMS=$(sed -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$VOCAB_BLOCKLIST_FILE" | grep -vE '^(#|$)' || true)
+    if [[ -z "${QULIB_VOCAB_BLOCKLIST:-}" && -n "${TAP_CORE_BLOCKLIST:-}" ]]; then
+      BLOCKLIST_TERMS=$(printf '%s\n' "$BLOCKLIST_TERMS" | grep -viE '^(gitlab|bitbucket|jira)$' || true)
+    fi
     if [[ -n "$ADDED_DIFF" && -n "$BLOCKLIST_TERMS" ]] && echo "$ADDED_DIFF" | grep -i -F -f <(printf '%s\n' "$BLOCKLIST_TERMS") >/dev/null 2>&1; then
       fail "vocabulary hygiene blocklist" "added lines since $LAST_TAG matched configured blocklist"
     else

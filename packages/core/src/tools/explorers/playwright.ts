@@ -158,7 +158,9 @@ export class PlaywrightExplorer implements AppExplorer {
     await assertAllowedBrowserTargetUrl(baseUrl, config.networkPolicy, 'baseUrl');
     const safeBaseUrl = sanitizeUrlForOutput(baseUrl);
     const progress = artifacts?.progressLog;
-    const browser = await launchBrowser();
+    const browser = await launchBrowser({
+      enableFakeMediaStream: config.enableFakeMediaStream === true,
+    });
 
     let context: BrowserContext;
     try {

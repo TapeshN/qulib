@@ -22,6 +22,7 @@ import type { AutomationMaturity } from '../../schemas/automation-maturity.schem
 import type { BlastRadiusResult } from '../../schemas/blast-radius.schema.js';
 import { attachEvidenceReceipt } from '../../security/provenance-receipt.js';
 import type { ApiCoverageResult } from './api-coverage.js';
+import type { PostRunJudgeResult, RedToGreenProofResult } from '../judge/index.js';
 import type {
   EvidenceItem,
   ConfidenceInput,
@@ -44,6 +45,8 @@ export function buildConfidenceInputFromQulib(args: {
   maturity?: AutomationMaturity;
   apiCoverage?: ApiCoverageResult;
   blastRadius?: BlastRadiusResult;
+  postRunJudge?: PostRunJudgeResult;
+  redGreenProof?: RedToGreenProofResult;
   subject: ConfidenceSubject;
   policy?: ConfidenceInput['policy'];
 }): ConfidenceInput {
@@ -288,6 +291,61 @@ export function buildConfidenceInputFromQulib(args: {
       },
     };
     items.push(apiItem);
+  }
+
+  // ------------------------------------------------------------------
+  // PostRunJudge / Red->Green Proof → agent-evidence (hard Ship/No-Ship gate)
+  // ------------------------------------------------------------------
+  if (args.postRunJudge) {
+    const j = args.postRunJudge;
+    const judgeScore =
+      j.verdict === 'clean_pass'
+        ? 100
+        : j.verdict === 'false_failure_suite_drift'
+        ? 50
+        : 0;
+    const judgeItem: EvidenceItem = {
+      source: 'agent-evidence',
+      score: judgeScore,
+      weight: 0.25,
+      applicability: 'applicable',
+      blocking: j.shipGate === 'no_ship',
+      evidence: [
+        `Post-run judge (${j.scenarioId}): verdict=${j.verdict}, shipGate=${j.shipGate}`,
+        ...j.evidence,
+      ],
+      recommendations: j.recommendedActions,
+      collectedAt: now,
+      collector: {
+        tool: 'qulib_evaluate_post_run_judge',
+        inputRef: j.scenarioId,
+      },
+    };
+    items.push(judgeItem);
+  }
+
+  if (args.redGreenProof) {
+    const rg = args.redGreenProof;
+    const rgItem: EvidenceItem = {
+      source: 'ci-results',
+      score: rg.proven ? 100 : 0,
+      weight: 0.25,
+      applicability: 'applicable',
+      blocking: rg.shipGate === 'no_ship',
+      evidence: [
+        `Red->Green remediation (${rg.targetScenarioId}): proven=${rg.proven}, siblingRegressions=${rg.siblingRegressions.length}`,
+        ...rg.reasons,
+      ],
+      recommendations: rg.proven
+        ? []
+        : ['Verify target scenario flips Red->Green with zero sibling regressions before shipping.'],
+      collectedAt: now,
+      collector: {
+        tool: 'qulib_verify_red_to_green',
+        inputRef: rg.targetScenarioId,
+      },
+    };
+    items.push(rgItem);
   }
 
   return {

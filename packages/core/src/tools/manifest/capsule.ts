@@ -95,6 +95,25 @@ export function compileStandardsCapsule(
     `- Single layer per spec: ${spec.enforceSingleLayerPerSpec ? 'required' : 'optional'}`,
     `- Required tags: ${formatList(spec.requiredTags)}`,
     ...(spec.traceabilityTagPrefix ? [`- Traceability prefix: ${spec.traceabilityTagPrefix}`] : []),
+    `- Priority levels: ${formatList(spec.priorityLevels)}`,
+    `- Tag budget: <=${spec.tagBudgetPerScenario}/scenario (smoke max: ${spec.suiteSlices.smokeMaxScenarios ?? 'unlimited'})`,
+    `- Parameterization: ${spec.parameterizationPolicy}`,
+    ...(spec.domainGlossary.length > 0
+      ? [
+          `- Glossary: ${spec.domainGlossary
+            .slice(0, 6)
+            .map((g) => `"${g.preferred}" (not ${g.avoid.slice(0, 2).join('/')})`)
+            .join('; ')}`,
+        ]
+      : []),
+    ...(spec.canonicalStanzas.length > 0
+      ? [
+          `- Canonical stanzas (${spec.canonicalStanzas.length}): ${spec.canonicalStanzas
+            .slice(0, 4)
+            .map((s) => `${s.keyword} ${s.pattern}`)
+            .join(' | ')}`,
+        ]
+      : []),
     '',
     '## Frontend (FE)',
     `- Runner: ${fe.runner}`,

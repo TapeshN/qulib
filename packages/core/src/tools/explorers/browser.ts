@@ -93,12 +93,31 @@ export const DEFAULT_CHROMIUM_SECURITY_ARGS = [
   '--disable-features=WebRtcHideLocalIpsWithMdns',
 ] as const;
 
-export async function launchBrowser(): Promise<Browser> {
+/**
+ * Optional headless Chromium flags enabling simulated camera/microphone devices
+ * so WebRTC pre-join device lobbies ("Ready to join?") can be crawled cleanly in
+ * automated sessions without interactive OS permission prompts.
+ */
+export const HEADLESS_WEBRTC_FAKE_MEDIA_ARGS = [
+  '--use-fake-ui-for-media-stream',
+  '--use-fake-device-for-media-stream',
+] as const;
+
+export interface LaunchBrowserOptions {
+  /** Opt-in simulated audio/video devices for headless WebRTC pre-join lobby crawls. */
+  enableFakeMediaStream?: boolean;
+}
+
+export async function launchBrowser(options?: LaunchBrowserOptions): Promise<Browser> {
   const executablePath = resolveChromiumExecutablePath();
+  const args: string[] = [
+    ...DEFAULT_CHROMIUM_SECURITY_ARGS,
+    ...(options?.enableFakeMediaStream ? HEADLESS_WEBRTC_FAKE_MEDIA_ARGS : []),
+  ];
   try {
     return await chromium.launch({
       headless: true,
-      args: [...DEFAULT_CHROMIUM_SECURITY_ARGS],
+      args,
       ...(executablePath ? { executablePath } : {}),
     });
   } catch (err) {

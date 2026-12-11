@@ -144,7 +144,7 @@ export async function runManifestInit(
     ? assertCredentialFreeCliUrl(options.productionUrl.trim(), '--production-url').toString()
     : undefined;
 
-  const outArg = options.out?.trim() || 'qulib.manifest.json';
+  const outArg = options.out?.trim() || '.qulib/qulib.manifest.json';
   const relOut = await resolveContainedRelativeOutputPath(canonicalRepoRoot, outArg);
 
   const manifest = await inferProductManifestFromRepo({
@@ -312,20 +312,20 @@ export function registerManifestCommand(program: Command): void {
   const manifest = program
     .command('manifest')
     .description(
-      'Manage the secret-free Qulib Product & FE/BE Engineering Standards Manifest (qulib.manifest.json): infer from a repo, validate, compile a <=4 KB Standards Capsule, or lint artifacts.'
+      'Manage the secret-free Qulib Product & FE/BE Engineering Standards Manifest (stored locally in gitignored .qulib/ or ~/.qulib/ — do not commit client manifests to public repositories): infer from a repo, validate, compile a <=4 KB Standards Capsule, or lint artifacts.'
     );
 
   manifest
     .command('init')
-    .description('Infer a secret-free qulib.manifest.json from a repository (deterministic, zero-LLM)')
+    .description('Infer a secret-free manifest from a repository into a local private workspace path (deterministic, zero-LLM)')
     .option('--repo <dir>', 'Repository directory to inspect (default: cwd)')
     .option('--name <product>', 'Override inferred product name')
     .option('--staging-url <url>', 'Optional credential-free staging HTTP(S) URL')
     .option('--production-url <url>', 'Optional credential-free production HTTP(S) URL')
     .option(
       '--out <path>',
-      'Output manifest path inside --repo/cwd (default: qulib.manifest.json)',
-      'qulib.manifest.json'
+      'Output manifest path inside --repo/cwd (default: .qulib/qulib.manifest.json — keep client manifests local/gitignored)',
+      '.qulib/qulib.manifest.json'
     )
     .option('--json', 'Emit JSON output to stdout', false)
     .action(

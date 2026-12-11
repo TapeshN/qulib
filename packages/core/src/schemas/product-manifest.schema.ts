@@ -2,10 +2,11 @@ import { z } from 'zod';
 import { CredentialFreeHttpUrlSchema } from '../security/url-safety.js';
 
 /**
- * Secret-reference URI schema for `qulib.manifest.json`.
+ * Secret-reference URI schema for `.qulib/qulib.manifest.json`.
  *
- * Manifests are checked into version control and shared across local and frontier
- * agents; raw secrets, passwords, API keys, and tokens MUST never appear in them.
+ * Manifests are kept in private local workspaces (`.qulib/` or `~/.qulib/`, never
+ * committed to public repositories) and shared across local and frontier agents;
+ * raw secrets, passwords, API keys, and tokens MUST never appear in them.
  * All credential references use opaque `vault://<path>` pointers resolved out-of-band.
  */
 export const VAULT_REF_PATTERN = /^vault:\/\/[a-z0-9][a-z0-9._/-]{1,120}$/i;
@@ -290,7 +291,69 @@ export const ProductToolsSchema = z
   .strict();
 
 export const SpecFormatSchema = z.enum(['gherkin_bdd', 'playwright_ts', 'cypress_mocha']);
-export const SpecLayerSchema = z.enum(['fe', 'api', 'etl', 'db']);
+export const SpecLayerSchema = z.enum([
+  'fe',
+  'be',
+  'api',
+  'middleware',
+  'etl',
+  'webhooks',
+  'jobs',
+  'mobile',
+  'db',
+  'integrations',
+]);
+export type SpecLayer = z.infer<typeof SpecLayerSchema>;
+
+export const PriorityLevelSchema = z.enum(['p0', 'p1', 'p2', 'p3']);
+export type PriorityLevel = z.infer<typeof PriorityLevelSchema>;
+
+export const SuiteSlicesSchema = z
+  .object({
+    smokeMaxScenarios: z.number().int().min(1).max(200).optional(),
+    autoPromoteBugRegressionsToSmoke: z.boolean().default(true),
+    ticketDiffTriggersSanity: z.boolean().default(true),
+  })
+  .strict();
+export type SuiteSlices = z.infer<typeof SuiteSlicesSchema>;
+
+export const ParameterizationPolicySchema = z.enum([
+  'cucumber-datatable-and-placeholders',
+  'inline-literals',
+]);
+export type ParameterizationPolicy = z.infer<typeof ParameterizationPolicySchema>;
+
+export const CanonicalStanzaSchema = z
+  .object({
+    keyword: z.enum(['Given', 'When', 'Then']),
+    pattern: secretFreeString(1, 240, 'standards.spec.canonicalStanzas[].pattern'),
+    requiresDataTable: z.boolean().optional(),
+    dataTableColumns: z
+      .array(secretFreeString(1, 64, 'standards.spec.canonicalStanzas[].dataTableColumns'))
+      .max(16)
+      .optional(),
+  })
+  .strict();
+export type CanonicalStanza = z.infer<typeof CanonicalStanzaSchema>;
+
+export const DomainGlossaryEntrySchema = z
+  .object({
+    preferred: secretFreeString(1, 80, 'standards.spec.domainGlossary[].preferred'),
+    avoid: z
+      .array(secretFreeString(1, 80, 'standards.spec.domainGlossary[].avoid'))
+      .min(1)
+      .max(16),
+  })
+  .strict();
+export type DomainGlossaryEntry = z.infer<typeof DomainGlossaryEntrySchema>;
+
+export const DEFAULT_PRIORITY_LEVELS: PriorityLevel[] = ['p0', 'p1', 'p2', 'p3'];
+export const DEFAULT_TAG_BUDGET_PER_SCENARIO = 4;
+export const DEFAULT_SUITE_SLICES: SuiteSlices = {
+  smokeMaxScenarios: 25,
+  autoPromoteBugRegressionsToSmoke: true,
+  ticketDiffTriggersSanity: true,
+};
 
 export const SpecStandardsSchema = z
   .object({
@@ -299,6 +362,14 @@ export const SpecStandardsSchema = z
     enforceSingleLayerPerSpec: z.boolean(),
     requiredTags: z.array(secretFreeString(1, 64, 'standards.spec.requiredTags')),
     traceabilityTagPrefix: secretFreeString(1, 64, 'standards.spec.traceabilityTagPrefix').optional(),
+    priorityLevels: z.array(PriorityLevelSchema).min(1).default(DEFAULT_PRIORITY_LEVELS),
+    tagBudgetPerScenario: z.number().int().min(2).max(6).default(DEFAULT_TAG_BUDGET_PER_SCENARIO),
+    suiteSlices: SuiteSlicesSchema.default(DEFAULT_SUITE_SLICES),
+    parameterizationPolicy: ParameterizationPolicySchema.default(
+      'cucumber-datatable-and-placeholders'
+    ),
+    canonicalStanzas: z.array(CanonicalStanzaSchema).max(64).default([]),
+    domainGlossary: z.array(DomainGlossaryEntrySchema).max(64).default([]),
   })
   .strict();
 
@@ -417,6 +488,7 @@ export const QulibProductManifestSchema = z
   .strict();
 
 export type QulibProductManifest = z.infer<typeof QulibProductManifestSchema>;
+export type QulibProductManifestInput = z.input<typeof QulibProductManifestSchema>;
 
 /**
  * Constructs a validated, secret-free default `QulibProductManifest` merged with
@@ -424,7 +496,7 @@ export type QulibProductManifest = z.infer<typeof QulibProductManifestSchema>;
  * `QulibProductManifestSchema.parse` so invalid or secret-bearing overrides fail closed.
  */
 export function createDefaultProductManifest(
-  overrides?: Partial<QulibProductManifest>
+  overrides?: Partial<QulibProductManifestInput>
 ): QulibProductManifest {
   const defaults: QulibProductManifest = {
     schemaVersion: '1.0',
@@ -456,6 +528,12 @@ export function createDefaultProductManifest(
         layers: ['fe', 'api'],
         enforceSingleLayerPerSpec: true,
         requiredTags: [],
+        priorityLevels: [...DEFAULT_PRIORITY_LEVELS],
+        tagBudgetPerScenario: DEFAULT_TAG_BUDGET_PER_SCENARIO,
+        suiteSlices: { ...DEFAULT_SUITE_SLICES },
+        parameterizationPolicy: 'cucumber-datatable-and-placeholders',
+        canonicalStanzas: [],
+        domainGlossary: [],
       },
       fe: {
         runner: 'playwright',
@@ -546,7 +624,16 @@ export function createDefaultProductManifest(
           ...defaults.standards,
           ...overrides.standards,
           spec: overrides.standards.spec
-            ? { ...defaults.standards.spec, ...overrides.standards.spec }
+            ? {
+                ...defaults.standards.spec,
+                ...overrides.standards.spec,
+                suiteSlices: overrides.standards.spec.suiteSlices
+                  ? {
+                      ...defaults.standards.spec.suiteSlices,
+                      ...overrides.standards.spec.suiteSlices,
+                    }
+                  : defaults.standards.spec.suiteSlices,
+              }
             : defaults.standards.spec,
           fe: overrides.standards.fe
             ? { ...defaults.standards.fe, ...overrides.standards.fe }

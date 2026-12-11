@@ -92,6 +92,12 @@ export const HarnessConfigSchema = z.object({
     .boolean()
     .optional()
     .describe('When true (default), exercises bounded mutation-safe tabs, disclosures, and dialogs plus no-op control checks.'),
+  enableFakeMediaStream: z
+    .boolean()
+    .optional()
+    .describe(
+      'When true, launches headless Chromium with --use-fake-ui-for-media-stream and --use-fake-device-for-media-stream so WebRTC pre-join device lobbies crawl cleanly while preserving WebRTC UDP egress lockdown.'
+    ),
   maxInteractionsPerPage: z
     .number()
     .int()

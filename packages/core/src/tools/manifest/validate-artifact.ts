@@ -271,7 +271,18 @@ function validateGherkinFeature(
   }
 
   if (spec.enforceSingleLayerPerSpec) {
-    const layerTagCandidates = ['fe', 'api', 'etl', 'db'] as const;
+    const layerTagCandidates = [
+      'fe',
+      'be',
+      'api',
+      'middleware',
+      'etl',
+      'webhooks',
+      'jobs',
+      'mobile',
+      'db',
+      'integrations',
+    ] as const;
     const foundLayers = layerTagCandidates.filter((layer) => lowerTags.has(`@${layer}`));
     if (foundLayers.length > 1) {
       violations.push({
