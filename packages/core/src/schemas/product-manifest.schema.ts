@@ -27,6 +27,13 @@ export const VaultRefSchema = z
 
 export type VaultRef = z.infer<typeof VaultRefSchema>;
 
+/** Keys whose value is a credential, shared by the "=" and ":" assignment rules below. */
+const SECRET_ASSIGNMENT_KEYS =
+  'password|passwd|api_key|apiKey|client_secret|clientSecret|access_token|accessToken|refresh_token|refreshToken|private_key|privateKey';
+
+/** Values that stand in for a secret rather than being one: references, redactions, templates. */
+const SECRET_PLACEHOLDER_GUARD = '(?!vault:\\/\\/)(?!\\[REDACTED)(?!<)(?!\\{)(?!\\$)(?!process\\.env)';
+
 /**
  * Credential-free secret-pattern rules applied to every string field inside a
  * product manifest AND reused by deterministic artifact conformance validation.
@@ -39,6 +46,13 @@ const MANIFEST_SECRET_PATTERNS: ReadonlyArray<{ readonly label: string; readonly
   {
     label: 'embedded URL userinfo (user@host)',
     re: /https?:\/\/[^\s/@"'<>]+@[^\s/@"'<>]+/i,
+  },
+  {
+    // Connection strings of any scheme (postgres, mysql, mongodb+srv, redis, amqp, ftp, ssh ...)
+    // that carry userinfo before the host, with or without a password. The one exemption is
+    // the conventional password-less "git" user of SSH remotes, which is not a credential.
+    label: 'embedded connection-string userinfo (user:pass@host)',
+    re: /\b[a-z][a-z0-9+.-]{1,31}:\/\/(?!git@)[^\s/@"'<>]{1,512}@[^\s/@"'<>]/i,
   },
   {
     label: 'PEM private key block',
@@ -106,7 +120,53 @@ const MANIFEST_SECRET_PATTERNS: ReadonlyArray<{ readonly label: string; readonly
   },
   {
     label: 'inline secret assignment',
-    re: /\b(?:password|passwd|api_key|apiKey|client_secret|clientSecret|access_token|accessToken|refresh_token|refreshToken|private_key|privateKey)\s*=\s*["']?(?!vault:\/\/)(?!\[REDACTED)(?!<)(?!\{)(?!\$)(?!process\.env)[^\s"',;\r\n]{6,}/i,
+    re: new RegExp(
+      `\\b(?:${SECRET_ASSIGNMENT_KEYS})\\s*=\\s*["']?${SECRET_PLACEHOLDER_GUARD}[^\\s"',;\\r\\n]{6,}`,
+      'i'
+    ),
+  },
+  {
+    // The same keys written with a colon and a quoted value, as in JSON, an object literal or
+    // quoted YAML. A quoted value of six or more non-space characters is taken as a literal
+    // credential unless it is a placeholder, a mask (asterisks, x's), a CSS selector (login
+    // page objects map these keys to "#id", ".class" or "[attr=...]" selectors), or just names
+    // the type or the field ("string", "Password").
+    label: 'inline secret assignment (key: "value")',
+    re: new RegExp(
+      `\\b(?:${SECRET_ASSIGNMENT_KEYS})["']?\\s*:\\s*(["'])${SECRET_PLACEHOLDER_GUARD}` +
+        '(?![*xX._\\u2022-]+\\1)' +
+        '(?!(?:string|password|passwd)\\1)' +
+        '(?![#.][A-Za-z][\\w-]*\\1)' +
+        '(?!(?:(?!\\1)\\S)*\\[(?:(?!\\1)[^\\]\\s])+\\])' +
+        '(?:(?!\\1)\\S){6,}\\1',
+      'i'
+    ),
+  },
+  {
+    // The same keys written with a colon and a bare value, as in YAML or in the prose of a
+    // ticket. Bare words are everywhere after such a colon (types, identifiers, "required"),
+    // so the value must be a single token of six or more characters that holds a letter or
+    // digit plus a digit or symbol, and ends at whitespace or closing punctuation. Member
+    // access, calls and template placeholders never match.
+    label: 'inline secret assignment (key: value)',
+    re: new RegExp(
+      `\\b(?:${SECRET_ASSIGNMENT_KEYS})["']?\\s*:\\s*` +
+        '(?=[A-Za-z0-9!@#%^&*_+=~?-]*[0-9!@%^&*+=~?])' +
+        '(?=[A-Za-z0-9!@#%^&*_+=~?-]*[A-Za-z0-9])' +
+        '[A-Za-z0-9!@#%^&*_+=~?-]{6,}' +
+        '(?=$|[\\s,;)}\\]]|\\.(?:\\s|$))',
+      'i'
+    ),
+  },
+  {
+    // Azure Storage / Service Bus connection strings: AccountKey=<base64>, SharedAccessKey=<base64>.
+    label: 'Azure connection-string key (AccountKey= / SharedAccessKey=)',
+    re: /\b(?:AccountKey|SharedAccessKey)\s*=\s*[A-Za-z0-9+/]{16,}={0,2}/i,
+  },
+  {
+    // Azure SAS token: the signature parameter of a query string (?sv=...&sig=<url-encoded base64>).
+    label: 'Azure SAS signature (sig=)',
+    re: /[?&]sig=[A-Za-z0-9%+/_=-]{20,}/,
   },
 ];
 
