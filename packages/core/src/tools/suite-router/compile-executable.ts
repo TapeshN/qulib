@@ -138,6 +138,22 @@ function toBlockCommentText(text: string): string {
     .slice(0, MAX_COMMENT_TEXT_LENGTH);
 }
 
+const UNSAFE_FEATURE_PATH_CHARS = /[\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+
+/**
+ * Feature paths decide where compiled files are written. A caller-supplied path with a ".."
+ * segment could place a file outside the output directory, or normalise onto another
+ * generated file; backslashes and control characters have no place in a relative POSIX path.
+ */
+function assertSafeFeaturePath(featurePath: string): void {
+  if (UNSAFE_FEATURE_PATH_CHARS.test(featurePath) || featurePath.split('/').includes('..')) {
+    throw new Error(
+      `Unsafe feature path ${JSON.stringify(featurePath.slice(0, 120))}: feature paths must be relative POSIX paths ` +
+        'without ".." segments, backslashes or control characters.'
+    );
+  }
+}
+
 const LAYER_DIR_NAMES = new Set([
   'fe',
   'be',
@@ -830,13 +846,20 @@ export function compileExecutableSpecBundle(
     input.targetRunner ??
     (manifest.standards.fe.runner === 'playwright' ? 'playwright' : 'cypress-cucumber');
 
+  for (const feature of input.features) {
+    assertSafeFeaturePath(feature.path);
+  }
+
   const consolidated = consolidateFeatureSuite({
     features: input.features,
     manifest,
   });
 
   const normalizedParsed: ParsedFeatureDocument[] = consolidated.consolidatedFeatures.map(
-    (doc, idx) => ensureFeatureStandardsTags(parseFeatureDocument(doc), manifest, idx)
+    (doc, idx) => {
+      assertSafeFeaturePath(doc.path);
+      return ensureFeatureStandardsTags(parseFeatureDocument(doc), manifest, idx);
+    }
   );
 
   const rawFiles: Array<{
