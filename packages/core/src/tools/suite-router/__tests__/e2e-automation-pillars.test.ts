@@ -615,6 +615,8 @@ describe('Pillar 6 — Self-Improving Ledger, 3-Layer Prompt Compiler & CLI Subc
   it('stores deduplicated secret-free corrections with 0600 permissions and compiles 3-layer prompt within byte budgets', async () => {
     await withTempDir(async (dir) => {
       const ledgerPath = join(dir, '.qulib', 'corrections.jsonl');
+      // A ledger outside ~/.qulib/learning/ is only accepted inside an explicitly allowed root.
+      const ledgerOptions = { ledgerPath, allowedRoots: [dir] };
       const manifest = buildWorkspaceManifest();
 
       // Reject secret in correction record
@@ -627,7 +629,7 @@ describe('Pillar 6 — Self-Improving Ledger, 3-Layer Prompt Compiler & CLI Subc
               correction: 'Use vault ref',
               ruleDirective: 'Never emit raw keys',
             },
-            { ledgerPath }
+            ledgerOptions
           ),
         /Secret-free/
       );
@@ -643,7 +645,7 @@ describe('Pillar 6 — Self-Improving Ledger, 3-Layer Prompt Compiler & CLI Subc
           ruleDirective: 'Always assert non-blank base document canvas variance separately from annotation overlay ink.',
           severity: 'critical',
         },
-        { ledgerPath }
+        ledgerOptions
       );
       assert.equal(first.deduplicated, false);
       assert.equal(first.record.occurrences, 1);
@@ -658,7 +660,7 @@ describe('Pillar 6 — Self-Improving Ledger, 3-Layer Prompt Compiler & CLI Subc
           ruleDirective: 'Always assert non-blank base document canvas variance separately from annotation overlay ink.',
           severity: 'critical',
         },
-        { ledgerPath }
+        ledgerOptions
       );
       assert.equal(second.deduplicated, true);
       assert.equal(second.record.occurrences, 2);
@@ -674,7 +676,7 @@ describe('Pillar 6 — Self-Improving Ledger, 3-Layer Prompt Compiler & CLI Subc
             ruleDirective: `Canonical rule #${i}: always reuse parameterized workspace personas DataTables instead of inline literals.`,
             severity: 'medium',
           },
-          { ledgerPath }
+          ledgerOptions
         );
       }
 
@@ -683,7 +685,7 @@ describe('Pillar 6 — Self-Improving Ledger, 3-Layer Prompt Compiler & CLI Subc
         assert.equal(st.mode & 0o777, 0o600, 'correction ledger must be owner-only 0600');
       }
 
-      const ledger = await readCorrectionLedger({ ledgerPath });
+      const ledger = await readCorrectionLedger(ledgerOptions);
       assert.equal(ledger.length, 16);
       assert.equal(ledger[0]?.category, 'blank_viewport_oracle', 'critical rule sorted first');
 
@@ -793,7 +795,8 @@ describe('Pillar 6 — Self-Improving Ledger, 3-Layer Prompt Compiler & CLI Subc
           ledgerPath,
           '--json',
         ],
-        { encoding: 'utf8' }
+        // A ledger outside ~/.qulib/learning/ is only accepted inside an explicitly allowed root.
+        { encoding: 'utf8', env: { ...process.env, QULIB_MCP_ALLOWED_ROOTS: dir } }
       );
       assert.equal(JSON.parse(learnOut).record.category, 'blank_viewport_oracle');
     });

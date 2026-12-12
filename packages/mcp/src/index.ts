@@ -2672,7 +2672,7 @@ export const RecordCorrectionInputSchema = z.object({
     .max(512)
     .optional()
     .describe(
-      'Optional absolute path to a private local JSONL ledger (default: ~/.qulib/learning/corrections.jsonl; never commit client ledgers to public GitHub).'
+      'Optional absolute path to a private local JSONL ledger (default: ~/.qulib/learning/corrections.jsonl; never commit client ledgers to public GitHub). Must be inside ~/.qulib/learning/, or inside QULIB_MCP_ALLOWED_ROOTS when the host configures it; symlinks and files holding anything other than ledger records are refused.'
     ),
 });
 
@@ -2691,8 +2691,9 @@ export async function handleRecordCorrection(
           undefined
         );
       }
+      // Location confinement (default ledger directory, or QULIB_MCP_ALLOWED_ROOTS when set),
+      // symlink refusal and the non-ledger-content check all live in appendCorrectionRecord.
       resolvedLedger = resolve(norm);
-      assertWithinConfiguredMcpRoots(resolvedLedger, 'ledgerPath');
     }
 
     const validRecord = AppendCorrectionInputSchema.parse({
@@ -2747,7 +2748,9 @@ export const CompileTurnPromptInputSchema = z.object({
     .min(1)
     .max(512)
     .optional()
-    .describe('Optional absolute path to a private JSONL correction ledger to read when corrections[] is omitted'),
+    .describe(
+      'Optional absolute path to a private JSONL correction ledger to read when corrections[] is omitted. Must be inside ~/.qulib/learning/, or inside QULIB_MCP_ALLOWED_ROOTS when the host configures it.'
+    ),
   targetLayer: SpecLayerSchema.optional(),
   taskContext: z.string().max(8192).optional(),
   maxCapsuleBytes: z.number().int().min(256).max(16384).optional(),
@@ -2769,8 +2772,8 @@ export async function handleCompileTurnPrompt(
           undefined
         );
       }
+      // readCorrectionLedger confines the path exactly as appendCorrectionRecord does.
       const resolvedLedger = resolve(norm);
-      assertWithinConfiguredMcpRoots(resolvedLedger, 'ledgerPath');
       corrections = await readCorrectionLedger({
         ledgerPath: resolvedLedger,
         productName: parsed.manifest.product.name,

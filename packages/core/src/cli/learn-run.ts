@@ -148,7 +148,7 @@ export function registerLearnCommand(program: Command): void {
     .option('--archetype <id>', 'Optional UI archetype id')
     .option(
       '--ledger <path>',
-      `Private JSONL ledger path (default: ${defaultCorrectionLedgerPath()})`
+      `Private JSONL ledger path (default: ${defaultCorrectionLedgerPath()}; must be inside that directory unless QULIB_MCP_ALLOWED_ROOTS lists the directory holding it)`
     )
     .option('--json', 'Emit JSON output to stdout', false)
     .action(
@@ -173,7 +173,10 @@ export function registerLearnCommand(program: Command): void {
     .description('Compile a deterministic 3-layer Turn Prompt (Rubric + <=4KB Capsule + <=1KB Corrections)')
     .requiredOption('--manifest <path>', 'Path to local private manifest JSON')
     .requiredOption('--turn <type>', `Turn type (${TURN_TYPES.join(' | ')})`)
-    .option('--ledger <path>', `Private JSONL ledger path (default: ${defaultCorrectionLedgerPath()})`)
+    .option(
+      '--ledger <path>',
+      `Private JSONL ledger path (default: ${defaultCorrectionLedgerPath()}; must be inside that directory unless QULIB_MCP_ALLOWED_ROOTS lists the directory holding it)`
+    )
     .option('--layer <layer>', 'Optional target spec layer')
     .option('--context <text>', 'Optional secret-free task context')
     .option('--json', 'Emit JSON output to stdout', false)

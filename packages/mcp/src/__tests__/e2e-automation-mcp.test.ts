@@ -54,6 +54,7 @@ describe('MCP 0.16 E2E Automation Tools (8 new local OSS stdio tools)', () => {
   it('runs topology, archetypes, routing, benchmark, evolution, post-run judge, ledger, and turn prompt end-to-end on free OSS tier', async () => {
     await withTempDir(async (dir) => {
       const prevTier = process.env.TAP_TIER;
+      const prevAllowedRoots = process.env.QULIB_MCP_ALLOWED_ROOTS;
       process.env.TAP_TIER = 'free';
       try {
         const manifest = createDefaultProductManifest({
@@ -199,6 +200,8 @@ describe('MCP 0.16 E2E Automation Tools (8 new local OSS stdio tools)', () => {
         assert.equal(verdict.shipGate, 'no_ship');
 
         // 7. Record correction to private local ledger
+        // (a ledger outside ~/.qulib/learning/ is only accepted inside an operator-allowed root)
+        process.env.QULIB_MCP_ALLOWED_ROOTS = dir;
         const ledgerPath = join(dir, 'private-corrections.jsonl');
         const recRes = await handleRecordCorrection({
           category: 'blank_viewport_oracle',
@@ -230,6 +233,8 @@ describe('MCP 0.16 E2E Automation Tools (8 new local OSS stdio tools)', () => {
         assert.ok(compiled.layers.standardsCapsule.byteLength <= 4096);
         assert.ok(compiled.layers.learnedCorrections.byteLength <= 1024);
         assert.equal(compiled.layers.learnedCorrections.includedCount, 1);
+        if (prevAllowedRoots === undefined) delete process.env.QULIB_MCP_ALLOWED_ROOTS;
+        else process.env.QULIB_MCP_ALLOWED_ROOTS = prevAllowedRoots;
 
         // 9. Compile Cypress Principal-QE Capability Profile
         const cyRes = await handleCompileCypressProfile({
@@ -318,6 +323,8 @@ describe('MCP 0.16 E2E Automation Tools (8 new local OSS stdio tools)', () => {
           if (prevMut !== undefined) process.env.QULIB_MCP_ALLOW_MUTATIONS = prevMut;
         }
       } finally {
+        if (prevAllowedRoots === undefined) delete process.env.QULIB_MCP_ALLOWED_ROOTS;
+        else process.env.QULIB_MCP_ALLOWED_ROOTS = prevAllowedRoots;
         if (prevTier === undefined) delete process.env.TAP_TIER;
         else process.env.TAP_TIER = prevTier;
       }
