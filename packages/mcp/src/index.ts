@@ -76,6 +76,7 @@ import {
   AppendCorrectionInputSchema,
   appendCorrectionRecord,
   readCorrectionLedger,
+  MIN_MAX_CORRECTIONS_BYTES,
   TurnTypeSchema,
   compileEvolvableTurnPrompt,
 } from '@qulib/core';
@@ -2754,7 +2755,7 @@ export const CompileTurnPromptInputSchema = z.object({
   targetLayer: SpecLayerSchema.optional(),
   taskContext: z.string().max(8192).optional(),
   maxCapsuleBytes: z.number().int().min(256).max(16384).optional(),
-  maxCorrectionsBytes: z.number().int().min(128).max(4096).optional(),
+  maxCorrectionsBytes: z.number().int().min(MIN_MAX_CORRECTIONS_BYTES).max(4096).optional(),
 });
 
 export async function handleCompileTurnPrompt(

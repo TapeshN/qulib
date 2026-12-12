@@ -35,6 +35,42 @@ export type CorrectionCategory = z.infer<typeof CorrectionCategorySchema>;
 export const CorrectionSeveritySchema = z.enum(['critical', 'high', 'medium', 'low']);
 export type CorrectionSeverity = z.infer<typeof CorrectionSeveritySchema>;
 
+export const MAX_RULE_DIRECTIVE_CHARS = 240;
+
+const DIRECTIVE_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+const DIRECTIVE_CODE_FENCE = /`{3,}|~{3,}/;
+const DIRECTIVE_HEADING_MARKER = /(?:^|\s)#+(?=\s|$)/;
+
+/**
+ * A rule directive is replayed into later prompts, so it has to stay one plain line of text:
+ * no line breaks or control characters, no code fences, no markdown heading markers. Returns
+ * what was found, or `null` when the directive is clean. ("issue #12" and "C#" are fine: a
+ * heading marker is a run of "#" standing on its own.)
+ */
+function findDirectiveViolation(text: string): string | null {
+  if (DIRECTIVE_CONTROL_CHARS.test(text)) return 'a line break or control character';
+  if (DIRECTIVE_CODE_FENCE.test(text)) return 'a code fence';
+  if (DIRECTIVE_HEADING_MARKER.test(text)) return 'a markdown heading marker';
+  return null;
+}
+
+/**
+ * Reduces directive text to a single plain line for use inside a prompt: line breaks and
+ * control characters become spaces, code fences and heading markers are removed, whitespace is
+ * collapsed and the length is capped. The ledger schema refuses directives that would need
+ * this; the prompt compiler applies it anyway, so the text it emits never depends on where a
+ * record came from.
+ */
+export function sanitizeCorrectionDirective(text: string): string {
+  return text
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
+    .replace(/`{3,}|~{3,}/g, ' ')
+    .replace(/(^|\s)#+(?=\s|$)/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_RULE_DIRECTIVE_CHARS);
+}
+
 function secretFreeText(min: number, max: number, label: string) {
   return z
     .string()
@@ -51,6 +87,18 @@ function secretFreeText(min: number, max: number, label: string) {
     });
 }
 
+function ruleDirectiveText() {
+  return secretFreeText(1, MAX_RULE_DIRECTIVE_CHARS, 'ruleDirective').superRefine((val, ctx) => {
+    const hit = findDirectiveViolation(val);
+    if (hit) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `ruleDirective must be a single plain-text line: detected ${hit}.`,
+      });
+    }
+  });
+}
+
 export const CorrectionRecordSchema = z
   .object({
     id: secretFreeText(4, 96, 'id'),
@@ -61,7 +109,7 @@ export const CorrectionRecordSchema = z
     archetype: secretFreeText(1, 80, 'archetype').optional(),
     mistake: secretFreeText(1, 400, 'mistake'),
     correction: secretFreeText(1, 500, 'correction'),
-    ruleDirective: secretFreeText(1, 240, 'ruleDirective'),
+    ruleDirective: ruleDirectiveText(),
     severity: CorrectionSeveritySchema.default('high'),
     occurrences: z.number().int().min(1).max(10000).default(1),
   })
@@ -79,7 +127,7 @@ export const AppendCorrectionInputSchema = z
     archetype: secretFreeText(1, 80, 'archetype').optional(),
     mistake: secretFreeText(1, 400, 'mistake'),
     correction: secretFreeText(1, 500, 'correction'),
-    ruleDirective: secretFreeText(1, 240, 'ruleDirective'),
+    ruleDirective: ruleDirectiveText(),
     severity: CorrectionSeveritySchema.optional(),
   })
   .strict();
