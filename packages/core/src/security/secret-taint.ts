@@ -314,6 +314,22 @@ export function getActiveTaintedSecrets(): ReadonlySet<string> {
 }
 
 /**
+ * True when `input` contains a secret registered in the current scan's taint context
+ * (a login password, a session cookie or storage value, a redacted URL token).
+ */
+export function containsKnownSecretValue(input: string): boolean {
+  if (!input) return false;
+  const store = secretTaintStorage.getStore();
+  if (!store) return false;
+  for (const bucket of [store.high, store.low]) {
+    for (const secret of bucket) {
+      if (secret.length >= MIN_SENSITIVE_TAINT_LENGTH && input.includes(secret)) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Replaces every literal occurrence of any known tainted secret (longest-first)
  * in `input` with `[REDACTED_SECRET]`.
  */

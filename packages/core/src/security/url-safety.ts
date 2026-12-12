@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  containsKnownSecretValue,
   getActiveTaintedSecrets,
   registerTaintedSecret,
   scrubKnownSecretValues,
@@ -203,6 +204,12 @@ export function sanitizeUrlPathname(pathname: string, taintedOut?: Set<string>):
       if (isHighEntropy || !/^[a-z]{2,12}$/i.test(seg)) {
         registerTaintedSecret(seg, { priority: 'low' });
       }
+      if (taintedOut) taintedOut.add(seg);
+      outSegments.push(':redacted-token');
+    } else if (containsKnownSecretValue(seg)) {
+      // The segment carries a secret this scan already holds (the login password, a session
+      // value). An application can echo one into a link or request path, where nothing about
+      // it looks like a token, so shape heuristics alone would let it through to the output.
       if (taintedOut) taintedOut.add(seg);
       outSegments.push(':redacted-token');
     } else {
