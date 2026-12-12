@@ -198,9 +198,38 @@ export const DEFAULT_DOMAIN_SCOPE: DomainScope = {
   criticalInvariants: [],
 };
 
+export const PRODUCT_NAME_MAX_LENGTH = 100;
+
+/**
+ * `product.name` is copied into generated test source, prompt capsules, reports and log lines,
+ * so it is held to a plain display-name alphabet: letters, combining marks and digits of any
+ * script, plus space, ".", "_" and "-". It must start with a letter or digit and must not end
+ * with a space. That leaves no room for comment terminators, quotes, backticks, markup or line
+ * breaks, and a name can never be "." / ".." or look like a command-line flag.
+ */
+export const PRODUCT_NAME_PATTERN = /^[\p{L}\p{N}](?:[\p{L}\p{M}\p{N} ._-]*[\p{L}\p{M}\p{N}._-])?$/u;
+
+const ProductNameSchema = z
+  .string()
+  .min(1)
+  .max(PRODUCT_NAME_MAX_LENGTH)
+  .regex(
+    PRODUCT_NAME_PATTERN,
+    'product.name may contain only letters, digits, spaces, ".", "_" and "-", must start with a letter or digit, and must not end with a space'
+  )
+  .superRefine((val, ctx) => {
+    const hit = findSecretViolationInString(val);
+    if (hit) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Secret-free manifest policy violation in product.name: detected ${hit}. Replace raw secrets with a vault:// reference.`,
+      });
+    }
+  });
+
 export const ProductInfoSchema = z
   .object({
-    name: secretFreeString(1, 160, 'product.name'),
+    name: ProductNameSchema,
     surfaces: z.array(ProductSurfaceSchema).min(1),
     frameworks: z
       .object({

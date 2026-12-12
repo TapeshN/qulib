@@ -384,6 +384,8 @@ export type { ComputeProvenanceOptions } from './tools/scoring/provenance.js';
 // Product & FE/BE Engineering Standards Manifest (0.16)
 export {
   VAULT_REF_PATTERN,
+  PRODUCT_NAME_PATTERN,
+  PRODUCT_NAME_MAX_LENGTH,
   VaultRefSchema,
   ManifestHttpUrlSchema,
   ProductSurfaceSchema,

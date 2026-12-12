@@ -2,6 +2,8 @@ import { lstat, opendir, realpath } from 'node:fs/promises';
 import { basename, join, resolve, sep } from 'node:path';
 import {
   ManifestHttpUrlSchema,
+  PRODUCT_NAME_MAX_LENGTH,
+  PRODUCT_NAME_PATTERN,
   QulibProductManifestSchema,
   createDefaultProductManifest,
   findSecretViolationInString,
@@ -232,13 +234,24 @@ function hasDepPrefix(deps: ReadonlySet<string>, prefix: string): boolean {
   return false;
 }
 
+/**
+ * Reduces a package / directory / caller-supplied name to one `product.name` accepts
+ * (`PRODUCT_NAME_PATTERN`, `PRODUCT_NAME_MAX_LENGTH`): unsupported characters become "-",
+ * leading punctuation is dropped, and anything left empty or secret-shaped falls back to
+ * `unnamed-product`.
+ */
 function sanitizeProductName(raw: string): string {
   const withoutScope = raw.replace(/^@[^/]+\//, '').trim();
-  const cleaned = withoutScope.replace(/[^A-Za-z0-9._ -]/g, '-').replace(/\s+/g, ' ').trim();
-  if (!cleaned || findSecretViolationInString(cleaned)) {
+  const cleaned = withoutScope
+    .replace(/[^A-Za-z0-9._ -]/g, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/^[^A-Za-z0-9]+/, '')
+    .slice(0, PRODUCT_NAME_MAX_LENGTH)
+    .trim();
+  if (!cleaned || !PRODUCT_NAME_PATTERN.test(cleaned) || findSecretViolationInString(cleaned)) {
     return 'unnamed-product';
   }
-  return cleaned.slice(0, 160);
+  return cleaned;
 }
 
 /**
