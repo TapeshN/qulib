@@ -23,6 +23,103 @@ export interface PlannedFeatureFile {
   domain: string;
   rationale: string;
   starterScenarioTitles: string[];
+  starterWhenStep: string;
+  starterThenStep: string;
+}
+
+/**
+ * Generates complete, falsifiable Principal-QE `When` and `Then` Gherkin clauses
+ * for every `SpecLayer` (never noun-phrase fragments without a verb/assertion).
+ */
+export function buildStarterStepsForLayer(
+  layer: SpecLayer,
+  domain: string,
+  manifest: QulibProductManifest
+): { whenStep: string; thenStep: string } {
+  const p95 = manifest.standards.be.defaultP95BudgetMs;
+  switch (layer) {
+    case 'fe':
+      return {
+        whenStep: `the persona completes the primary "${domain}" user workflow`,
+        thenStep: `the "${domain}" view renders non-blank content with zero console errors or HTTP 5xx responses`,
+      };
+    case 'be':
+    case 'api':
+      return {
+        whenStep: `the API client sends valid and malformed requests to the "${domain}" endpoints`,
+        thenStep: `valid requests return schema-conformant JSON within ${p95}ms and malformed payloads are rejected with 4xx`,
+      };
+    case 'middleware':
+      return {
+        whenStep: `an unauthenticated client and a non-admin persona request protected "${domain}" routes`,
+        thenStep: `unauthenticated requests receive 401 or redirect to sign-in and unauthorized roles are denied with 403`,
+      };
+    case 'etl':
+      return {
+        whenStep: `multi-format input fixtures are processed by the "${domain}" conversion worker`,
+        thenStep: `every completed derivative passes magic-byte, non-empty byte-size, and non-blank page verification`,
+      };
+    case 'webhooks':
+      return {
+        whenStep: `unsigned, valid, and duplicate "${domain}" webhook deliveries are sent to the receiver`,
+        thenStep: `invalid signatures are rejected with 401 and duplicate valid deliveries are handled idempotently`,
+      };
+    case 'jobs':
+      return {
+        whenStep: `the "${domain}" background job processes queued items across transient retries`,
+        thenStep: `every item reaches terminal completion exactly once with zero duplicate side effects`,
+      };
+    case 'mobile':
+      return {
+        whenStep: `the persona completes the primary "${domain}" workflow on mobile viewports`,
+        thenStep: `all controls remain interactive without horizontal overflow or clipped content`,
+      };
+    case 'db':
+      return {
+        whenStep: `scoped and cross-tenant queries execute against "${domain}" persistence tables`,
+        thenStep: `relational constraints are enforced and cross-tenant rows remain strictly isolated`,
+      };
+    case 'integrations':
+      return {
+        whenStep: `the "${domain}" external integration responds with 200, 503, and timeout faults`,
+        thenStep: `valid payloads persist cleanly and upstream faults degrade gracefully without corrupting state`,
+      };
+  }
+}
+
+function buildStarterPersonaTable(manifest: QulibProductManifest): string[] {
+  // Prefer staging/preview personas first, then production/custom, deduplicated by id
+  const tierOrder: Record<string, number> = {
+    staging: 0,
+    preview: 1,
+    custom: 2,
+    production: 3,
+  };
+  const orderedEnvs = [...manifest.environments].sort(
+    (a, b) => (tierOrder[a.tier] ?? 9) - (tierOrder[b.tier] ?? 9)
+  );
+
+  const seenIds = new Set<string>();
+  const rows: string[] = [];
+  for (const env of orderedEnvs) {
+    for (const persona of env.personas ?? []) {
+      const key = persona.id.trim().toLowerCase();
+      if (!key || seenIds.has(key)) continue;
+      seenIds.add(key);
+      rows.push(`| ${persona.id} | ${persona.role} |`);
+    }
+  }
+
+  if (rows.length > 0) {
+    return ['| user_id | role |', ...rows];
+  }
+
+  return [
+    '| user_id | role |',
+    '| qa-admin-1 | admin |',
+    '| qa-member-1 | member |',
+    '| qa-viewer-1 | viewer |',
+  ];
 }
 
 export interface SuiteTopologyArchitecture {
@@ -212,11 +309,20 @@ export function architectProductSuiteTopology(
   const featurePlan: PlannedFeatureFile[] = [];
   const plannedPathSet = new Set<string>();
 
-  const addFeature = (item: PlannedFeatureFile): void => {
-    if (plannedPathSet.has(item.path)) {
-      const existing = featurePlan.find((f) => f.path === item.path);
+  const addFeature = (
+    item: Omit<PlannedFeatureFile, 'starterWhenStep' | 'starterThenStep'> &
+      Partial<Pick<PlannedFeatureFile, 'starterWhenStep' | 'starterThenStep'>>
+  ): void => {
+    const defaults = buildStarterStepsForLayer(item.layer, item.domain, manifest);
+    const complete: PlannedFeatureFile = {
+      ...item,
+      starterWhenStep: item.starterWhenStep ?? defaults.whenStep,
+      starterThenStep: item.starterThenStep ?? defaults.thenStep,
+    };
+    if (plannedPathSet.has(complete.path)) {
+      const existing = featurePlan.find((f) => f.path === complete.path);
       if (existing) {
-        for (const title of item.starterScenarioTitles) {
+        for (const title of complete.starterScenarioTitles) {
           if (!existing.starterScenarioTitles.includes(title)) {
             existing.starterScenarioTitles.push(title);
           }
@@ -224,8 +330,8 @@ export function architectProductSuiteTopology(
       }
       return;
     }
-    plannedPathSet.add(item.path);
-    featurePlan.push(item);
+    plannedPathSet.add(complete.path);
+    featurePlan.push(complete);
   };
 
   // 2. Plan archetype-driven features first (highest pitfall value)
@@ -372,12 +478,7 @@ export function architectProductSuiteTopology(
 
   const directories = [...new Set(featurePlan.map((f) => f.directory))].sort();
   const canonicalStarterStanzas = buildStarterStanzas(activeLayers, manifest);
-  const starterPersonaTable = [
-    '| user_id | role |',
-    '| qa-admin-1 | admin |',
-    '| qa-member-1 | member |',
-    '| qa-viewer-1 | viewer |',
-  ];
+  const starterPersonaTable = buildStarterPersonaTable(manifest);
 
   return {
     productName: manifest.product.name,

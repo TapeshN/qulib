@@ -34,6 +34,8 @@ export interface PostRunJudgeInput {
   apiErrorCount?: number;
 }
 
+export type PostRunDiagnosticCode = 'SPA_OR_ROUTE_404_MISMATCH';
+
 export interface PostRunJudgeResult {
   scenarioId: string;
   scenarioTitle?: string;
@@ -41,6 +43,7 @@ export interface PostRunJudgeResult {
   shipGate: PostRunShipGate;
   confidence: number;
   overridesFalseGreen: boolean;
+  diagnosticCodes?: PostRunDiagnosticCode[];
   viewportIntegrity?: ViewportRenderIntegrityResult;
   evidence: string[];
   recommendedActions: string[];
@@ -173,14 +176,53 @@ export function evaluatePostRunVerdict(input: PostRunJudgeInput): PostRunJudgeRe
     };
   }
 
-  // 3. Runner failed / timed out — classify suite drift vs verified product defect
+  // 3. Runner failed / timed out — classify SPA/route 404 mismatch, suite drift, vs verified product defect
   const failureMsg = input.failureMessage ?? '';
+  const authBoundaryContext =
+    /(?:auth|rbac|middleware|protected|login|sign-?in|session|boundary|unauthenticated|401|403)/i.test(
+      `${input.scenarioId} ${input.scenarioTitle ?? ''} ${failureMsg}`
+    );
+  const notFoundResponses = (input.httpResponses ?? []).filter((r) => r.status === 404);
+  const non404AuthClientErrors = (input.httpResponses ?? []).filter(
+    (r) => r.status === 401 || r.status === 403
+  );
+
+  if (
+    authBoundaryContext &&
+    notFoundResponses.length > 0 &&
+    apiErrors === 0 &&
+    !hasUncaughtRuntimeError
+  ) {
+    evidence.push(
+      `[SPA_OR_ROUTE_404_MISMATCH] Auth-boundary check hit HTTP 404 on probed route(s): ${notFoundResponses.slice(0, 3).map((r) => r.url).join(', ')} (0 HTTP 5xx, 0 runtime crashes).`
+    );
+    if (failureMsg) {
+      evidence.push(`Failure detail: ${failureMsg.slice(0, 180)}`);
+    }
+    recommendedActions.push(
+      'Capture the post-login workspace URL dynamically (from the authenticated landing route or live route inventory) instead of probing a hardcoded route path.'
+    );
+    return {
+      scenarioId: input.scenarioId,
+      ...(input.scenarioTitle ? { scenarioTitle: input.scenarioTitle } : {}),
+      verdict: 'false_failure_suite_drift',
+      shipGate: 'self_heal_required',
+      confidence: 0.91,
+      overridesFalseGreen: false,
+      diagnosticCodes: ['SPA_OR_ROUTE_404_MISMATCH'],
+      ...(viewportIntegrity ? { viewportIntegrity } : {}),
+      evidence,
+      recommendedActions,
+    };
+  }
+
   const looksLikeSelectorDrift =
     Boolean(input.selectorDriftDetected) ||
     SELECTOR_DRIFT_ERROR_PATTERNS.some((re) => re.test(failureMsg));
   const looksLikeProductDefect =
     apiErrors > 0 ||
     hasUncaughtRuntimeError ||
+    non404AuthClientErrors.length > 0 ||
     client4xxCritical.length > 0 ||
     PRODUCT_RUNTIME_ERROR_PATTERNS.some((re) => re.test(failureMsg));
 

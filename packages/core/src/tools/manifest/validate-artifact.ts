@@ -53,11 +53,72 @@ const GHERKIN_RAW_SELECTOR_PATTERNS: ReadonlyArray<{ readonly label: string; rea
 const HARDCODED_HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>]+/i;
 
 const HARD_WAIT_PATTERNS: ReadonlyArray<RegExp> = [
-  /\bwaitForTimeout\s*\(\s*\d+/,
-  /\bcy\.wait\s*\(\s*\d+/,
+  /\bwaitForTimeout\s*\(\s*[^)\s][^)]*\)/,
   /(?:^|[^\w$])wait\s*\(\s*\d+\s*\)/,
-  /\bsleep\s*\(\s*\d+/,
+  /\bsleep\s*\(\s*[^)\s][^)]*\)/,
   /\bsetTimeout\s*\([^,\r\n]+,\s*\d+/,
+];
+
+/**
+ * Flags ANY `cy.wait(<arg>)` whose argument is NOT a Cypress network alias string
+ * (`'@alias'`, `"@alias"`, `` `@alias` ``) or an array of alias strings (`['@a', '@b']`).
+ * Catches both numeric literals (`cy.wait(1500)`) and variable-masked sleeps
+ * (`cy.wait(clickPauseMs)`, `cy.wait(HUMAN_CLICK_PAUSE_MS)`).
+ */
+function hasNonAliasCyWait(line: string): boolean {
+  const cyWaitRe = /\bcy\.wait\s*\(/g;
+  let match: RegExpExecArray | null;
+  while ((match = cyWaitRe.exec(line)) !== null) {
+    const startIdx = match.index + match[0].length;
+    const rest = line.slice(startIdx).trimStart();
+    // Single alias literal: '@foo', "@foo", `@foo`
+    if (/^['"`]@/.test(rest)) {
+      continue;
+    }
+    // Array of alias literals: ['@a', '@b']
+    if (rest.startsWith('[')) {
+      const closeBracket = rest.indexOf(']');
+      if (closeBracket > 1) {
+        const inner = rest.slice(1, closeBracket).trim();
+        const items = inner
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (items.length > 0 && items.every((item) => /^['"`]@[^'"`]+['"`]$/.test(item))) {
+          continue;
+        }
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+const FORCE_ACTION_RE =
+  /\.(?:click|check|uncheck|trigger)\s*\([^)\r\n]*\{[^}\r\n]*\bforce\s*:\s*true\b/i;
+
+const ALLOW_FORCE_COMMENT_RE = /\/\/\s*qulib-allow-force\s*:/i;
+
+const DISJUNCTIVE_ASSERTION_RE =
+  /\bexpect\s*\([^)\r\n]*\|\|[^)\r\n]*\)\s*\.(?:to\.(?:equal|eq|eql|be\.true)|toBe|toEqual)\b/;
+
+const PENDING_RETURN_RE = /\breturn\s+['"`]pending['"`]\s*;?/;
+
+const WHEN_OR_THEN_DEF_RE = /^\s*(?:When|Then)\s*\(/;
+
+const BRITTLE_DOM_TRAVERSAL_PATTERNS: ReadonlyArray<{ readonly label: string; readonly re: RegExp }> = [
+  {
+    label: ".parents('div').find(...) structural traversal",
+    re: /\.parents\s*\(\s*['"`]div['"`]\s*\)\s*\.find\s*\(/i,
+  },
+  {
+    label: '.parent().parent() chained structural traversal',
+    re: /\.parent\s*\(\s*\)\s*\.parent\s*\(\s*\)/,
+  },
+  {
+    label: "unanchored .filter(':visible').last() traversal",
+    re: /\.filter\s*\(\s*['"`]:visible['"`]\s*\)\s*\.last\s*\(\s*\)/i,
+  },
 ];
 
 const TEST_ID_LITERAL_PATTERNS: ReadonlyArray<RegExp> = [
@@ -194,7 +255,7 @@ function isCommentOnlyLine(trimmed: string): boolean {
 function checkHardcodedWaitsInLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed || isCommentOnlyLine(trimmed)) return false;
-  return HARD_WAIT_PATTERNS.some((re) => re.test(line));
+  return hasNonAliasCyWait(line) || HARD_WAIT_PATTERNS.some((re) => re.test(line));
 }
 
 function validateGherkinFeature(
@@ -302,25 +363,90 @@ function validateTestCode(
   const { fe } = manifest.standards;
   const casingRe = CASING_REGEX[fe.testIdCasing];
   const isSpecFile = Boolean(fileName && SPEC_FILE_RE.test(fileName));
+  let inWhenOrThenStep = false;
+  let stepBraceDepth = 0;
 
   for (let idx = 0; idx < lines.length; idx += 1) {
     const line = lines[idx]!;
     const trimmed = line.trim();
     if (!trimmed || isCommentOnlyLine(trimmed)) continue;
 
-    if (fe.asyncPolicy === 'poll-only-no-hard-waits' && checkHardcodedWaitsInLine(line)) {
+    // Strip trailing JS comments while preserving http://, https://, and vault:// schemes
+    const codePart = line.replace(/(^|[^:])\/\/.*$/, '$1');
+
+    // Track whether we are inside a When(...) or Then(...) Cucumber step definition body
+    if (WHEN_OR_THEN_DEF_RE.test(line)) {
+      inWhenOrThenStep = true;
+      stepBraceDepth = 0;
+    }
+    if (inWhenOrThenStep) {
+      for (const ch of codePart) {
+        if (ch === '{') stepBraceDepth += 1;
+        else if (ch === '}') stepBraceDepth -= 1;
+      }
+      if (PENDING_RETURN_RE.test(codePart)) {
+        violations.push({
+          code: 'WEAK_OR_DISJUNCTIVE_ASSERTION',
+          message:
+            'Silent mid-step skip (`return "pending"`) inside a When/Then step definition masks failures; assert deterministic behavior or fail explicitly.',
+          line: idx + 1,
+        });
+      }
+      if (stepBraceDepth <= 0 && /\}\s*\)\s*;?\s*$/.test(codePart)) {
+        inWhenOrThenStep = false;
+        stepBraceDepth = 0;
+      }
+    }
+
+    if (fe.asyncPolicy === 'poll-only-no-hard-waits' && checkHardcodedWaitsInLine(codePart)) {
       violations.push({
         code: 'HARDCODED_WAIT_FORBIDDEN',
         message:
-          'Hardcoded numeric wait/sleep is forbidden under standards.fe.asyncPolicy="poll-only-no-hard-waits". Poll for deterministic UI or network state instead.',
+          'Hardcoded or variable-masked wait/sleep is forbidden under standards.fe.asyncPolicy="poll-only-no-hard-waits". Wait on Cypress "@alias" network intercepts or poll deterministic UI state instead.',
         line: idx + 1,
       });
+    }
+
+    // Actionability bypass (`{ force: true }`) unless `.selectFile(` or explicit `// qulib-allow-force:` justification
+    if (
+      FORCE_ACTION_RE.test(codePart) &&
+      !/\.selectFile\s*\(/i.test(codePart) &&
+      !ALLOW_FORCE_COMMENT_RE.test(line)
+    ) {
+      violations.push({
+        code: 'FORCE_ACTION_FORBIDDEN',
+        message:
+          'Actionability bypass `{ force: true }` on click/check/uncheck/trigger hides obscured or disabled UI bugs. Fix actionability or document an explicit `// qulib-allow-force: <reason>` justification.',
+        line: idx + 1,
+      });
+    }
+
+    // Disjunctive boolean assertions (`expect(a || b).to.equal(true)` / `.toBe(true)`)
+    if (DISJUNCTIVE_ASSERTION_RE.test(codePart)) {
+      violations.push({
+        code: 'WEAK_OR_DISJUNCTIVE_ASSERTION',
+        message:
+          'Disjunctive assertion (`expect(a || b)...`) weakens falsifiability; assert the exact expected outcome for the scenario.',
+        line: idx + 1,
+      });
+    }
+
+    // Brittle DOM traversal in specs, Page Objects (*Page.ts), and step definitions (*.steps.ts)
+    for (const { label, re } of BRITTLE_DOM_TRAVERSAL_PATTERNS) {
+      if (re.test(codePart)) {
+        violations.push({
+          code: 'BRITTLE_DOM_TRAVERSAL',
+          message: `Brittle structural DOM traversal (${label}) detected; anchor directly to data-testid, ARIA role, or semantic container selectors.`,
+          line: idx + 1,
+        });
+        break;
+      }
     }
 
     for (const pattern of TEST_ID_LITERAL_PATTERNS) {
       pattern.lastIndex = 0;
       let m: RegExpExecArray | null;
-      while ((m = pattern.exec(line)) !== null) {
+      while ((m = pattern.exec(codePart)) !== null) {
         const value = m[1]?.trim();
         if (value && !casingRe.test(value)) {
           violations.push({
@@ -332,7 +458,7 @@ function validateTestCode(
       }
     }
 
-    if (fe.forbidSelectorsInSpecs && isSpecFile && BRITTLE_SPEC_SELECTOR_RE.test(line)) {
+    if (fe.forbidSelectorsInSpecs && isSpecFile && BRITTLE_SPEC_SELECTOR_RE.test(codePart)) {
       violations.push({
         code: 'FORBIDDEN_SELECTOR_IN_SPEC',
         message:

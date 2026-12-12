@@ -17,6 +17,7 @@ export {
   evaluatePostRunVerdict,
   type PostRunVerdict,
   type PostRunShipGate,
+  type PostRunDiagnosticCode,
   type PostRunHttpObservation,
   type PostRunJudgeInput,
   type PostRunJudgeResult,

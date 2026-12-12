@@ -194,6 +194,16 @@ export const EnvironmentAuthStrategySchema = z.enum([
   'magic_link',
 ]);
 
+export const EnvironmentPersonaSchema = z
+  .object({
+    id: secretFreeString(1, 64, 'environments[].personas[].id'),
+    role: secretFreeString(1, 80, 'environments[].personas[].role'),
+    usernameHint: secretFreeString(1, 160, 'environments[].personas[].usernameHint').optional(),
+    credentialRef: VaultRefSchema.optional(),
+  })
+  .strict();
+export type EnvironmentPersona = z.infer<typeof EnvironmentPersonaSchema>;
+
 export const ProductEnvironmentSchema = z
   .object({
     id: secretFreeString(1, 80, 'environments[].id'),
@@ -203,6 +213,7 @@ export const ProductEnvironmentSchema = z
     access: EnvironmentAccessSchema,
     authStrategy: EnvironmentAuthStrategySchema.optional(),
     credentialRef: VaultRefSchema.optional(),
+    personas: z.array(EnvironmentPersonaSchema).max(32).default([]),
   })
   .strict();
 

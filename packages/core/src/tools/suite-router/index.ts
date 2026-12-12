@@ -13,6 +13,7 @@ export {
   extractSliceTag,
   extractTraceabilityTag,
   parseFeatureDocument,
+  calibrateFeatureHeaderTags,
   calibrateScenarioTags,
   matchCanonicalStanza,
   serializeFeatureDocument,
@@ -34,6 +35,7 @@ export {
 } from './ui-archetypes.js';
 export {
   architectProductSuiteTopology,
+  buildStarterStepsForLayer,
   type ArchitectTopologyInput,
   type PlannedFeatureFile,
   type SuiteTopologyArchitecture,
@@ -70,3 +72,8 @@ export {
   type PriorityPromotion,
   type EvolveSuiteResult,
 } from './tag-evolution.js';
+export {
+  compileCypressCapabilityProfile,
+  type CypressCapabilityProfile,
+  type CompileCypressCapabilityProfileOptions,
+} from './cypress-capabilities.js';

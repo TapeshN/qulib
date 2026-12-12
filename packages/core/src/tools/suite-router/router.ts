@@ -7,6 +7,7 @@ import {
 import type { ApiSurface } from '../repo/api-surface.js';
 import {
   applyDomainGlossary,
+  calibrateFeatureHeaderTags,
   calibrateScenarioTags,
   computeJaccardSimilarity,
   extractSliceTag,
@@ -635,8 +636,13 @@ export function consolidateFeatureSuite(input: ConsolidateSuiteInput): Consolida
     }
 
     if (newScenarios.length > 0) {
+      const leanFeatureTags = calibrateFeatureHeaderTags(feat.featureTags, feat.layer);
+      if (feat.featureTags.length > leanFeatureTags.length) {
+        trimmedTagsCount += feat.featureTags.length - leanFeatureTags.length;
+      }
       consolidatedParsed.push({
         ...feat,
+        featureTags: leanFeatureTags,
         scenarios: newScenarios,
       });
     }

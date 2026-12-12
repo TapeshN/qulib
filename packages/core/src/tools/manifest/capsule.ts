@@ -3,6 +3,7 @@ import {
   QulibProductManifestSchema,
   type QulibProductManifest,
 } from '../../schemas/product-manifest.schema.js';
+import { compileCypressCapabilityProfile } from '../suite-router/cypress-capabilities.js';
 
 export const DEFAULT_STANDARDS_CAPSULE_MAX_BYTES = 4096;
 export const MIN_STANDARDS_CAPSULE_MAX_BYTES = 256;
@@ -146,6 +147,21 @@ export function compileStandardsCapsule(
   ];
 
   let markdown = coreLines.join('\n');
+
+  // Inject concise Principal-QE Cypress capability rubric whenever FE runner uses Cypress
+  if (fe.runner === 'cypress-cucumber' || fe.runner === 'cypress-e2e') {
+    const cyProfile = compileCypressCapabilityProfile(validated);
+    const cyBlock = `\n\n${cyProfile.compactCapsuleBlock}`;
+    if (Buffer.byteLength(markdown, 'utf8') + Buffer.byteLength(cyBlock, 'utf8') <= maxBytes) {
+      markdown = `${markdown}${cyBlock}`;
+    } else {
+      const remaining = maxBytes - Buffer.byteLength(markdown, 'utf8') - 2;
+      if (remaining > 64) {
+        markdown = `${markdown}\n\n${truncateUtf8ToMaxBytes(cyProfile.compactCapsuleBlock, remaining, '...')}`;
+      }
+    }
+  }
+
   const agentRules = codeAndPr.agentRulesMarkdown.trim();
 
   if (agentRules.length > 0) {

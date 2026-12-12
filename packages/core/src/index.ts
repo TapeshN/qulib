@@ -367,6 +367,7 @@ export {
   EnvironmentTierSchema,
   EnvironmentAccessSchema,
   EnvironmentAuthStrategySchema,
+  EnvironmentPersonaSchema,
   ProductEnvironmentSchema,
   ProductInfraSchema,
   VcsProviderSchema,
@@ -414,6 +415,7 @@ export type {
   VaultRef,
   ProductSurface,
   ReleaseCadence,
+  EnvironmentPersona,
   SpecLayer,
   PriorityLevel,
   SuiteSlices,
@@ -445,11 +447,13 @@ export {
   ALL_SPEC_LAYERS,
   layerToDirectory,
   parseFeatureDocument,
+  calibrateFeatureHeaderTags,
   calibrateScenarioTags,
   serializeFeatureDocument,
   UI_ARCHETYPE_IDS,
   detectUiArchetypesAndPitfalls,
   architectProductSuiteTopology,
+  buildStarterStepsForLayer,
   inferTargetLayerFromText,
   routeAndNormalizeScenario,
   measureSuiteStepMetrics,
@@ -457,6 +461,7 @@ export {
   suggestCompanionLayers,
   benchmarkAndRefineSuite,
   evolveSuiteFromTicketOrBug,
+  compileCypressCapabilityProfile,
 } from './tools/suite-router/index.js';
 export type {
   FeatureDocument,
@@ -492,6 +497,8 @@ export type {
   EvolveSuiteInput,
   PriorityPromotion,
   EvolveSuiteResult,
+  CypressCapabilityProfile,
+  CompileCypressCapabilityProfileOptions,
 } from './tools/suite-router/index.js';
 // Deterministic Post-Run Judge, Blank-Viewport Render Oracle & Red->Green Ship Gate (0.16)
 export {
@@ -514,6 +521,7 @@ export type {
   ViewportRenderIntegrityResult,
   PostRunVerdict,
   PostRunShipGate,
+  PostRunDiagnosticCode,
   PostRunHttpObservation,
   PostRunJudgeInput,
   PostRunJudgeResult,

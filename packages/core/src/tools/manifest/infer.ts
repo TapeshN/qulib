@@ -764,6 +764,7 @@ export async function inferProductManifestFromRepo(
       url: stagingUrl,
       access: 'protected',
       ...(inferredEnvAuth ? { authStrategy: inferredEnvAuth } : {}),
+      personas: [],
     });
   }
   if (productionUrl) {
@@ -774,6 +775,7 @@ export async function inferProductManifestFromRepo(
       url: productionUrl,
       access: 'public',
       ...(inferredEnvAuth ? { authStrategy: inferredEnvAuth } : {}),
+      personas: [],
     });
   }
 

@@ -396,6 +396,10 @@ export function benchmarkAndRefineSuite(
     const allowSmoke = normLayer === 'middleware' && currentSmokeCount() < smokeMax;
     const tagsLine = allowSmoke ? `@p0 @smoke ${traceTag}` : `@p1 ${traceTag}`;
 
+    const personaRows = topology.starterPersonaTable
+      .slice(0, 4)
+      .map((row) => `      ${row}`);
+
     const doc: FeatureDocument = {
       path: planned.path,
       content: [
@@ -405,10 +409,9 @@ export function benchmarkAndRefineSuite(
         `  ${tagsLine}`,
         `  Scenario: ${starterTitle}`,
         '    Given the following active workspace personas:',
-        '      | user_id | role |',
-        '      | qa-member-1 | member |',
-        `    When the ${normLayer.toUpperCase()} verification executes for "${planned.domain}"`,
-        `    Then ${planned.rationale.toLowerCase()}`,
+        ...personaRows,
+        `    When ${planned.starterWhenStep}`,
+        `    Then ${planned.starterThenStep}`,
         '',
       ].join('\n'),
     };

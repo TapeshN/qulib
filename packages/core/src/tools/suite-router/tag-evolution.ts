@@ -124,10 +124,32 @@ function extractDomainTokensFromPath(rawPath: string): string[] {
   );
 }
 
+const FILE_FORMAT_TOKEN_RE =
+  /\b(png|jpe?g|webp|tiff?|docx?|xlsx?|pptx?|pdf|heic|svg|gif|bmp|csv)\b/gi;
+
+function extractFileFormatTokens(text: string): string[] {
+  const found = new Set<string>();
+  for (const m of text.matchAll(FILE_FORMAT_TOKEN_RE)) {
+    const norm = m[1]!.toUpperCase().replace(/^JPEG$/, 'JPG').replace(/^TIF$/, 'TIFF');
+    found.add(norm);
+  }
+  return [...found];
+}
+
+function scenarioFullText(scen: ParsedGherkinScenario): string {
+  const stepLines = scen.steps.map((s) => {
+    const tbl = (s.dataTable ?? []).map((r) => r.join(' ')).join(' ');
+    return `${s.text} ${tbl}`;
+  });
+  const ex = (scen.examples ?? []).map((r) => r.join(' ')).join(' ');
+  return `${scen.title} ${stepLines.join(' ')} ${ex}`.toLowerCase();
+}
+
 function enforceSmokeCap(
   parsedFeatures: readonly ParsedFeatureDocument[],
   protectedScenarioIds: ReadonlySet<string>,
-  smokeMax: number
+  smokeMax: number,
+  highestPriorityProtectedIds?: ReadonlySet<string>
 ): string[] {
   const allScenarios = parsedFeatures.flatMap((f) => f.scenarios);
   const smokeScenarios = allScenarios.filter((s) => extractSliceTag(s.tags) === 'smoke');
@@ -138,10 +160,20 @@ function enforceSmokeCap(
     return p === 'p0' ? 0 : p === 'p1' ? 1 : p === 'p2' ? 2 : 3;
   };
 
-  // Never demote newly promoted target scenarios; demote lowest-priority non-protected scenarios first
-  const demotable = smokeScenarios
-    .filter((s) => !protectedScenarioIds.has(s.id))
-    .sort((a, b) => priorityRank(b) - priorityRank(a));
+  // Demote lowest-priority non-protected scenarios first; if still above cap, demote
+  // non-newly-injected protected scenarios so smokeMaxScenarios always holds.
+  const demotable = [
+    ...smokeScenarios
+      .filter((s) => !protectedScenarioIds.has(s.id))
+      .sort((a, b) => priorityRank(b) - priorityRank(a)),
+    ...smokeScenarios
+      .filter(
+        (s) =>
+          protectedScenarioIds.has(s.id) &&
+          !(highestPriorityProtectedIds?.has(s.id) ?? false)
+      )
+      .sort((a, b) => priorityRank(b) - priorityRank(a)),
+  ];
 
   const demotedIds: string[] = [];
   let excess = smokeScenarios.length - smokeMax;
@@ -386,6 +418,11 @@ export function evolveSuiteFromTicketOrBug(input: EvolveSuiteInput): EvolveSuite
   }
 
   const protectedSmokeIds = new Set<string>();
+  const newlyInjectedSmokeIds = new Set<string>();
+  const bugFormats = extractFileFormatTokens(`${bug.title} ${bug.summary}`);
+
+  let shouldInjectDedicatedGuard = false;
+  let missingFormatsForGuard: string[] = bugFormats;
 
   if (targetScenario && targetFeature) {
     const oldPriority = extractPriorityTag(targetScenario.tags) ?? 'p3';
@@ -422,91 +459,129 @@ export function evolveSuiteFromTicketOrBug(input: EvolveSuiteInput): EvolveSuite
     changelog.push(
       `Evolved existing scenario ${targetScenario.id} for verified bug ${bug.bugId}: priority ${oldPriority} -> ${newPriority}${shouldPromoteToSmoke ? ', promoted to @smoke' : ''}.`
     );
+
+    // Check whether the matched scenario actually covers the bug's file format(s) and blank-viewport pixel guard
+    const matchedText = scenarioFullText(targetScenario);
+    const matchedFormats = new Set(extractFileFormatTokens(matchedText));
+    missingFormatsForGuard = bugFormats.filter((fmt) => !matchedFormats.has(fmt));
+    const lacksBlankViewportGuard =
+      isBlankViewportBug &&
+      !/(?:non-blank|luminance\s+variance|pixel\s+variance|ink\s+ratio|blank\s+(?:base|viewport|canvas))/.test(
+        matchedText
+      );
+
+    if (lacksBlankViewportGuard || missingFormatsForGuard.length > 0) {
+      shouldInjectDedicatedGuard = true;
+    }
   } else {
-    // Compose missing regression guard scenario
-    const promotedPriority: PriorityLevel = shouldForceP0
+    shouldInjectDedicatedGuard = true;
+  }
+
+  if (shouldInjectDedicatedGuard) {
+    // Compose dedicated regression guard scenario (mandatory @p0 @smoke for blank-viewport or uncovered format defects)
+    const guardIsHighRisk = isBlankViewportBug || missingFormatsForGuard.length > 0 || shouldForceP0;
+    const promotedPriority: PriorityLevel = guardIsHighRisk
       ? 'p0'
       : bug.severity === 'high'
       ? 'p1'
       : bug.severity === 'medium'
       ? 'p2'
       : 'p3';
-    const traceTag = `@ac-${slugifyIdentifier(bug.bugId, 'BUG').toUpperCase()}`;
+    const guardShouldBeSmoke =
+      suiteSlices.autoPromoteBugRegressionsToSmoke &&
+      (guardIsHighRisk || shouldPromoteToSmoke);
+
+    const formatSuffix =
+      missingFormatsForGuard.length > 0 ? `-${missingFormatsForGuard[0]}` : '';
+    const traceTag = `@ac-${slugifyIdentifier(bug.bugId, 'BUG').toUpperCase()}${formatSuffix}`;
     const guardTags = calibrateScenarioTags({
       rawTags: [],
       layer: targetLayer,
       manifest,
       priorityOverride: promotedPriority,
-      sliceOverride: shouldPromoteToSmoke ? 'smoke' : undefined,
+      sliceOverride: guardShouldBeSmoke ? 'smoke' : undefined,
       traceabilityFallback: traceTag,
       domainSlug: domain,
     });
 
-    const existingFeat = parsedFeatures.find(
-      (f) => f.layer === targetLayer && f.path.toLowerCase().includes(`/${domain}/`)
-    );
+    const hostFeature =
+      targetFeature && targetFeature.layer === targetLayer
+        ? targetFeature
+        : parsedFeatures.find(
+            (f) => f.layer === targetLayer && f.path.toLowerCase().includes(`/${domain}/`)
+          );
     const featurePath =
-      existingFeat?.path ??
+      hostFeature?.path ??
       `${layerToDirectory(targetLayer)}/${domain}/${domain}-bug-regressions.feature`;
 
+    const formatLabel =
+      missingFormatsForGuard.length > 0
+        ? missingFormatsForGuard.join('/')
+        : bugFormats.length > 0
+        ? bugFormats.join('/')
+        : 'PNG';
+
     const guardTitle = isBlankViewportBug
-      ? `Regression guard (${bug.bugId}): uploaded image renders non-blank base viewport canvas under annotation overlay`
+      ? `Regression guard (${bug.bugId}): uploaded ${formatLabel} renders non-blank base viewport canvas under annotation overlay`
+      : missingFormatsForGuard.length > 0
+      ? `Regression guard (${bug.bugId}): ${formatLabel} format handling — ${bug.title}`
       : `Regression guard (${bug.bugId}): ${bug.title}`;
 
-    const steps = isBlankViewportBug
-      ? [
-          {
-            keyword: 'Given' as const,
-            effectiveKeyword: 'Given' as const,
-            text: 'an authenticated workspace member uploads a multi-format PNG document fixture',
-            template: 'an authenticated workspace member uploads a multi-format png document fixture',
-            line: 2,
-          },
-          {
-            keyword: 'When' as const,
-            effectiveKeyword: 'When' as const,
-            text: 'the member opens the converted document in the viewport with annotation tools active',
-            template: 'the member opens the converted document in the viewport with annotation tools active',
-            line: 3,
-          },
-          {
-            keyword: 'Then' as const,
-            effectiveKeyword: 'Then' as const,
-            text: 'the base document canvas renders non-blank pixel variance prior to annotation overlay strokes',
-            template: 'the base document canvas renders non-blank pixel variance prior to annotation overlay strokes',
-            line: 4,
-          },
-          {
-            keyword: 'And' as const,
-            effectiveKeyword: 'Then' as const,
-            text: 'every page thumbnail renders visible non-blank pixels without failed media requests',
-            template: 'every page thumbnail renders visible non-blank pixels without failed media requests',
-            line: 5,
-          },
-        ]
-      : [
-          {
-            keyword: 'Given' as const,
-            effectiveKeyword: 'Given' as const,
-            text: `the precondition for verified bug ${bug.bugId} is configured`,
-            template: 'the precondition for verified bug <param> is configured',
-            line: 2,
-          },
-          {
-            keyword: 'When' as const,
-            effectiveKeyword: 'When' as const,
-            text: `the user executes the reproduction workflow for "${bug.title}"`,
-            template: 'the user executes the reproduction workflow for "<param>"',
-            line: 3,
-          },
-          {
-            keyword: 'Then' as const,
-            effectiveKeyword: 'Then' as const,
-            text: 'the defect condition does not recur and output integrity checks pass',
-            template: 'the defect condition does not recur and output integrity checks pass',
-            line: 4,
-          },
-        ];
+    const steps =
+      isBlankViewportBug || missingFormatsForGuard.length > 0
+        ? [
+            {
+              keyword: 'Given' as const,
+              effectiveKeyword: 'Given' as const,
+              text: `an authenticated workspace member uploads a multi-format ${formatLabel} document fixture`,
+              template: `an authenticated workspace member uploads a multi-format ${formatLabel.toLowerCase()} document fixture`,
+              line: 2,
+            },
+            {
+              keyword: 'When' as const,
+              effectiveKeyword: 'When' as const,
+              text: 'the member opens the converted document in the viewport with annotation tools active',
+              template: 'the member opens the converted document in the viewport with annotation tools active',
+              line: 3,
+            },
+            {
+              keyword: 'Then' as const,
+              effectiveKeyword: 'Then' as const,
+              text: 'the base document canvas renders non-blank pixel variance prior to annotation overlay strokes',
+              template: 'the base document canvas renders non-blank pixel variance prior to annotation overlay strokes',
+              line: 4,
+            },
+            {
+              keyword: 'And' as const,
+              effectiveKeyword: 'Then' as const,
+              text: 'every page thumbnail renders visible non-blank pixels without failed media requests',
+              template: 'every page thumbnail renders visible non-blank pixels without failed media requests',
+              line: 5,
+            },
+          ]
+        : [
+            {
+              keyword: 'Given' as const,
+              effectiveKeyword: 'Given' as const,
+              text: `the precondition for verified bug ${bug.bugId} is configured`,
+              template: 'the precondition for verified bug <param> is configured',
+              line: 2,
+            },
+            {
+              keyword: 'When' as const,
+              effectiveKeyword: 'When' as const,
+              text: `the user executes the reproduction workflow for "${bug.title}"`,
+              template: 'the user executes the reproduction workflow for "<param>"',
+              line: 3,
+            },
+            {
+              keyword: 'Then' as const,
+              effectiveKeyword: 'Then' as const,
+              text: 'the defect condition does not recur and output integrity checks pass',
+              template: 'the defect condition does not recur and output integrity checks pass',
+              line: 4,
+            },
+          ];
 
     const newScenario: ParsedGherkinScenario = {
       id: traceTag.replace(/^@/, ''),
@@ -521,8 +596,8 @@ export function evolveSuiteFromTicketOrBug(input: EvolveSuiteInput): EvolveSuite
       steps,
     };
 
-    if (existingFeat) {
-      existingFeat.scenarios.push(newScenario);
+    if (hostFeature) {
+      hostFeature.scenarios.push(newScenario);
     } else {
       parsedFeatures.push({
         path: featurePath,
@@ -540,17 +615,23 @@ export function evolveSuiteFromTicketOrBug(input: EvolveSuiteInput): EvolveSuite
       tags: guardTags,
       title: guardTitle,
     });
-    if (shouldPromoteToSmoke) {
+    if (guardShouldBeSmoke) {
       promotedToSmoke.push(newScenario.id);
       protectedSmokeIds.add(newScenario.id);
+      newlyInjectedSmokeIds.add(newScenario.id);
     }
     changelog.push(
-      `Composed new ${targetLayer.toUpperCase()} regression guard ${newScenario.id} (${guardTags.join(' ')}) for verified bug ${bug.bugId}.`
+      `Injected dedicated ${targetLayer.toUpperCase()} regression guard ${newScenario.id} (${guardTags.join(' ')}) for verified bug ${bug.bugId}${missingFormatsForGuard.length > 0 ? ` covering missing format(s): ${missingFormatsForGuard.join(', ')}` : ''}.`
     );
   }
 
   // Rebalance @smoke if cap exceeded
-  const demotedFromSmoke = enforceSmokeCap(parsedFeatures, protectedSmokeIds, smokeMax);
+  const demotedFromSmoke = enforceSmokeCap(
+    parsedFeatures,
+    protectedSmokeIds,
+    smokeMax,
+    newlyInjectedSmokeIds
+  );
   if (demotedFromSmoke.length > 0) {
     changelog.push(
       `Rebalanced @smoke slice under smokeMaxScenarios=${smokeMax}: demoted ${demotedFromSmoke.join(', ')}.`

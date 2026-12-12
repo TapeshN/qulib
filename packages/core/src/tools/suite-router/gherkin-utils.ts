@@ -543,18 +543,73 @@ export function matchCanonicalStanza(
   };
 }
 
+const ENV_SCOPED_HEADER_TAG_RE =
+  /^@(?:staging|prod|production|dev|development|qa|local|preview|uat)(?:[-_](?:only|env))?$/i;
+
+/**
+ * Trims `Feature:`-level header tag bloat down to at most 2 lean tags:
+ *   1. `@<layer>` (always first, once)
+ *   2. At most 1 concise domain tag — stripping environment-only tags (`@staging-only`),
+ *      noisy tags (`@regression`, `@automated`, `@e2e`), priority/slice tags (`@p0..@p3`,
+ *      `@smoke`, `@sanity`), duplicate layer tags, and redundant parent/compound prefixes
+ *      (e.g. `@fe @meetings @meetings-in-room @deposition @staging-only` -> `@fe @deposition`).
+ */
+export function calibrateFeatureHeaderTags(
+  featureTags: readonly string[],
+  layer: SpecLayer
+): string[] {
+  const layerTag = `@${layer}`;
+  const candidates: string[] = [];
+  const seenLower = new Set<string>();
+
+  for (const raw of featureTags) {
+    const normalized = raw.startsWith('@') ? raw : `@${raw}`;
+    const lower = normalized.toLowerCase();
+    if (seenLower.has(lower)) continue;
+    seenLower.add(lower);
+    if (lower === layerTag) continue;
+    if (LAYER_SET.has(lower.slice(1))) continue;
+    if (NOISY_TAG_SET.has(lower)) continue;
+    if (ENV_SCOPED_HEADER_TAG_RE.test(lower)) continue;
+    if (lower === '@smoke' || lower === '@sanity') continue;
+    if ((PRIORITY_TAGS as readonly string[]).includes(lower.slice(1))) continue;
+    if (/^@(?:ac|req|tc|bug|ticket)-/i.test(lower)) continue;
+    candidates.push(normalized);
+  }
+
+  if (candidates.length === 0) {
+    return [layerTag];
+  }
+
+  if (candidates.length === 1) {
+    return [layerTag, candidates[0]!];
+  }
+
+  // Drop redundant compound/parent pairs when a distinct standalone domain tag exists
+  // (e.g. [@meetings, @meetings-in-room, @deposition] -> prefer @deposition)
+  const lowerCandidates = candidates.map((c) => c.toLowerCase());
+  const nonCompoundGroup = candidates.filter((c, idx) => {
+    const low = lowerCandidates[idx]!;
+    const isParentOfAnother = lowerCandidates.some(
+      (other, j) => j !== idx && (other.startsWith(`${low}-`) || other.startsWith(`${low}_`))
+    );
+    const isChildOfAnother = lowerCandidates.some(
+      (other, j) => j !== idx && (low.startsWith(`${other}-`) || low.startsWith(`${other}_`))
+    );
+    return !isParentOfAnother && !isChildOfAnother;
+  });
+
+  const chosen =
+    nonCompoundGroup.length > 0
+      ? nonCompoundGroup[0]!
+      : candidates.find((c) => !c.includes('-') && !c.includes('_')) ?? candidates[0]!;
+
+  return [layerTag, chosen];
+}
+
 export function serializeFeatureDocument(parsed: ParsedFeatureDocument): string {
   const lines: string[] = [];
-  const layerTag = `@${parsed.layer}`;
-  const featureTagList = [
-    layerTag,
-    ...parsed.featureTags.filter(
-      (t) =>
-        t.toLowerCase() !== layerTag &&
-        !LAYER_SET.has(t.toLowerCase().replace(/^@/, '')) &&
-        !NOISY_TAG_SET.has(t.toLowerCase())
-    ),
-  ];
+  const featureTagList = calibrateFeatureHeaderTags(parsed.featureTags, parsed.layer);
 
   lines.push(featureTagList.join(' '));
   lines.push(`Feature: ${parsed.featureTitle}`);
