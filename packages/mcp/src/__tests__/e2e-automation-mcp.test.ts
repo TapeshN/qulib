@@ -9,8 +9,10 @@ import {
   handleArchitectSuiteTopology,
   handleBenchmarkAndRefineSuite,
   handleCompileCypressProfile,
+  handleCompileExecutableSpecs,
   handleCompileTurnPrompt,
   handleDetectUiArchetypes,
+  handleDiscoverSuite,
   handleEvaluatePostRunJudge,
   handleEvolveSuiteTags,
   handleRecordCorrection,
@@ -42,6 +44,8 @@ describe('MCP 0.16 E2E Automation Tools (8 new local OSS stdio tools)', () => {
       'qulib_record_correction',
       'qulib_compile_turn_prompt',
       'qulib_compile_cypress_profile',
+      'qulib_discover_suite',
+      'qulib_compile_executable_specs',
     ]) {
       assert.ok(src.includes(`'${name}'`), `Expected ${name} to be registered`);
     }
@@ -246,6 +250,73 @@ describe('MCP 0.16 E2E Automation Tools (8 new local OSS stdio tools)', () => {
         assert.equal(cyProfile.applicable, true);
         assert.ok(cyProfile.selectorPolicy.priority.includes('data-testid'));
         assert.equal(cyProfile.browserLaunchNodeEvents.injectFakeMediaArgs, true);
+
+        // 10. Compile ready-to-run executable spec bundle (0 standards violations)
+        const execRes = await handleCompileExecutableSpecs({
+          manifest: {
+            ...manifest,
+            standards: {
+              ...manifest.standards,
+              fe: { ...manifest.standards.fe, runner: 'cypress-cucumber' },
+            },
+          },
+          features: [
+            {
+              path: 'FE/documents/viewport.feature',
+              content: [
+                '@fe',
+                'Feature: Document viewport rendering',
+                '',
+                '  @p0 @smoke @ac-DOC-101',
+                '  Scenario: Uploaded PNG renders non-blank base viewport canvas',
+                '    Given an authenticated workspace member opens the documents library',
+                '    When the member uploads fixture "scan-page.png" of type "image/png"',
+                '    Then opening the converted document displays a non-blank base viewport canvas',
+              ].join('\n'),
+            },
+          ],
+          targetRunner: 'cypress-cucumber',
+        });
+        const execBundle = JSON.parse(execRes.content[0].text) as {
+          conformanceVerified: boolean;
+          violationCount: number;
+          files: Array<{ relativePath: string }>;
+        };
+        assert.equal(execBundle.conformanceVerified, true);
+        assert.equal(execBundle.violationCount, 0);
+        assert.ok(
+          execBundle.files.some((f) => f.relativePath === 'cypress/support/viewport-oracle.ts')
+        );
+
+        // 11. qulib_discover_suite enforces MCP form-login host policy & unapproved origin guard
+        const prevFormLogin = process.env.QULIB_MCP_ALLOW_FORM_LOGIN;
+        const prevMut = process.env.QULIB_MCP_ALLOW_MUTATIONS;
+        delete process.env.QULIB_MCP_ALLOW_FORM_LOGIN;
+        delete process.env.QULIB_MCP_ALLOW_MUTATIONS;
+        try {
+          const deniedFormLogin = await handleDiscoverSuite({
+            url: 'https://staging.example.com/workspace',
+            auth: {
+              type: 'form-login',
+              loginUrl: 'https://staging.example.com/login',
+              credentialsHandle: 'staging-reviewer',
+            },
+          });
+          assert.ok(deniedFormLogin.content[0].text.includes('QULIB_POLICY_VIOLATION'));
+
+          const deniedOrigin = await handleDiscoverSuite({
+            url: 'https://staging.example.com/workspace',
+            auth: {
+              type: 'storage-state',
+              path: 'staging-session',
+              allowedOrigins: ['https://unapproved-idp.example.org'],
+            },
+          });
+          assert.ok(deniedOrigin.content[0].text.includes('QULIB_POLICY_VIOLATION'));
+        } finally {
+          if (prevFormLogin !== undefined) process.env.QULIB_MCP_ALLOW_FORM_LOGIN = prevFormLogin;
+          if (prevMut !== undefined) process.env.QULIB_MCP_ALLOW_MUTATIONS = prevMut;
+        }
       } finally {
         if (prevTier === undefined) delete process.env.TAP_TIER;
         else process.env.TAP_TIER = prevTier;

@@ -61,7 +61,9 @@ import {
   ARTIFACT_KINDS,
   architectProductSuiteTopology,
   compileCypressCapabilityProfile,
+  compileExecutableSpecBundle,
   detectUiArchetypesAndPitfalls,
+  discoverAuthenticatedSuite,
   routeAndNormalizeScenario,
   consolidateFeatureSuite,
   benchmarkAndRefineSuite,
@@ -79,6 +81,7 @@ import {
 } from '@qulib/core';
 import type {
   AnalyzeDiffResult,
+  AuthConfig,
   BlastRadiusResult,
   HarnessConfig,
   AnalyzeProgressSink,
@@ -160,9 +163,15 @@ export const FormLoginMcpAuthSchema = z.object({
     .max(512)
     .optional()
     .describe('Optional non-secret username override when not present in the credentials handle file.'),
-  usernameSelector: z.string().max(512),
-  passwordSelector: z.string().max(512),
-  submitSelector: z.string().max(512),
+  usernameSelector: z.string().max(512).optional(),
+  passwordSelector: z.string().max(512).optional(),
+  submitSelector: z.string().max(512).optional(),
+  allowInitialIdpRedirect: z
+    .boolean()
+    .optional()
+    .describe(
+      'Optional opt-in for initial SSO/OIDC/B2C redirect to a host-approved IdP origin (still bounded by host QULIB_MCP_ALLOWED_AUTH_ORIGINS).'
+    ),
   successUrlContains: z.string().max(512).optional(),
 });
 
@@ -658,10 +667,15 @@ export async function handleAnalyzeApp(
               username: resolvedFormCredentials!.username,
               password: resolvedFormCredentials!.password,
             },
+            ...(input.auth.allowInitialIdpRedirect === true &&
+            verifiedAuthOrigins &&
+            verifiedAuthOrigins.length > 0
+              ? { allowInitialIdpRedirect: true }
+              : {}),
             selectors: {
-              username: input.auth.usernameSelector,
-              password: input.auth.passwordSelector,
-              submit: input.auth.submitSelector,
+              ...(input.auth.usernameSelector ? { username: input.auth.usernameSelector } : {}),
+              ...(input.auth.passwordSelector ? { password: input.auth.passwordSelector } : {}),
+              ...(input.auth.submitSelector ? { submit: input.auth.submitSelector } : {}),
             },
             successIndicator,
           }
@@ -2845,6 +2859,265 @@ mcpServer.registerTool(
     inputSchema: CompileCypressProfileInputSchema,
   },
   handleCompileCypressProfile
+);
+
+export const DiscoverSuiteInputSchema = z.object({
+  url: CredentialFreeHttpUrlSchema.describe('Target HTTP(S) URL to crawl (credential-free)'),
+  manifest: QulibProductManifestSchema.optional().describe(
+    'Optional validated QulibProductManifest (inferred from repoPath or defaulted when omitted)'
+  ),
+  existingFeatures: z
+    .array(FeatureDocumentMcpSchema)
+    .max(200)
+    .optional()
+    .describe('Optional existing .feature documents to refine and deduplicate against'),
+  auth: z
+    .discriminatedUnion('type', [FormLoginMcpAuthSchema, StorageStateMcpAuthSchema])
+    .optional()
+    .describe(
+      'Optional MCP-safe authentication (storage-state session handle under ~/.qulib/sessions, or form-login credentialsHandle when host QULIB_MCP_ALLOW_FORM_LOGIN=1).'
+    ),
+  repoPath: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Optional absolute repository path on the MCP host for route & API discovery'),
+  maxPages: z.number().int().min(1).max(50).optional(),
+  timeoutMs: z.number().int().positive().max(120000).optional(),
+  enableFakeMediaStream: z
+    .boolean()
+    .optional()
+    .describe(
+      'When true, enables headless fake camera/microphone Chromium flags so WebRTC pre-join lobbies crawl cleanly.'
+    ),
+});
+
+export async function handleDiscoverSuite(
+  input: z.infer<typeof DiscoverSuiteInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsed = DiscoverSuiteInputSchema.parse(input);
+
+    if (
+      parsed.auth?.type === 'form-login' &&
+      process.env.QULIB_MCP_ALLOW_FORM_LOGIN !== '1' &&
+      process.env.QULIB_MCP_ALLOW_MUTATIONS !== '1' &&
+      process.env.QULIB_MCP_ALLOW_NON_READONLY !== '1'
+    ) {
+      return toolError(
+        'QULIB_POLICY_VIOLATION',
+        'MCP form-login performs an unsafe credential POST and is disabled by default in read-only mode. Use pre-captured storage-state auth (`qulib auth init`) or set host QULIB_MCP_ALLOW_FORM_LOGIN=1 (or QULIB_MCP_ALLOW_MUTATIONS=1).',
+        undefined
+      );
+    }
+
+    try {
+      assertCredentialFreeCliUrl(parsed.url, 'url');
+      if (parsed.auth?.type === 'form-login') {
+        assertCredentialFreeCliUrl(parsed.auth.loginUrl, 'auth.loginUrl');
+      }
+    } catch (err) {
+      return toolError(
+        'QULIB_INPUT_INVALID',
+        err instanceof Error ? err.message : 'Credential-bearing URL is not permitted.',
+        undefined
+      );
+    }
+
+    const targetOrigin = assertHttpUrl(parsed.url, 'url').origin;
+    const hostAllowedAuthOrigins = parseHostAllowedAuthOriginsEnv();
+    let verifiedAuthOrigins: string[] | undefined;
+
+    if (parsed.auth?.type === 'form-login') {
+      const loginOrigin = assertHttpUrl(parsed.auth.loginUrl, 'auth.loginUrl').origin;
+      if (loginOrigin !== targetOrigin && !hostAllowedAuthOrigins.has(loginOrigin)) {
+        return toolError(
+          'QULIB_POLICY_VIOLATION',
+          `Cross-origin auth.loginUrl "${loginOrigin}" is not permitted by host QULIB_MCP_ALLOWED_AUTH_ORIGINS.`,
+          undefined
+        );
+      }
+      if (parsed.auth.allowedAuthOrigins && parsed.auth.allowedAuthOrigins.length > 0) {
+        const subset: string[] = [];
+        for (const rawOrigin of parsed.auth.allowedAuthOrigins) {
+          const orig = assertHttpUrl(rawOrigin, 'auth.allowedAuthOrigins').origin;
+          if (orig !== targetOrigin && !hostAllowedAuthOrigins.has(orig)) {
+            return toolError(
+              'QULIB_POLICY_VIOLATION',
+              `Requested auth origin "${orig}" is not in host-owned QULIB_MCP_ALLOWED_AUTH_ORIGINS; untrusted MCP input cannot expand approved credential origins.`,
+              undefined
+            );
+          }
+          subset.push(orig);
+        }
+        verifiedAuthOrigins = [...new Set(subset)];
+      } else if (parsed.auth.allowInitialIdpRedirect === true && hostAllowedAuthOrigins.size > 0) {
+        verifiedAuthOrigins = [...hostAllowedAuthOrigins];
+      }
+    } else if (parsed.auth?.type === 'storage-state') {
+      if (parsed.auth.allowedOrigins && parsed.auth.allowedOrigins.length > 0) {
+        const subset: string[] = [];
+        for (const rawOrigin of parsed.auth.allowedOrigins) {
+          const orig = assertHttpUrl(rawOrigin, 'auth.allowedOrigins').origin;
+          if (orig !== targetOrigin && !hostAllowedAuthOrigins.has(orig)) {
+            return toolError(
+              'QULIB_POLICY_VIOLATION',
+              `Requested storage-state origin "${orig}" is not in host-owned QULIB_MCP_ALLOWED_AUTH_ORIGINS; untrusted MCP input cannot expand approved session origins.`,
+              undefined
+            );
+          }
+          subset.push(orig);
+        }
+        verifiedAuthOrigins = [...new Set(subset)];
+      }
+    }
+
+    let authConfig: AuthConfig | undefined;
+    if (parsed.auth?.type === 'form-login') {
+      const loginOrigin = assertHttpUrl(parsed.auth.loginUrl, 'auth.loginUrl').origin;
+      const resolvedCreds = await resolveMcpCredentialsHandle(parsed.auth.credentialsHandle, {
+        credentialsDir: defaultMcpCredentialsRoot(),
+        usernameOverride: parsed.auth.username,
+        expectedOrigins: [...new Set([targetOrigin, loginOrigin, ...(verifiedAuthOrigins ?? [])])],
+      });
+      const handleBound = new Set(resolvedCreds.allowedOrigins);
+      const boundedOrigins = (verifiedAuthOrigins ?? [loginOrigin]).filter((o) =>
+        handleBound.has(o)
+      );
+      authConfig = {
+        type: 'form-login',
+        loginUrl: parsed.auth.loginUrl,
+        ...(boundedOrigins.length > 0 ? { allowedAuthOrigins: boundedOrigins } : {}),
+        ...(parsed.auth.allowInitialIdpRedirect === true && boundedOrigins.length > 0
+          ? { allowInitialIdpRedirect: true }
+          : {}),
+        credentials: {
+          username: resolvedCreds.username,
+          password: resolvedCreds.password,
+        },
+        selectors: {
+          ...(parsed.auth.usernameSelector ? { username: parsed.auth.usernameSelector } : {}),
+          ...(parsed.auth.passwordSelector ? { password: parsed.auth.passwordSelector } : {}),
+          ...(parsed.auth.submitSelector ? { submit: parsed.auth.submitSelector } : {}),
+        },
+        successIndicator: parsed.auth.successUrlContains
+          ? { urlContains: parsed.auth.successUrlContains }
+          : {},
+      };
+    } else if (parsed.auth?.type === 'storage-state') {
+      authConfig = {
+        type: 'storage-state',
+        path: parsed.auth.path,
+        allowedRootDir: defaultMcpStorageStateRoot(),
+        requireOwnerOnly: true,
+        strictAllEntriesApproved: true,
+        ...(verifiedAuthOrigins ? { allowedOrigins: verifiedAuthOrigins } : {}),
+      };
+    }
+
+    let repoScan;
+    let apiSurface;
+    let effectiveManifest = parsed.manifest;
+    if (parsed.repoPath) {
+      const absRepo = validateAbsoluteRepoPath(parsed.repoPath);
+      repoScan = await scanRepo(absRepo);
+      apiSurface = await discoverApiSurfaceWithRepo(absRepo, repoScan, { enableTier3: false });
+      if (!effectiveManifest) {
+        effectiveManifest = await inferProductManifestFromRepo({ repoPath: absRepo });
+      }
+    }
+
+    const result = await discoverAuthenticatedSuite({
+      url: parsed.url,
+      manifest: effectiveManifest,
+      existingFeatures: parsed.existingFeatures ?? [],
+      auth: authConfig,
+      maxPages: parsed.maxPages,
+      timeoutMs: parsed.timeoutMs,
+      enableFakeMediaStream: parsed.enableFakeMediaStream === true,
+      readOnlyMode: true,
+      networkPolicy: buildMcpBrowserNetworkPolicy(),
+      repoScan,
+      apiSurface,
+    });
+
+    log.info(
+      `qulib_discover_suite done routes=${result.routeInventory.routes.length} archetypes=${result.detectedArchetypes.length} score=${result.before.suiteMaturityScore}->${result.after.suiteMaturityScore}`
+    );
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      err instanceof z.ZodError ||
+      msg.includes('Secret-free') ||
+      msg.includes('repoPath must') ||
+      msg.includes('QULIB_MCP_ALLOWED_ROOTS')
+    ) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    if (msg.includes('Network policy violation') || msg.includes('Security violation:')) {
+      return toolError('QULIB_POLICY_VIOLATION', msg, undefined);
+    }
+    log.error(`qulib_discover_suite failed: ${msg}`);
+    return toolError('QULIB_SUITE_DISCOVER_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_discover_suite',
+  {
+    description:
+      'Authenticated post-login QA suite discovery & 4-gate refinement pipeline (noEgress: true, zero LLM calls): authenticates via pre-captured storage-state or opaque credentialsHandle, crawls routes via PlaywrightExplorer capturing live UI archetype & XHR API signals, runs detectUiArchetypesAndPitfalls + benchmarkAndRefineSuite, and returns refined & generated .feature specs.',
+    inputSchema: DiscoverSuiteInputSchema,
+  },
+  handleDiscoverSuite
+);
+
+export const CompileExecutableSpecsInputSchema = z.object({
+  manifest: QulibProductManifestSchema.describe('Validated secret-free QulibProductManifest'),
+  features: z
+    .array(FeatureDocumentMcpSchema)
+    .min(1)
+    .max(200)
+    .describe('Gherkin FeatureDocument[] array to compile into ready-to-run executable test artifacts'),
+  targetRunner: z
+    .enum(['cypress-cucumber', 'playwright'])
+    .optional()
+    .describe('Target runner ("cypress-cucumber" | "playwright"; defaults from manifest.standards.fe.runner)'),
+});
+
+export async function handleCompileExecutableSpecs(
+  input: z.infer<typeof CompileExecutableSpecsInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsed = CompileExecutableSpecsInputSchema.parse(input);
+    const result = compileExecutableSpecBundle({
+      manifest: parsed.manifest,
+      features: parsed.features,
+      ...(parsed.targetRunner ? { targetRunner: parsed.targetRunner } : {}),
+    });
+    log.info(
+      `qulib_compile_executable_specs done runner=${result.targetRunner} files=${result.files.length} violations=${result.violationCount}`
+    );
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof z.ZodError || msg.includes('Secret-free')) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_compile_executable_specs failed: ${msg}`);
+    return toolError('QULIB_COMPILE_SPECS_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_compile_executable_specs',
+  {
+    description:
+      'Deterministic Build->Ready Executable Spec Compiler: compiles FeatureDocument[] + QulibProductManifest into ready-to-run A+ Principal-QE cypress-cucumber or playwright test files (Page Objects, cy.session/cy.origin or storageState auth helpers, cy.intercept/waitForResponse waits, and dual-canvas 2D getImageData blank-viewport pixel-luminance oracles), self-verified with 0 standards violations. Zero LLM calls.',
+    inputSchema: CompileExecutableSpecsInputSchema,
+  },
+  handleCompileExecutableSpecs
 );
 
 async function startMcpServer(): Promise<void> {

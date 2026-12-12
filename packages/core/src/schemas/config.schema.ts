@@ -4,26 +4,44 @@ import { HttpUrlSchema } from '../security/url-safety.js';
 export type ExplorerType = 'playwright' | 'cypress';
 export type AdapterType = 'playwright' | 'cypress-e2e' | 'cypress-component' | 'api' | 'accessibility';
 
-const FormLoginAuthSchema = z.object({
+export const DEFAULT_AUTH_USERNAME_SELECTOR =
+  'input#signInName, input#email, input[type="email"], input[name*="email" i]';
+export const DEFAULT_AUTH_PASSWORD_SELECTOR =
+  'input#password, input[type="password"]';
+export const DEFAULT_AUTH_SUBMIT_SELECTOR =
+  'button#next, button[type="submit"], input[type="submit"]';
+
+export const FormLoginAuthSchema = z.object({
   type: z.literal('form-login'),
   loginUrl: HttpUrlSchema,
   allowedAuthOrigins: z.array(HttpUrlSchema).max(20).optional(),
+  allowInitialIdpRedirect: z
+    .boolean()
+    .optional()
+    .describe(
+      'When true, allows the initial unauthenticated GET navigation to redirect once to an HTTPS DNS-validated identity-provider origin before any credentials are entered, adding that IdP origin to approvedOrigins.'
+    ),
   credentials: z.object({
     username: z.string(),
     password: z.string(),
   }),
-  selectors: z.object({
-    username: z.string(),
-    password: z.string(),
-    submit: z.string(),
-  }),
-  successIndicator: z.object({
-    urlContains: z.string().optional(),
-    selectorVisible: z.string().optional(),
-  }),
+  selectors: z
+    .object({
+      username: z.string().min(1).optional(),
+      password: z.string().min(1).optional(),
+      submit: z.string().min(1).optional(),
+      next: z.string().min(1).optional(),
+    })
+    .optional(),
+  successIndicator: z
+    .object({
+      urlContains: z.string().optional(),
+      selectorVisible: z.string().optional(),
+    })
+    .optional(),
 });
 
-const StorageStateAuthSchema = z.object({
+export const StorageStateAuthSchema = z.object({
   type: z.literal('storage-state'),
   path: z.string().min(1),
   allowedRootDir: z.string().optional(),

@@ -45,9 +45,9 @@ const FormLoginCliSchema = z.object({
   loginUrl: z.string().url(),
   username: z.string().min(1),
   password: z.string(),
-  usernameSelector: z.string().min(1),
-  passwordSelector: z.string().min(1),
-  submitSelector: z.string().min(1),
+  usernameSelector: z.string().min(1).optional(),
+  passwordSelector: z.string().min(1).optional(),
+  submitSelector: z.string().min(1).optional(),
 });
 
 function redactConfigForLog(config: HarnessConfig): Record<string, unknown> {

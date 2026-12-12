@@ -32,6 +32,20 @@ export {
   preflightStorageStateFile,
   waitForReturnToOrigin,
 } from './tools/auth/detect.js';
+export {
+  DEFAULT_AUTH_USERNAME_SELECTOR,
+  DEFAULT_AUTH_PASSWORD_SELECTOR,
+  DEFAULT_AUTH_SUBMIT_SELECTOR,
+  MAX_LOGIN_POST_REQUESTS,
+  urlCarriesCredentialInQuery,
+  assertEffectiveFormActionsApproved,
+  createAuthenticatedContext,
+  bootstrapAuthenticatedStorageState,
+} from './tools/auth/apply.js';
+export type {
+  BootstrapStorageStateOptions,
+  BootstrapStorageStateResult,
+} from './tools/auth/apply.js';
 export type {
   StorageStateInvalidReason,
   StorageStateValidationResult,
@@ -49,6 +63,7 @@ export type {
   ResolveGitChangedFilesOptions,
 } from './tools/repo/blast-radius.js';
 export { auditPageLayoutGeometry } from './tools/explorers/layout-geometry.js';
+export { PlaywrightExplorer } from './tools/explorers/playwright.js';
 export {
   explorePageStatefulUi,
   isSafeNonDestructiveLabel,
@@ -201,10 +216,20 @@ export type {
   NoOpControl,
   SemanticElementNode,
   RouteSemanticSnapshot,
+  RouteUiSignals,
+  FormLoginAuthConfig,
+  StorageStateAuthConfig,
   BlastRadiusApiItem,
   BlastRadiusResult,
 } from './schemas/index.js';
-export { RecipeIdSchema, BlastRadiusResultSchema } from './schemas/index.js';
+export {
+  RecipeIdSchema,
+  BlastRadiusResultSchema,
+  RouteUiSignalsSchema,
+  FormLoginAuthSchema,
+  StorageStateAuthSchema,
+  AuthConfigSchema,
+} from './schemas/index.js';
 // P3 — Confidence Layer exports
 export { computeReleaseConfidence } from './tools/scoring/confidence.js';
 export {
@@ -463,6 +488,7 @@ export {
   calibrateScenarioTags,
   serializeFeatureDocument,
   UI_ARCHETYPE_IDS,
+  routeInventoryToUiSnapshots,
   detectUiArchetypesAndPitfalls,
   architectProductSuiteTopology,
   buildStarterStepsForLayer,
@@ -474,6 +500,8 @@ export {
   benchmarkAndRefineSuite,
   evolveSuiteFromTicketOrBug,
   compileCypressCapabilityProfile,
+  discoverAuthenticatedSuite,
+  compileExecutableSpecBundle,
 } from './tools/suite-router/index.js';
 export type {
   FeatureDocument,
@@ -511,6 +539,14 @@ export type {
   EvolveSuiteResult,
   CypressCapabilityProfile,
   CompileCypressCapabilityProfileOptions,
+  DiscoverAuthenticatedSuiteInput,
+  DiscoverAuthenticatedSuiteResult,
+  ExecutableTargetRunner,
+  CompiledExecutableFileKind,
+  CompiledExecutableFile,
+  CompiledBundleViolation,
+  CompileExecutableSpecBundleInput,
+  CompileExecutableSpecBundleResult,
 } from './tools/suite-router/index.js';
 // Deterministic Post-Run Judge, Blank-Viewport Render Oracle & Red->Green Ship Gate (0.16)
 export {

@@ -1,21 +1,43 @@
 import { isIP } from 'node:net';
-import type { Browser, BrowserContext, Page, Route } from '@playwright/test';
-import type { AuthConfig } from '../../schemas/config.schema.js';
+import type { Browser, BrowserContext, Page, Response as PlaywrightResponse, Route } from '@playwright/test';
+import {
+  DEFAULT_AUTH_PASSWORD_SELECTOR,
+  DEFAULT_AUTH_SUBMIT_SELECTOR,
+  DEFAULT_AUTH_USERNAME_SELECTOR,
+  type AuthConfig,
+  type FormLoginAuthConfig,
+} from '../../schemas/config.schema.js';
 import {
   fulfillViaPinnedAddress,
   resolveAndValidateBrowserTarget,
   type BrowserNetworkPolicy,
   type ValidatedBrowserTarget,
 } from '../../security/network-policy.js';
-import { loadAuthorizedStorageState } from '../../security/storage-state-guard.js';
-import { registerTaintedSecret, shouldTaintStorageEntry } from '../../security/secret-taint.js';
+import {
+  filterAndSaveStorageState,
+  inspectAndFilterStorageState,
+  loadAuthorizedStorageState,
+  type RawPlaywrightStorageState,
+} from '../../security/storage-state-guard.js';
+import {
+  registerTaintedSecret,
+  runWithSecretTaint,
+  shouldTaintStorageEntry,
+} from '../../security/secret-taint.js';
 import {
   assertApprovedAuthOrigin,
   assertHttpUrl,
   resolveApprovedAuthOrigins,
 } from '../../security/url-safety.js';
+import { launchBrowser } from '../explorers/browser.js';
 
-const MAX_LOGIN_POST_REQUESTS = 2;
+export {
+  DEFAULT_AUTH_USERNAME_SELECTOR,
+  DEFAULT_AUTH_PASSWORD_SELECTOR,
+  DEFAULT_AUTH_SUBMIT_SELECTOR,
+};
+
+export const MAX_LOGIN_POST_REQUESTS = 5;
 
 const DISABLE_WEBRTC_INIT_SCRIPT = `(() => {
   const blocked = ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection', 'RTCDataChannel'];
@@ -68,10 +90,15 @@ export function urlCarriesCredentialInQuery(parsed: URL, secretValues: string[])
 
 /**
  * Resolves the owning `<form action>`, effective submitter `formaction` URLs,
- * and effective HTTP submission methods in the live DOM. Verifies every submission
- * destination belongs to `approvedOrigins` AND enforces `POST`-only submission
- * whenever a `<form>` or `formmethod` governs credential entry (rejecting `<form method="GET">`,
- * omitted method defaulting to GET, and `formmethod="get"` BEFORE typing credentials).
+ * and effective HTTP submission methods in the live DOM.
+ *
+ * Security invariants enforced BEFORE typing credentials:
+ * - Rejects any `<form>` or submitter explicitly using a non-`POST` method (`method="GET"`, `formmethod="get"`).
+ * - Rejects any `<form action="/path">` with an explicit HTTP/path `action` whose `method` is omitted (which natively defaults to `GET`).
+ * - Rejects any effective HTTP(S) `action` / `formaction` resolving outside `approvedOrigins`.
+ * - Allows XHR/JS-driven login containers without a `<form>` element (e.g. Azure AD B2C `<div id="api">`),
+ *   `<form action="JavaScript:void(0);">`, and SPA `<form onSubmit={...}>` containers without `action`/`method`
+ *   (all runtime XHR/fetch/navigation requests remain strictly governed by `loginFirewall`).
  */
 export async function assertEffectiveFormActionsApproved(
   page: Page,
@@ -84,48 +111,74 @@ export async function assertEffectiveFormActionsApproved(
     const sels = ${payloadJson};
     const actions = [];
     const unsafeMethods = [];
+    const isJsOrNoopAction = (raw) => {
+      if (!raw) return true;
+      const trimmed = raw.trim();
+      return trimmed === '' || trimmed === '#' || /^javascript:/i.test(trimmed);
+    };
     const resolveAction = (raw) => {
-      if (!raw || !raw.trim()) return document.location.href;
+      if (!raw || !raw.trim() || raw.trim() === '#') return document.location.href;
       try {
         return new URL(raw, document.baseURI).href;
       } catch {
         return raw;
       }
     };
-    const recordFormMethod = (form, submitBtn) => {
+    const queryPreferred = (sel) => {
+      if (!sel) return null;
+      let nodes = [];
+      try {
+        nodes = Array.from(document.querySelectorAll(sel));
+      } catch {
+        return null;
+      }
+      if (nodes.length === 0) return null;
+      const visible = nodes.find((n) => {
+        const st = window.getComputedStyle(n);
+        return st && st.display !== 'none' && st.visibility !== 'hidden' && !n.hidden;
+      });
+      return visible || nodes[0];
+    };
+    const inspectFormAndButton = (form, submitBtn) => {
       const btnMethod = submitBtn && submitBtn.getAttribute ? submitBtn.getAttribute('formmethod') : null;
-      const rawMethod = (btnMethod && btnMethod.trim())
-        || (form && form.getAttribute ? form.getAttribute('method') : null)
-        || 'get';
-      const normalized = rawMethod.trim().toLowerCase();
-      if (normalized !== 'post') {
-        unsafeMethods.push(normalized);
+      const formMethod = form && form.getAttribute ? form.getAttribute('method') : null;
+      const explicitMethod = (btnMethod && btnMethod.trim()) || (formMethod && formMethod.trim()) || null;
+      const btnAction = submitBtn && submitBtn.getAttribute ? submitBtn.getAttribute('formaction') : null;
+      const formAction = form && form.getAttribute ? form.getAttribute('action') : null;
+      const effectiveRawAction = (btnAction && btnAction.trim()) || (formAction && formAction.trim()) || '';
+
+      if (explicitMethod) {
+        const normalized = explicitMethod.toLowerCase();
+        if (normalized !== 'post') {
+          unsafeMethods.push(normalized);
+        }
+      } else if (form && !isJsOrNoopAction(effectiveRawAction)) {
+        // Explicit HTTP/relative form action with omitted method defaults natively to GET
+        unsafeMethods.push('get');
+      }
+
+      if (!isJsOrNoopAction(effectiveRawAction)) {
+        actions.push(resolveAction(effectiveRawAction));
+      } else if (explicitMethod && explicitMethod.toLowerCase() === 'post') {
+        actions.push(document.location.href);
       }
     };
-    const submitBtn = sels.submit ? document.querySelector(sels.submit) : null;
+
+    const submitBtn = queryPreferred(sels.submit);
     const checkInput = (sel) => {
-      if (!sel) return;
-      const el = document.querySelector(sel);
+      const el = queryPreferred(sel);
       if (!el) return;
       const form = el.form || (el.closest ? el.closest('form') : null);
       if (form) {
-        actions.push(resolveAction(form.getAttribute('action')));
-        recordFormMethod(form, submitBtn);
+        inspectFormAndButton(form, submitBtn);
       }
     };
     checkInput(sels.username);
     checkInput(sels.password);
     if (submitBtn) {
-      const fa = submitBtn.getAttribute('formaction');
       const form = submitBtn.form || (submitBtn.closest ? submitBtn.closest('form') : null);
-      if (fa && fa.trim()) {
-        actions.push(resolveAction(fa));
-        recordFormMethod(form, submitBtn);
-      } else if (form) {
-        actions.push(resolveAction(form.getAttribute('action')));
-        recordFormMethod(form, submitBtn);
-      } else if (submitBtn.getAttribute('formmethod')) {
-        recordFormMethod(null, submitBtn);
+      if (form || submitBtn.getAttribute('formaction') || submitBtn.getAttribute('formmethod')) {
+        inspectFormAndButton(form, submitBtn);
       }
     }
     return { actions, unsafeMethods };
@@ -133,7 +186,7 @@ export async function assertEffectiveFormActionsApproved(
 
   if (inspected.unsafeMethods.length > 0) {
     throw new Error(
-      `Security violation: refusing credential interaction at ${stage} — login form uses unsafe HTTP method "${inspected.unsafeMethods[0]!.toUpperCase()}" (explicit method="POST" is required so credentials are never placed in URLs).`
+      `Security violation: refusing credential interaction at ${stage} — login form uses unsafe HTTP method "${inspected.unsafeMethods[0]!.toUpperCase()}" (explicit method="POST" or XHR POST is required so credentials are never placed in URLs).`
     );
   }
   for (const url of inspected.actions) {
@@ -142,15 +195,25 @@ export async function assertEffectiveFormActionsApproved(
   return inspected.actions;
 }
 
-export async function createAuthenticatedContext(
+interface AuthenticatedContextResult {
+  context: BrowserContext;
+  approvedOrigins: string[];
+  landedUrl?: string;
+}
+
+async function createAuthenticatedContextInternal(
   browser: Browser,
   auth: AuthConfig | undefined,
   timeoutMs: number,
   targetBaseUrl?: string,
   networkPolicy?: BrowserNetworkPolicy
-): Promise<BrowserContext> {
+): Promise<AuthenticatedContextResult> {
   if (!auth) {
-    return browser.newContext({ serviceWorkers: 'block' });
+    const context = await browser.newContext({ serviceWorkers: 'block' });
+    return {
+      context,
+      approvedOrigins: targetBaseUrl ? [assertHttpUrl(targetBaseUrl, 'targetBaseUrl').origin] : [],
+    };
   }
 
   if (auth.type === 'storage-state') {
@@ -175,7 +238,12 @@ export async function createAuthenticatedContext(
         }
       }
     }
-    return browser.newContext({
+    const approved = resolveApprovedAuthOrigins(
+      targetBaseUrl,
+      targetBaseUrl ?? 'https://localhost',
+      auth.allowedOrigins
+    );
+    const context = await browser.newContext({
       serviceWorkers: 'block',
       storageState: (loaded.state ?? loaded.resolvedPath) as Parameters<Browser['newContext']>[0] extends
         | { storageState?: infer S }
@@ -183,17 +251,24 @@ export async function createAuthenticatedContext(
         ? S
         : never,
     });
+    return {
+      context,
+      approvedOrigins: targetBaseUrl ? [...approved] : [...(auth.allowedOrigins ?? [])],
+    };
   }
 
   assertHttpUrl(auth.loginUrl, 'auth.loginUrl');
   await resolveAndValidateBrowserTarget(auth.loginUrl, networkPolicy, 'auth.loginUrl');
-  const approvedOrigins = resolveApprovedAuthOrigins(
-    targetBaseUrl,
-    auth.loginUrl,
-    auth.allowedAuthOrigins
+  const approvedOrigins = new Set<string>(
+    resolveApprovedAuthOrigins(targetBaseUrl, auth.loginUrl, auth.allowedAuthOrigins)
   );
   assertApprovedAuthOrigin(auth.loginUrl, approvedOrigins, 'pre-navigation loginUrl');
   registerTaintedSecret(auth.credentials.password, { priority: 'high', bypassHeuristics: true });
+
+  const usernameSelector = auth.selectors?.username?.trim() || DEFAULT_AUTH_USERNAME_SELECTOR;
+  const passwordSelector = auth.selectors?.password?.trim() || DEFAULT_AUTH_PASSWORD_SELECTOR;
+  const submitSelector = auth.selectors?.submit?.trim() || DEFAULT_AUTH_SUBMIT_SELECTOR;
+  const nextSelector = auth.selectors?.next?.trim() || submitSelector;
 
   const context = await browser.newContext({ serviceWorkers: 'block' });
   await context.addInitScript(DISABLE_WEBRTC_INIT_SCRIPT);
@@ -202,7 +277,24 @@ export async function createAuthenticatedContext(
   let credentialLockdownActive = false;
   let loginSubmitAllowed = false;
   let loginPostCount = 0;
+  let dynamicallyApprovedIdpOrigin: string | null = null;
   const loginSecrets = [auth.credentials.password].filter(Boolean);
+
+  const canAdoptInitialIdpOrigin = (candidateUrl: URL): boolean => {
+    if (auth.allowInitialIdpRedirect !== true) return false;
+    if (credentialLockdownActive || loginSubmitAllowed || loginPostCount > 0) return false;
+    if (urlCarriesCredentialInQuery(candidateUrl, loginSecrets)) return false;
+    if (candidateUrl.protocol !== 'https:' && networkPolicy?.allowPrivateTargets !== true) {
+      return false;
+    }
+    if (
+      dynamicallyApprovedIdpOrigin !== null &&
+      dynamicallyApprovedIdpOrigin !== candidateUrl.origin
+    ) {
+      return false;
+    }
+    return true;
+  };
 
   // Block all WebSockets during login flow unconditionally
   if (typeof context.routeWebSocket === 'function') {
@@ -247,9 +339,8 @@ export async function createAuthenticatedContext(
       return;
     }
 
-    // Never permit credential-bearing GET/HEAD requests during login lockdown (blocks GET form / JS beacon leaks)
+    // Never permit credential-bearing GET/HEAD requests during login (blocks GET form / JS beacon leaks)
     if (
-      credentialLockdownActive &&
       (method === 'GET' || method === 'HEAD') &&
       urlCarriesCredentialInQuery(parsed, loginSecrets)
     ) {
@@ -258,15 +349,28 @@ export async function createAuthenticatedContext(
       return;
     }
 
-    // Before lockdown, top-level documents must still remain on approvedOrigins
+    // Before lockdown, top-level documents must remain on approvedOrigins unless
+    // allowInitialIdpRedirect permits adopting ONE DNS-validated HTTPS IdP origin prior to credential entry.
     if (resourceType === 'document' && !approvedOrigins.has(parsed.origin)) {
-      abortedCrossOriginEgress = parsed.origin;
-      await route.abort('accessdenied');
-      return;
+      if ((method === 'GET' || method === 'HEAD') && canAdoptInitialIdpOrigin(parsed)) {
+        try {
+          await resolveAndValidateBrowserTarget(reqUrl, networkPolicy, 'initial IdP redirect');
+          dynamicallyApprovedIdpOrigin = parsed.origin;
+          approvedOrigins.add(parsed.origin);
+        } catch {
+          abortedCrossOriginEgress = parsed.origin;
+          await route.abort('accessdenied');
+          return;
+        }
+      } else {
+        abortedCrossOriginEgress = parsed.origin;
+        await route.abort('accessdenied');
+        return;
+      }
     }
 
     // Strict method control: block ALL unsafe requests before explicit submit click,
-    // allow ONLY POST to approvedOrigins during submission (capped), never PUT/DELETE/PATCH.
+    // allow ONLY POST to approvedOrigins during submission (capped at MAX_LOGIN_POST_REQUESTS), never PUT/DELETE/PATCH.
     if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
       if (!approvedOrigins.has(parsed.origin)) {
         abortedCrossOriginEgress = parsed.origin;
@@ -301,16 +405,28 @@ export async function createAuthenticatedContext(
           readOnlyMode: false,
           assertRedirectAllowed: (nextUrl, nextMethod) => {
             if (!approvedOrigins.has(nextUrl.origin)) {
-              abortedCrossOriginEgress = nextUrl.origin;
-              throw new Error(`Network policy violation: unapproved login redirect origin "${nextUrl.origin}".`);
+              if (
+                resourceType === 'document' &&
+                nextMethod === 'GET' &&
+                canAdoptInitialIdpOrigin(nextUrl)
+              ) {
+                // Allow fulfillViaPinnedAddress to run resolveAndValidateBrowserTarget(nextUrl) next;
+                // the follow-up meta-refresh document navigation will formally pin nextUrl.origin into approvedOrigins.
+              } else {
+                abortedCrossOriginEgress = nextUrl.origin;
+                throw new Error(
+                  `Network policy violation: unapproved login redirect origin "${nextUrl.origin}".`
+                );
+              }
             }
             if (
-              credentialLockdownActive &&
               (nextMethod === 'GET' || nextMethod === 'HEAD') &&
               urlCarriesCredentialInQuery(nextUrl, loginSecrets)
             ) {
               abortedUnsafeGetCredential = true;
-              throw new Error('Network policy violation: login redirect places credential material in query string.');
+              throw new Error(
+                'Network policy violation: login redirect places credential material in query string.'
+              );
             }
             if (
               nextMethod !== 'GET' &&
@@ -334,21 +450,78 @@ export async function createAuthenticatedContext(
 
   await context.route('**/*', loginFirewall);
   const page = await context.newPage();
+  let latestDocResponse: PlaywrightResponse | null = null;
+  page.on('response', (res) => {
+    if (
+      res.request().isNavigationRequest() &&
+      res.frame() === page.mainFrame() &&
+      res.headers()['x-qulib-pinned-redirect'] !== '1'
+    ) {
+      latestDocResponse = res;
+    }
+  });
+
+  let landedUrl: string | undefined;
 
   try {
-    await page.goto(auth.loginUrl, { timeout: timeoutMs, waitUntil: 'domcontentloaded' });
+    const navRes = await page.goto(auth.loginUrl, {
+      timeout: timeoutMs,
+      waitUntil: 'domcontentloaded',
+    });
+    if (navRes?.headers()['x-qulib-pinned-redirect'] === '1' && !latestDocResponse) {
+      await page
+        .waitForResponse(
+          (r) =>
+            r.request().isNavigationRequest() &&
+            r.frame() === page.mainFrame() &&
+            r.headers()['x-qulib-pinned-redirect'] !== '1',
+          { timeout: Math.min(timeoutMs, 8000) }
+        )
+        .catch(() => {});
+      await page
+        .waitForLoadState('domcontentloaded', { timeout: Math.min(timeoutMs, 5000) })
+        .catch(() => {});
+    }
+
     if (abortedCrossOriginEgress) {
       throw new Error(
         `Refusing credential interaction: login redirected or attempted egress to unapproved origin "${abortedCrossOriginEgress}".`
       );
     }
+
+    // If Chromium followed a native 3xx redirect inside route.continue() to an IdP origin
+    // prior to any credential entry, validate HTTPS + DNS/SSRF + zero credentials now.
+    const postGotoUrl = new URL(page.url());
+    if (!approvedOrigins.has(postGotoUrl.origin)) {
+      if (canAdoptInitialIdpOrigin(postGotoUrl)) {
+        await resolveAndValidateBrowserTarget(page.url(), networkPolicy, 'initial IdP redirect');
+        dynamicallyApprovedIdpOrigin = postGotoUrl.origin;
+        approvedOrigins.add(postGotoUrl.origin);
+      } else {
+        throw new Error(
+          `Refusing credential interaction: login redirected to unapproved origin "${postGotoUrl.origin}".`
+        );
+      }
+    }
+
+    const visibleLocator = (sel: string) => page.locator(sel).filter({ visible: true }).first();
+
+    // Deterministically wait for the username/email input to mount (supports async SPA & Azure B2C <div id="api"> injection)
+    await visibleLocator(usernameSelector).waitFor({ state: 'visible', timeout: timeoutMs });
+
+    if (abortedCrossOriginEgress) {
+      throw new Error(
+        `Refusing credential interaction: login redirected or attempted egress to unapproved origin "${abortedCrossOriginEgress}".`
+      );
+    }
+
     assertApprovedAuthOrigin(page.url(), approvedOrigins, 'post-navigation before username fill');
     await assertEffectiveFormActionsApproved(
       page,
       {
-        username: auth.selectors.username,
-        password: auth.selectors.password,
-        submit: auth.selectors.submit,
+        username: usernameSelector,
+        password: passwordSelector,
+        submit: submitSelector,
       },
       approvedOrigins,
       'pre-fill'
@@ -357,24 +530,120 @@ export async function createAuthenticatedContext(
     // Enter strict origin-only egress lockdown BEFORE filling any credential field
     credentialLockdownActive = true;
 
-    await page.fill(auth.selectors.username, auth.credentials.username);
-    assertApprovedAuthOrigin(page.url(), approvedOrigins, 'before password fill');
-    await page.fill(auth.selectors.password, auth.credentials.password);
+    await visibleLocator(usernameSelector).fill(auth.credentials.username, { timeout: timeoutMs });
+    if (abortedCrossOriginEgress) {
+      throw new Error(
+        `Refusing credential interaction: login attempted egress to unapproved origin "${abortedCrossOriginEgress}".`
+      );
+    }
+
+    const passwordVisibleOnStep1 = await visibleLocator(passwordSelector)
+      .isVisible()
+      .catch(() => false);
+
+    if (passwordVisibleOnStep1) {
+      // 1-screen login flow
+      assertApprovedAuthOrigin(page.url(), approvedOrigins, 'before password fill');
+      await visibleLocator(passwordSelector).fill(auth.credentials.password, { timeout: timeoutMs });
+    } else {
+      // 2-step sign-in flow: Email -> Next -> deterministically wait for password input -> Password -> Submit
+      assertApprovedAuthOrigin(page.url(), approvedOrigins, 'before step-1 next click');
+      await assertEffectiveFormActionsApproved(
+        page,
+        {
+          username: usernameSelector,
+          submit: nextSelector,
+        },
+        approvedOrigins,
+        'pre-step1-submit'
+      );
+
+      loginSubmitAllowed = true;
+      await visibleLocator(nextSelector).click({ timeout: timeoutMs });
+
+      if (abortedUnsafeGetCredential) {
+        throw new Error(
+          'Security violation: refusing credential submission — step-1 login attempted a GET/HEAD request carrying credential data in the URL query.'
+        );
+      }
+      if (abortedCrossOriginEgress) {
+        throw new Error(
+          `Refusing credential submission: step-1 login attempted egress or redirect to unapproved origin "${abortedCrossOriginEgress}".`
+        );
+      }
+
+      await visibleLocator(passwordSelector).waitFor({ state: 'visible', timeout: timeoutMs });
+      loginSubmitAllowed = false;
+
+      if (abortedCrossOriginEgress) {
+        throw new Error(
+          `Refusing credential interaction: step-2 login attempted egress to unapproved origin "${abortedCrossOriginEgress}".`
+        );
+      }
+
+      assertApprovedAuthOrigin(page.url(), approvedOrigins, 'before step-2 password fill');
+      await assertEffectiveFormActionsApproved(
+        page,
+        {
+          password: passwordSelector,
+          submit: submitSelector,
+        },
+        approvedOrigins,
+        'pre-step2-fill'
+      );
+
+      await visibleLocator(passwordSelector).fill(auth.credentials.password, { timeout: timeoutMs });
+    }
+
+    if (abortedCrossOriginEgress) {
+      throw new Error(
+        `Refusing credential submission: login attempted egress to unapproved origin "${abortedCrossOriginEgress}".`
+      );
+    }
 
     assertApprovedAuthOrigin(page.url(), approvedOrigins, 'before login submit');
     await assertEffectiveFormActionsApproved(
       page,
       {
-        username: auth.selectors.username,
-        password: auth.selectors.password,
-        submit: auth.selectors.submit,
+        username: usernameSelector,
+        password: passwordSelector,
+        submit: submitSelector,
       },
       approvedOrigins,
       'pre-submit'
     );
 
+    const preSubmitOrigin = new URL(page.url()).origin;
+    const expectedAppOrigin = targetBaseUrl ? assertHttpUrl(targetBaseUrl, 'targetBaseUrl').origin : null;
+
     loginSubmitAllowed = true;
-    await page.click(auth.selectors.submit);
+    await visibleLocator(submitSelector).click({ timeout: timeoutMs });
+
+    const urlFragment = auth.successIndicator?.urlContains;
+    const visibleSelector = auth.successIndicator?.selectorVisible;
+
+    if (urlFragment) {
+      await page.waitForURL((url) => url.toString().includes(urlFragment), {
+        timeout: timeoutMs,
+      });
+    } else if (expectedAppOrigin && preSubmitOrigin !== expectedAppOrigin) {
+      // Cross-origin IdP / OIDC / Azure B2C form_post flow: deterministically wait until callback returns to app origin
+      await page.waitForURL((url) => url.origin === expectedAppOrigin, {
+        timeout: timeoutMs,
+      });
+    } else if (!visibleSelector) {
+      // Same-origin login without explicit successIndicator: let XHR / redirect Set-Cookie settle deterministically
+      await page
+        .waitForLoadState('networkidle', { timeout: Math.min(timeoutMs, 1500) })
+        .catch(() => {});
+    }
+
+    if (visibleSelector) {
+      await page.waitForSelector(visibleSelector, {
+        timeout: timeoutMs,
+        state: 'visible',
+      });
+    }
 
     if (abortedUnsafeGetCredential) {
       throw new Error(
@@ -383,34 +652,123 @@ export async function createAuthenticatedContext(
     }
     if (abortedCrossOriginEgress) {
       throw new Error(
-        `Refusing credential submission: login attempted egress or redirect to unapproved origin "${abortedCrossOriginEgress}".`
-      );
-    }
-
-    const urlFragment = auth.successIndicator.urlContains;
-    if (urlFragment) {
-      await page.waitForURL((url) => url.toString().includes(urlFragment), {
-        timeout: timeoutMs,
-      });
-    }
-
-    const visibleSelector = auth.successIndicator.selectorVisible;
-    if (visibleSelector) {
-      await page.waitForSelector(visibleSelector, {
-        timeout: timeoutMs,
-        state: 'visible',
-      });
-    }
-
-    if (abortedCrossOriginEgress) {
-      throw new Error(
         `Refusing credential submission: post-submit traffic targeted unapproved origin "${abortedCrossOriginEgress}".`
       );
     }
+
+    landedUrl = page.url();
   } finally {
     await page.close();
     await context.unroute('**/*', loginFirewall);
   }
 
-  return context;
+  return {
+    context,
+    approvedOrigins: [...approvedOrigins],
+    landedUrl,
+  };
+}
+
+export async function createAuthenticatedContext(
+  browser: Browser,
+  auth: AuthConfig | undefined,
+  timeoutMs: number,
+  targetBaseUrl?: string,
+  networkPolicy?: BrowserNetworkPolicy
+): Promise<BrowserContext> {
+  const result = await createAuthenticatedContextInternal(
+    browser,
+    auth,
+    timeoutMs,
+    targetBaseUrl,
+    networkPolicy
+  );
+  return result.context;
+}
+
+export interface BootstrapStorageStateOptions {
+  auth: FormLoginAuthConfig;
+  targetUrl?: string;
+  outPath?: string;
+  timeoutMs?: number;
+  networkPolicy?: BrowserNetworkPolicy;
+  enableFakeMediaStream?: boolean;
+}
+
+export interface BootstrapStorageStateResult {
+  storageState: RawPlaywrightStorageState;
+  approvedOrigins: string[];
+  landedUrl?: string;
+  savedPath?: string;
+  keptOrigins: string[];
+  keptCookies: number;
+}
+
+/**
+ * Authenticates via `createAuthenticatedContext` (supporting 1-screen, 2-step, XHR/B2C,
+ * and OIDC/SSO `form_post` redirects), filters cookies/localStorage strictly to
+ * `approvedOrigins`, and optionally writes an owner-only (`0600`) Playwright
+ * `storageState.json` file.
+ */
+export async function bootstrapAuthenticatedStorageState(
+  options: BootstrapStorageStateOptions
+): Promise<BootstrapStorageStateResult> {
+  return runWithSecretTaint(async () => {
+    const effectiveTargetUrl = options.targetUrl ?? options.auth.loginUrl;
+    const timeoutMs = options.timeoutMs ?? 30_000;
+    const browser = await launchBrowser({
+      enableFakeMediaStream: options.enableFakeMediaStream === true,
+    });
+
+    try {
+      const { context, approvedOrigins, landedUrl } = await createAuthenticatedContextInternal(
+        browser,
+        options.auth,
+        timeoutMs,
+        effectiveTargetUrl,
+        options.networkPolicy
+      );
+      try {
+        const rawState = (await context.storageState()) as RawPlaywrightStorageState;
+        for (const c of rawState.cookies) {
+          if (c.value && shouldTaintStorageEntry(c.name, c.value)) {
+            registerTaintedSecret(c.value, { priority: 'high', bypassHeuristics: true });
+          }
+        }
+        if (options.outPath) {
+          const saved = await filterAndSaveStorageState(rawState, {
+            outPath: options.outPath,
+            targetUrl: effectiveTargetUrl,
+            allowedOrigins: approvedOrigins,
+          });
+          const inspected = inspectAndFilterStorageState(
+            rawState,
+            effectiveTargetUrl,
+            approvedOrigins
+          );
+          return {
+            storageState: inspected.filtered,
+            approvedOrigins,
+            landedUrl,
+            savedPath: saved.savedPath,
+            keptOrigins: saved.keptOrigins,
+            keptCookies: saved.keptCookies,
+          };
+        }
+
+        const inspected = inspectAndFilterStorageState(rawState, effectiveTargetUrl, approvedOrigins);
+        return {
+          storageState: inspected.filtered,
+          approvedOrigins,
+          landedUrl,
+          keptOrigins: inspected.filtered.origins.map((o) => o.origin),
+          keptCookies: inspected.filtered.cookies.length,
+        };
+      } finally {
+        await context.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  });
 }

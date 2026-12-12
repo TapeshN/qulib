@@ -6,9 +6,10 @@
  * local/private workspace directories (e.g. `.qulib/` or `~/.qulib/`), never
  * committed to public repositories.
  */
-import { realpath } from 'node:fs/promises';
+import { mkdir, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { Command } from 'commander';
+import type { AuthConfig } from '../schemas/config.schema.js';
 import {
   QulibProductManifestSchema,
   SpecLayerSchema,
@@ -17,6 +18,8 @@ import {
   type SpecLayer,
 } from '../schemas/product-manifest.schema.js';
 import { readBoundedRegularFile } from '../security/bounded-read.js';
+import { safeWriteFileWithinRoot } from '../security/safe-write.js';
+import { assertCredentialFreeCliUrl, assertHttpUrl } from '../security/url-safety.js';
 import { inferProductManifestFromRepo } from '../tools/manifest/infer.js';
 import { discoverApiSurfaceWithRepo } from '../tools/repo/api-surface.js';
 import { RepoScanBudgetTracker } from '../tools/repo/bounded-fs.js';
@@ -24,11 +27,14 @@ import { scanRepo } from '../tools/repo/scan.js';
 import {
   architectProductSuiteTopology,
   benchmarkAndRefineSuite,
+  compileExecutableSpecBundle,
   consolidateFeatureSuite,
   detectUiArchetypesAndPitfalls,
+  discoverAuthenticatedSuite,
   evolveSuiteFromTicketOrBug,
   routeAndNormalizeScenario,
   type CrawledUiSnapshot,
+  type ExecutableTargetRunner,
   type FeatureDocument,
   type SuiteEvolutionEvent,
 } from '../tools/suite-router/index.js';
@@ -308,6 +314,160 @@ export async function runSuiteBenchmark(
   return result;
 }
 
+export async function runSuiteDiscover(
+  options: {
+    url: string;
+    suite?: string;
+    repo?: string;
+    manifest?: string;
+    authStorageState?: string;
+    allowedOrigins?: string;
+    maxPages?: number;
+    fakeMedia?: boolean;
+    outDir?: string;
+    json?: boolean;
+    cwd?: string;
+  },
+  out: (line: string) => void = (line) => console.log(line)
+) {
+  const cwd = options.cwd ?? process.cwd();
+  assertCredentialFreeCliUrl(options.url, '--url');
+
+  const manifest = await loadManifestOrInfer({
+    manifestPath: options.manifest,
+    repoPath: options.repo,
+    cwd,
+  });
+
+  const existingFeatures = options.suite?.trim()
+    ? await loadFeatureDirectory(options.suite.trim(), cwd)
+    : [];
+
+  let repoScan;
+  let apiSurface;
+  if (options.repo?.trim()) {
+    const absRepo = isAbsolute(options.repo.trim())
+      ? resolve(options.repo.trim())
+      : resolve(cwd, options.repo.trim());
+    repoScan = await scanRepo(absRepo);
+    apiSurface = await discoverApiSurfaceWithRepo(absRepo, repoScan, { enableTier3: false });
+  }
+
+  let auth: AuthConfig | undefined;
+  if (options.authStorageState?.trim()) {
+    const extraOrigins = options.allowedOrigins
+      ? options.allowedOrigins
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((u) => assertHttpUrl(u, '--allowed-origins').origin)
+      : undefined;
+    auth = {
+      type: 'storage-state',
+      path: options.authStorageState.trim(),
+      ...(extraOrigins && extraOrigins.length > 0 ? { allowedOrigins: extraOrigins } : {}),
+    };
+  }
+
+  const result = await discoverAuthenticatedSuite({
+    url: options.url,
+    manifest,
+    existingFeatures,
+    auth,
+    maxPages: options.maxPages,
+    enableFakeMediaStream: Boolean(options.fakeMedia),
+    repoScan,
+    apiSurface,
+  });
+
+  if (options.outDir?.trim()) {
+    const outRoot = isAbsolute(options.outDir.trim())
+      ? resolve(options.outDir.trim())
+      : resolve(cwd, options.outDir.trim());
+    await mkdir(outRoot, { recursive: true, mode: 0o700 });
+    for (const feat of result.refinedFeatures) {
+      await safeWriteFileWithinRoot(outRoot, feat.path, feat.content, {
+        mode: 0o600,
+        dirMode: 0o700,
+      });
+    }
+  }
+
+  if (options.json) {
+    out(JSON.stringify(result, null, 2));
+  } else {
+    out(
+      `[qulib] Suite Discovery complete (${result.routeInventory.routes.length} route(s), ${result.detectedArchetypes.length} UI archetype(s), ${result.discoveredApiEndpoints.length} API endpoint(s))\n` +
+        result.summaryMarkdown
+    );
+  }
+  return result;
+}
+
+export async function runSuiteCompile(
+  options: {
+    suite: string;
+    manifest?: string;
+    repo?: string;
+    runner?: string;
+    outDir?: string;
+    json?: boolean;
+    cwd?: string;
+  },
+  out: (line: string) => void = (line) => console.log(line)
+) {
+  const cwd = options.cwd ?? process.cwd();
+  const manifest = await loadManifestOrInfer({
+    manifestPath: options.manifest,
+    repoPath: options.repo,
+    cwd,
+  });
+  const features = await loadFeatureDirectory(options.suite, cwd);
+
+  let targetRunner: ExecutableTargetRunner | undefined;
+  if (options.runner?.trim()) {
+    const raw = options.runner.trim().toLowerCase();
+    if (raw !== 'cypress-cucumber' && raw !== 'playwright') {
+      throw new Error(`Invalid --runner "${options.runner}": expected "cypress-cucumber" or "playwright".`);
+    }
+    targetRunner = raw;
+  }
+
+  const result = compileExecutableSpecBundle({
+    manifest,
+    features,
+    ...(targetRunner ? { targetRunner } : {}),
+  });
+
+  if (options.outDir?.trim()) {
+    const outRoot = isAbsolute(options.outDir.trim())
+      ? resolve(options.outDir.trim())
+      : resolve(cwd, options.outDir.trim());
+    await mkdir(outRoot, { recursive: true, mode: 0o700 });
+    for (const file of result.files) {
+      await safeWriteFileWithinRoot(outRoot, file.relativePath, file.content, {
+        mode: 0o600,
+        dirMode: 0o700,
+      });
+    }
+  }
+
+  if (options.json) {
+    out(JSON.stringify(result, null, 2));
+  } else {
+    out(
+      `[qulib] Compiled Executable Spec Bundle (${result.targetRunner})\n` +
+        `  files emitted:      ${result.files.length}\n` +
+        `  features:           ${result.summary.featureCount} (${result.summary.scenarioCount} scenarios)\n` +
+        `  page objects:       ${result.summary.pageObjectCount}\n` +
+        `  steps / specs:      ${result.summary.stepDefinitionCount}\n` +
+        `  viewport oracles:   ${result.summary.viewportOracleAssertionsEmitted}\n` +
+        `  standards verified: ${result.conformanceVerified ? 'PASS (0 violations)' : 'FAIL'}`
+    );
+  }
+  return result;
+}
+
 export function registerSuiteCommand(program: Command): void {
   const suite = program
     .command('suite')
@@ -389,6 +549,80 @@ export function registerSuiteCommand(program: Command): void {
         if (!res.passedAllGates) {
           process.exitCode = 1;
         }
+      }
+    );
+
+  suite
+    .command('discover')
+    .description(
+      'Crawl a live or authenticated app (noEgress: true), extract UI archetype signals, and run the 4-gate suite refinement benchmark'
+    )
+    .requiredOption('--url <url>', 'Target HTTP(S) application URL (credential-free)')
+    .option('--suite <dir>', 'Optional existing .feature suite directory to refine')
+    .option('--repo <dir>', 'Optional repository directory for route/API discovery')
+    .option('--manifest <path>', 'Path to local private manifest (e.g. .qulib/qulib.manifest.json)')
+    .option('--auth-storage-state <path>', 'Optional owner-only (0600) Playwright storageState.json file')
+    .option('--allowed-origins <urls>', 'Comma-separated approved extra IdP origins for multi-origin storageState')
+    .option('--max-pages <n>', 'Maximum routes to crawl (1..50, default 15)', '15')
+    .option('--fake-media', 'Enable headless fake camera/microphone Chromium flags for WebRTC lobbies', false)
+    .option('--out <dir>', 'Optional private output directory to write refined/generated .feature files (e.g. .qulib/suite)')
+    .option('--json', 'Emit JSON output to stdout', false)
+    .action(
+      async (opts: {
+        url: string;
+        suite?: string;
+        repo?: string;
+        manifest?: string;
+        authStorageState?: string;
+        allowedOrigins?: string;
+        maxPages?: string;
+        fakeMedia?: boolean;
+        out?: string;
+        json?: boolean;
+      }) => {
+        await runSuiteDiscover({
+          url: opts.url,
+          suite: opts.suite,
+          repo: opts.repo,
+          manifest: opts.manifest,
+          authStorageState: opts.authStorageState,
+          allowedOrigins: opts.allowedOrigins,
+          maxPages: opts.maxPages ? Number(opts.maxPages) : undefined,
+          fakeMedia: Boolean(opts.fakeMedia),
+          outDir: opts.out,
+          json: Boolean(opts.json),
+        });
+      }
+    );
+
+  suite
+    .command('compile')
+    .description(
+      ' Deterministically compile a .feature suite + manifest into ready-to-run cypress-cucumber or playwright specs (0 standards violations)'.trim()
+    )
+    .requiredOption('--suite <dir>', 'Directory containing .feature files')
+    .option('--manifest <path>', 'Path to local private manifest JSON')
+    .option('--repo <dir>', 'Optional repository directory to infer manifest when --manifest is omitted')
+    .option('--runner <runner>', 'Target test runner ("cypress-cucumber" | "playwright")')
+    .option('--out <dir>', 'Optional private output directory to write compiled spec files (e.g. .qulib/compiled)')
+    .option('--json', 'Emit compiled bundle JSON to stdout', false)
+    .action(
+      async (opts: {
+        suite: string;
+        manifest?: string;
+        repo?: string;
+        runner?: string;
+        out?: string;
+        json?: boolean;
+      }) => {
+        await runSuiteCompile({
+          suite: opts.suite,
+          manifest: opts.manifest,
+          repo: opts.repo,
+          runner: opts.runner,
+          outDir: opts.out,
+          json: Boolean(opts.json),
+        });
       }
     );
 }

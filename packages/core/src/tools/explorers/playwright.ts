@@ -4,7 +4,12 @@ import { launchBrowser } from './browser.js';
 import { AxeBuilder } from '@axe-core/playwright';
 import type { AppExplorer } from './types.js';
 import { createAuthenticatedContext } from '../auth/apply.js';
-import { RouteInventorySchema, type RouteInventory, type Route } from '../../schemas/route-inventory.schema.js';
+import {
+  RouteInventorySchema,
+  type RouteInventory,
+  type Route,
+  type RouteUiSignals,
+} from '../../schemas/route-inventory.schema.js';
 import type { HarnessConfig } from '../../schemas/config.schema.js';
 import type { RunArtifactsOptions } from '../../harness/run-options.js';
 import { auditPageLayoutGeometry } from './layout-geometry.js';
@@ -50,6 +55,167 @@ const MAX_LINKS_PER_PAGE = 200;
 const MAX_BUTTONS_PER_PAGE = 100;
 const MAX_BUTTON_LABEL_CHARS = 200;
 const MAX_CRAWL_QUEUE_SIZE = 250;
+const MAX_OBSERVED_API_ENDPOINTS_PER_PAGE = 50;
+const MAX_ROLE_HINTS_PER_PAGE = 16;
+const MAX_FILE_ACCEPTS_PER_PAGE = 20;
+
+const STATIC_ASSET_PATH_RE =
+  /^\/(?:_next|__nextjs|static|assets|favicon)\b|\.(?:js|mjs|cjs|css|map|woff2?|ttf|otf|png|jpe?g|gif|webp|svg|ico)$/i;
+
+interface RawDomUiSignals {
+  fileAccepts: string[];
+  canvasCount: number;
+  imgCount: number;
+  hasThumbnails: boolean;
+  hasZoomControls: boolean;
+  hasAnnotationTools: boolean;
+  hasStampModal: boolean;
+  hasSearchInput: boolean;
+  hasSortControl: boolean;
+  hasFilterDrawer: boolean;
+  mediaStreamsDetected: boolean;
+  hasDownloadAll: boolean;
+  roleHints: string[];
+}
+
+async function captureDomUiSignals(page: Page): Promise<RawDomUiSignals> {
+  try {
+    const raw = (await page.evaluate(`(() => {
+      const fileAccepts = [];
+      const fileInputs = document.querySelectorAll('input[type="file"]');
+      for (let i = 0; i < fileInputs.length && fileAccepts.length < ${MAX_FILE_ACCEPTS_PER_PAGE}; i++) {
+        const acc = (fileInputs[i].getAttribute('accept') || '*/*').trim();
+        if (acc && !fileAccepts.includes(acc)) {
+          fileAccepts.push(acc.slice(0, 160));
+        }
+      }
+
+      const canvasCount = document.querySelectorAll('canvas').length;
+      const imgCount = document.querySelectorAll('img').length;
+
+      const textOf = (el) => ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-testid') || '') + ' ' + (el.getAttribute('title') || '')).replace(/\\s+/g, ' ').trim();
+      const controls = Array.from(document.querySelectorAll('button, [role="button"], a, select, [role="combobox"], [role="tab"], input'));
+      const controlSummary = controls.slice(0, 250).map(textOf).join(' | ');
+      const bodySample = (document.body ? (document.body.innerText || '') : '').replace(/\\s+/g, ' ').slice(0, 4000);
+
+      const hasThumbnails = Boolean(
+        document.querySelector('[data-testid*="thumb" i], [aria-label*="thumbnail" i], [class*="thumb" i], [aria-label*="page preview" i]') ||
+        /\\bthumbnails?\\b|\\bpage\\s+previews?\\b/i.test(controlSummary)
+      );
+      const hasZoomControls = Boolean(
+        document.querySelector('[data-testid*="zoom" i], [aria-label*="zoom" i]') ||
+        /\\bzoom\\s*(?:in|out)\\b|\\bfit\\s+(?:to\\s+)?(?:width|page)\\b/i.test(controlSummary) ||
+        /\\b1\\s*\\/\\s*\\d+\\b/.test(bodySample)
+      );
+      const hasAnnotationTools = Boolean(
+        document.querySelector('[data-testid*="annotat" i], [data-testid*="freehand" i], [data-testid*="pen" i], [data-testid*="highlight" i], [aria-label*="annotat" i], [aria-label*="freehand" i], [aria-label*="highlighter" i]') ||
+        /\\b(?:annotate|annotation|freehand|pen\\s+tool|highlighter|draw\\s+overlay)\\b/i.test(controlSummary)
+      );
+      const hasStampModal = Boolean(
+        document.querySelector('[data-testid*="stamp" i], [data-testid*="sticker" i], [aria-label*="stamp" i]') ||
+        /\\b(?:stamp|apply\\s+stamp|sticker|exhibit\\s+stamp)\\b/i.test(controlSummary + ' ' + bodySample)
+      );
+      const hasSearchInput = Boolean(
+        document.querySelector('input[type="search"], [role="searchbox"], input[placeholder*="search" i], input[aria-label*="search" i], [data-testid*="search" i]')
+      );
+      const hasSortControl = Boolean(
+        document.querySelector('select[aria-label*="sort" i], [data-testid*="sort" i], [aria-label*="sort by" i]') ||
+        /\\bsort(?:\\s+by)?\\b|\\border\\s+by\\b/i.test(controlSummary)
+      );
+      const hasFilterDrawer = Boolean(
+        document.querySelector('[data-testid*="filter" i], [aria-label*="filter" i]') ||
+        /\\bfilters?\\b/i.test(controlSummary)
+      );
+      const mediaStreamsDetected = Boolean(
+        document.querySelector('video, audio, [data-testid*="prejoin" i], [data-testid*="lobby" i], [aria-label*="microphone" i], [aria-label*="camera" i]') ||
+        /\\b(?:ready\\s+to\\s+join|pre-?join|camera\\s+preview|microphone|join\\s+session|join\\s+room)\\b/i.test(controlSummary + ' ' + bodySample)
+      );
+      const hasDownloadAll = Boolean(
+        document.querySelector('[data-testid*="download-all" i], [data-testid*="download_all" i], [aria-label*="download all" i]') ||
+        /\\bdownload\\s+all\\b/i.test(controlSummary + ' ' + bodySample)
+      );
+
+      const roleRe = /\\b(?:admin|administrator|owner|manager|member|viewer|editor|reviewer|counsel|host|participant|guest|operator|auditor|billing|developer|lead|staff|moderator|supervisor)\\b/i;
+      const roleHints = [];
+      const roleNodes = document.querySelectorAll('[data-testid*="role" i], [aria-label*="role" i], header [data-testid*="badge" i], nav a, [role="navigation"] a, h1, h2');
+      for (let i = 0; i < roleNodes.length && roleHints.length < ${MAX_ROLE_HINTS_PER_PAGE}; i++) {
+        const rawTxt = (roleNodes[i].innerText || roleNodes[i].textContent || roleNodes[i].getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+        if (!rawTxt || rawTxt.length > 64 || rawTxt.includes('@')) continue;
+        const explicitRoleAttr = /role/i.test((roleNodes[i].getAttribute('data-testid') || '') + ' ' + (roleNodes[i].getAttribute('aria-label') || ''));
+        if (explicitRoleAttr || roleRe.test(rawTxt)) {
+          if (!roleHints.includes(rawTxt)) roleHints.push(rawTxt);
+        }
+      }
+
+      return {
+        fileAccepts,
+        canvasCount,
+        imgCount,
+        hasThumbnails,
+        hasZoomControls,
+        hasAnnotationTools,
+        hasStampModal,
+        hasSearchInput,
+        hasSortControl,
+        hasFilterDrawer,
+        mediaStreamsDetected,
+        hasDownloadAll,
+        roleHints,
+      };
+    })()`)) as RawDomUiSignals;
+    return raw;
+  } catch {
+    return {
+      fileAccepts: [],
+      canvasCount: 0,
+      imgCount: 0,
+      hasThumbnails: false,
+      hasZoomControls: false,
+      hasAnnotationTools: false,
+      hasStampModal: false,
+      hasSearchInput: false,
+      hasSortControl: false,
+      hasFilterDrawer: false,
+      mediaStreamsDetected: false,
+      hasDownloadAll: false,
+      roleHints: [],
+    };
+  }
+}
+
+function mergeUiSignals(
+  first: RawDomUiSignals,
+  second: RawDomUiSignals | null,
+  apiEndpoints: readonly string[]
+): RouteUiSignals {
+  const fileAccepts = [
+    ...new Set([...first.fileAccepts, ...(second?.fileAccepts ?? [])]),
+  ]
+    .map((a) => redactSecretsInText(a).slice(0, 160))
+    .slice(0, MAX_FILE_ACCEPTS_PER_PAGE);
+
+  const roleHints = [...new Set([...first.roleHints, ...(second?.roleHints ?? [])])]
+    .map((h) => redactSecretsInText(h).trim().slice(0, 64))
+    .filter((h) => h.length > 0 && !h.includes('@'))
+    .slice(0, MAX_ROLE_HINTS_PER_PAGE);
+
+  return {
+    fileAccepts,
+    canvasCount: Math.max(first.canvasCount, second?.canvasCount ?? 0),
+    imgCount: Math.max(first.imgCount, second?.imgCount ?? 0),
+    hasThumbnails: first.hasThumbnails || Boolean(second?.hasThumbnails),
+    hasZoomControls: first.hasZoomControls || Boolean(second?.hasZoomControls),
+    hasAnnotationTools: first.hasAnnotationTools || Boolean(second?.hasAnnotationTools),
+    hasStampModal: first.hasStampModal || Boolean(second?.hasStampModal),
+    hasSearchInput: first.hasSearchInput || Boolean(second?.hasSearchInput),
+    hasSortControl: first.hasSortControl || Boolean(second?.hasSortControl),
+    hasFilterDrawer: first.hasFilterDrawer || Boolean(second?.hasFilterDrawer),
+    mediaStreamsDetected: first.mediaStreamsDetected || Boolean(second?.mediaStreamsDetected),
+    hasDownloadAll: first.hasDownloadAll || Boolean(second?.hasDownloadAll),
+    apiEndpoints: [...apiEndpoints].slice(0, MAX_OBSERVED_API_ENDPOINTS_PER_PAGE),
+    roleHints,
+  };
+}
 
 interface LinkProbeOutcome {
   broken: boolean;
@@ -259,6 +425,25 @@ export class PlaywrightExplorer implements AppExplorer {
         const page = await context.newPage();
         const consoleErrors: string[] = [];
         const recordedServerErrors = new Set<string>();
+        const observedApiEndpoints = new Set<string>();
+
+        page.on('request', (req) => {
+          try {
+            if (observedApiEndpoints.size >= MAX_OBSERVED_API_ENDPOINTS_PER_PAGE) return;
+            const rt = req.resourceType();
+            if (rt !== 'xhr' && rt !== 'fetch') return;
+            const reqUrl = req.url();
+            if (!isInternalHref(reqUrl, baseUrl)) return;
+            const parsedReq = new URL(reqUrl);
+            const rawPathname = parsedReq.pathname || '/';
+            if (STATIC_ASSET_PATH_RE.test(rawPathname)) return;
+            const cleanPath = sanitizeUrlPathname(rawPathname);
+            const method = req.method().toUpperCase();
+            observedApiEndpoints.add(`${method} ${cleanPath}`);
+          } catch {
+            // Ignore malformed auxiliary request URLs.
+          }
+        });
         const pushBoundedConsoleError = (rawMsg: string, isTargetControlled = true): void => {
           if (consoleErrors.length >= MAX_CONSOLE_ERRORS_PER_PAGE) return;
           if (isTargetControlled && !shouldRetainAuthenticatedConsole) {
@@ -485,6 +670,7 @@ export class PlaywrightExplorer implements AppExplorer {
           const isHealthyDoc = httpStatus >= 200 && httpStatus < 400;
 
           const semanticElements = isHealthyDoc ? await capturePageSemanticElements(page) : [];
+          const initialDomSignals = isHealthyDoc ? await captureDomUiSignals(page) : null;
           const layoutViolations =
             isHealthyDoc && config.checkLayoutGeometry !== false
               ? await auditPageLayoutGeometry(page)
@@ -492,6 +678,7 @@ export class PlaywrightExplorer implements AppExplorer {
 
           let interactionsExercised = 0;
           let noOpControls: NonNullable<Route['noOpControls']> = [];
+          let postInteractionDomSignals: RawDomUiSignals | null = null;
           if (isHealthyDoc && config.exploreStatefulUi !== false) {
             const stateful = await explorePageStatefulUi(page, {
               maxInteractions: config.maxInteractionsPerPage ?? 5,
@@ -500,6 +687,7 @@ export class PlaywrightExplorer implements AppExplorer {
             });
             interactionsExercised = stateful.interactionsExercised;
             noOpControls = stateful.noOpControls;
+            postInteractionDomSignals = await captureDomUiSignals(page);
 
             for (const rawHref of stateful.discoveredLinks) {
               if (!isInternalHref(rawHref, baseUrl)) continue;
@@ -531,6 +719,10 @@ export class PlaywrightExplorer implements AppExplorer {
             `Crawled ${normalized} status=${httpStatus} a11yViolations=${a11yViolations.length} layoutViolations=${layoutViolations.length} interactions=${interactionsExercised}`
           );
 
+          const uiSignals = initialDomSignals
+            ? mergeUiSignals(initialDomSignals, postInteractionDomSignals, [...observedApiEndpoints])
+            : undefined;
+
           routes.push({
             path,
             pageTitle,
@@ -547,6 +739,7 @@ export class PlaywrightExplorer implements AppExplorer {
             ...(interactionsExercised > 0 ? { interactionsExercised } : {}),
             ...(noOpControls.length > 0 ? { noOpControls } : {}),
             ...(semanticElements.length > 0 ? { semanticElements } : {}),
+            ...(uiSignals ? { uiSignals } : {}),
           });
         } catch (err) {
           const path = (() => {

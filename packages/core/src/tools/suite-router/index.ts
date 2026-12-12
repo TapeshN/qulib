@@ -27,6 +27,7 @@ export {
 } from './gherkin-utils.js';
 export {
   UI_ARCHETYPE_IDS,
+  routeInventoryToUiSnapshots,
   detectUiArchetypesAndPitfalls,
   type UiArchetypeId,
   type CrawledUiSnapshot,
@@ -78,3 +79,17 @@ export {
   type CypressCapabilityProfile,
   type CompileCypressCapabilityProfileOptions,
 } from './cypress-capabilities.js';
+export {
+  discoverAuthenticatedSuite,
+  type DiscoverAuthenticatedSuiteInput,
+  type DiscoverAuthenticatedSuiteResult,
+} from './discover-suite.js';
+export {
+  compileExecutableSpecBundle,
+  type ExecutableTargetRunner,
+  type CompiledExecutableFileKind,
+  type CompiledExecutableFile,
+  type CompiledBundleViolation,
+  type CompileExecutableSpecBundleInput,
+  type CompileExecutableSpecBundleResult,
+} from './compile-executable.js';

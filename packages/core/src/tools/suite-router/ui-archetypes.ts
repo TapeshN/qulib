@@ -31,6 +31,7 @@ export interface CrawledUiSnapshot {
   mediaStreamsDetected?: boolean;
   hasDownloadAll?: boolean;
   apiEndpoints?: string[];
+  roleHints?: string[];
 }
 
 export interface ArchetypeRecommendedScenario {
@@ -70,15 +71,10 @@ function isRouteInventory(input: RouteInventory | readonly CrawledUiSnapshot[]):
   );
 }
 
-function normalizeSnapshots(
-  crawledRoutesOrSnapshots: RouteInventory | readonly CrawledUiSnapshot[]
-): CrawledUiSnapshot[] {
-  if (!isRouteInventory(crawledRoutesOrSnapshots)) {
-    return [...crawledRoutesOrSnapshots];
-  }
-
-  return crawledRoutesOrSnapshots.routes.map((route) => {
+export function routeInventoryToUiSnapshots(routeInventory: RouteInventory): CrawledUiSnapshot[] {
+  return routeInventory.routes.map((route) => {
     const html = route.bodySnippet ?? '';
+    const sig = route.uiSignals;
     const semanticNames = (route.semanticElements ?? [])
       .map((el) => `${el.role ?? ''} ${el.name ?? ''}`.trim())
       .filter(Boolean);
@@ -93,15 +89,47 @@ function normalizeSnapshots(
       bodyText: html.replace(/<[^>]+>/g, ' ').slice(0, 8000),
       htmlSnippet: html.slice(0, 8000),
       buttons,
-      fileAccepts: acceptMatches,
-      canvasCount: canvasMatches.length,
-      imgCount: imgMatches.length,
-      hasSearchInput: /type\s*=\s*["']search["']|placeholder\s*=\s*["'][^"']*search/i.test(html),
-      hasSortControl: /\bsort\s+by\b|aria-label\s*=\s*["'][^"']*sort/i.test(html),
-      hasFilterDrawer: /\bfilter/i.test(buttons.join(' ')),
-      hasDownloadAll: /download\s+all/i.test(`${html} ${buttons.join(' ')}`),
+      fileAccepts:
+        sig && sig.fileAccepts.length > 0 ? [...sig.fileAccepts] : acceptMatches,
+      canvasCount: sig ? Math.max(sig.canvasCount, canvasMatches.length) : canvasMatches.length,
+      imgCount: sig ? Math.max(sig.imgCount, imgMatches.length) : imgMatches.length,
+      hasThumbnails: Boolean(sig?.hasThumbnails) || /thumbnail/i.test(html),
+      hasZoomControls:
+        Boolean(sig?.hasZoomControls) || /\bzoom\s*(?:in|out)\b|\b1\s*\/\s*\d+\b/i.test(html),
+      hasAnnotationTools:
+        Boolean(sig?.hasAnnotationTools) ||
+        /\b(?:annotate|annotation|freehand|pen\s+tool|highlighter)\b/i.test(
+          `${html} ${buttons.join(' ')}`
+        ),
+      hasStampModal:
+        Boolean(sig?.hasStampModal) || /\b(?:stamp|sticker)\b/i.test(`${html} ${buttons.join(' ')}`),
+      hasSearchInput:
+        Boolean(sig?.hasSearchInput) ||
+        /type\s*=\s*["']search["']|placeholder\s*=\s*["'][^"']*search/i.test(html),
+      hasSortControl:
+        Boolean(sig?.hasSortControl) ||
+        /\bsort\s+by\b|aria-label\s*=\s*["'][^"']*sort/i.test(`${html} ${buttons.join(' ')}`),
+      hasFilterDrawer:
+        Boolean(sig?.hasFilterDrawer) || /\bfilter/i.test(buttons.join(' ')),
+      mediaStreamsDetected:
+        Boolean(sig?.mediaStreamsDetected) ||
+        /ready\s+to\s+join|pre-?join|<video\b/i.test(`${html} ${buttons.join(' ')}`),
+      hasDownloadAll:
+        Boolean(sig?.hasDownloadAll) ||
+        /download\s+all/i.test(`${html} ${buttons.join(' ')}`),
+      apiEndpoints: sig?.apiEndpoints ? [...sig.apiEndpoints] : [],
+      roleHints: sig?.roleHints ? [...sig.roleHints] : [],
     };
   });
+}
+
+function normalizeSnapshots(
+  crawledRoutesOrSnapshots: RouteInventory | readonly CrawledUiSnapshot[]
+): CrawledUiSnapshot[] {
+  if (!isRouteInventory(crawledRoutesOrSnapshots)) {
+    return [...crawledRoutesOrSnapshots];
+  }
+  return routeInventoryToUiSnapshots(crawledRoutesOrSnapshots);
 }
 
 function combinedTextFor(snap: CrawledUiSnapshot): string {
