@@ -29,7 +29,9 @@ export interface PlannedFeatureFile {
 
 /**
  * Generates complete, falsifiable Principal-QE `When` and `Then` Gherkin clauses
- * for every `SpecLayer` (never noun-phrase fragments without a verb/assertion).
+ * for every `SpecLayer`, adapted to `manifest.product.domainScope.writingRegister`
+ * (`business_domain` | `technical_contract` | `hybrid`) and never emitting
+ * noun-phrase fragments without a verb/assertion.
  */
 export function buildStarterStepsForLayer(
   layer: SpecLayer,
@@ -37,6 +39,111 @@ export function buildStarterStepsForLayer(
   manifest: QulibProductManifest
 ): { whenStep: string; thenStep: string } {
   const p95 = manifest.standards.be.defaultP95BudgetMs;
+  const register = manifest.product.domainScope?.writingRegister ?? 'hybrid';
+
+  if (register === 'business_domain') {
+    switch (layer) {
+      case 'fe':
+        return {
+          whenStep: `the customer completes the primary "${domain}" workflow in the workspace`,
+          thenStep: `the expected "${domain}" outcome is displayed with visible content and zero error messages`,
+        };
+      case 'be':
+      case 'api':
+        return {
+          whenStep: `the "${domain}" service processes valid and invalid business requests`,
+          thenStep: `valid business actions succeed promptly and invalid requests are rejected clearly`,
+        };
+      case 'middleware':
+        return {
+          whenStep: `a signed-out visitor and a restricted workspace member attempt protected "${domain}" actions`,
+          thenStep: `signed-out visitors are prompted to sign in and restricted members are denied access`,
+        };
+      case 'etl':
+        return {
+          whenStep: `uploaded "${domain}" files pass through automated format conversion`,
+          thenStep: `every converted file opens as a readable, non-blank document matching the source upload`,
+        };
+      case 'webhooks':
+        return {
+          whenStep: `verified, unverified, and duplicate "${domain}" partner notifications arrive`,
+          thenStep: `unverified notifications are ignored and duplicate deliveries never create duplicate records`,
+        };
+      case 'jobs':
+        return {
+          whenStep: `scheduled "${domain}" background processing finishes across transient retries`,
+          thenStep: `every queued business task completes once without duplicating customer notifications or records`,
+        };
+      case 'mobile':
+        return {
+          whenStep: `the member completes the primary "${domain}" journey on a mobile device`,
+          thenStep: `every action remains reachable and legible without clipped or hidden controls`,
+        };
+      case 'db':
+        return {
+          whenStep: `workspace members view and update "${domain}" records across separate accounts`,
+          thenStep: `each account sees only its own data and required record relationships remain intact`,
+        };
+      case 'integrations':
+        return {
+          whenStep: `the external "${domain}" partner service succeeds, slows down, or temporarily fails`,
+          thenStep: `successful updates sync cleanly and temporary partner outages recover without data loss`,
+        };
+    }
+  }
+
+  if (register === 'technical_contract') {
+    switch (layer) {
+      case 'fe':
+        return {
+          whenStep: `the authenticated client executes the "${domain}" UI state transition and awaits intercepted API aliases`,
+          thenStep: `DOM assertions and non-blank viewport pixel checks pass with 0 console errors and 0 HTTP 5xx responses`,
+        };
+      case 'be':
+      case 'api':
+        return {
+          whenStep: `the typed API client issues valid and schema-invalid requests against "${domain}" endpoints`,
+          thenStep: `valid requests match JSON Schema with p95 <= ${p95}ms and invalid payloads return HTTP 400 or 422`,
+        };
+      case 'middleware':
+        return {
+          whenStep: `unauthenticated and cross-role bearer/session requests hit protected "${domain}" routes`,
+          thenStep: `unauthenticated requests return HTTP 401/302 and unauthorized roles return HTTP 403 Forbidden`,
+        };
+      case 'etl':
+        return {
+          whenStep: `binary fixtures execute through the "${domain}" async conversion pipeline`,
+          thenStep: `emitted derivatives pass magic-byte header validation, non-zero byte length, and non-blank raster variance`,
+        };
+      case 'webhooks':
+        return {
+          whenStep: `HMAC-invalid, valid, and replayed "${domain}" webhook payloads post to the ingress handler`,
+          thenStep: `invalid signatures return HTTP 401 and replayed event IDs return 200 idempotently with 0 duplicate writes`,
+        };
+      case 'jobs':
+        return {
+          whenStep: `the "${domain}" worker consumes queued jobs under simulated transient failure and retry`,
+          thenStep: `jobs converge to terminal completed state with idempotency keys preventing duplicate side effects`,
+        };
+      case 'mobile':
+        return {
+          whenStep: `the mobile viewport (390x844) executes the "${domain}" flow`,
+          thenStep: `layout geometry assertions report 0 horizontal overflow, 0 clipped controls, and 0 5xx responses`,
+        };
+      case 'db':
+        return {
+          whenStep: `parameterized queries and RLS-scoped transactions run against "${domain}" tables`,
+          thenStep: `foreign-key/unique constraints hold and cross-tenant SELECT/UPDATE queries return 0 unauthorized rows`,
+        };
+      case 'integrations':
+        return {
+          whenStep: `intercepted "${domain}" upstream endpoints return HTTP 200, HTTP 503, and timeout faults`,
+          thenStep: `200 responses persist idempotently and 503/timeout faults trigger bounded retries without state corruption`,
+        };
+    }
+  }
+
+  // Default: 'hybrid' (balanced Principal-QE user intent + falsifiable contract assertions)
   switch (layer) {
     case 'fe':
       return {
@@ -88,7 +195,7 @@ export function buildStarterStepsForLayer(
 }
 
 function buildStarterPersonaTable(manifest: QulibProductManifest): string[] {
-  // Prefer staging/preview personas first, then production/custom, deduplicated by id
+  // 1. Prefer staging/preview per-environment personas first, then production/custom
   const tierOrder: Record<string, number> = {
     staging: 0,
     preview: 1,
@@ -110,6 +217,17 @@ function buildStarterPersonaTable(manifest: QulibProductManifest): string[] {
     }
   }
 
+  // 2. Fall back to declared non-anonymous manifest.roles when environment personas are not configured
+  if (rows.length === 0 && (manifest.roles?.length ?? 0) > 0) {
+    for (const role of manifest.roles) {
+      if (role.privilege === 'anonymous') continue;
+      const key = role.id.trim().toLowerCase();
+      if (!key || seenIds.has(key)) continue;
+      seenIds.add(key);
+      rows.push(`| ${role.id}-1 | ${role.name} |`);
+    }
+  }
+
   if (rows.length > 0) {
     return ['| user_id | role |', ...rows];
   }
@@ -120,6 +238,48 @@ function buildStarterPersonaTable(manifest: QulibProductManifest): string[] {
     '| qa-member-1 | member |',
     '| qa-viewer-1 | viewer |',
   ];
+}
+
+function extractDistinctNonAnonymousRoles(
+  manifest: QulibProductManifest
+): Array<{ id: string; label: string; privilegeRank: number }> {
+  const rankMap: Record<string, number> = {
+    admin: 4,
+    elevated: 3,
+    standard: 2,
+    external: 1,
+    anonymous: 0,
+  };
+  const out: Array<{ id: string; label: string; privilegeRank: number }> = [];
+  const seen = new Set<string>();
+
+  for (const role of manifest.roles ?? []) {
+    if (role.privilege === 'anonymous') continue;
+    const key = role.id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ id: role.id, label: role.name, privilegeRank: rankMap[role.privilege] ?? 2 });
+  }
+
+  if (out.length < 2) {
+    for (const env of manifest.environments) {
+      for (const p of env.personas ?? []) {
+        const key = p.role.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const inferredRank = /admin|owner/i.test(p.role)
+          ? 4
+          : /lead|host|manager|reviewer/i.test(p.role)
+          ? 3
+          : /guest|viewer|external/i.test(p.role)
+          ? 1
+          : 2;
+        out.push({ id: p.id, label: p.role, privilegeRank: inferredRank });
+      }
+    }
+  }
+
+  return out.sort((a, b) => b.privilegeRank - a.privilegeRank);
 }
 
 export interface SuiteTopologyArchitecture {
@@ -253,13 +413,16 @@ export function architectProductSuiteTopology(
     rationale.push('BE layer active: backend/API surface or companion API contracts detected.');
   }
 
+  const distinctNonAnonRoles = extractDistinctNonAnonymousRoles(manifest);
+
   const hasProtectedAuth =
     Boolean(manifest.infra.authProvider) ||
+    distinctNonAnonRoles.length >= 2 ||
     manifest.environments.some((e) => e.access !== 'public' || (e.authStrategy && e.authStrategy !== 'none')) ||
     manifest.standards.spec.layers.includes('middleware');
   if (hasProtectedAuth) {
     activeLayerSet.add('middleware');
-    rationale.push('MIDDLEWARE layer active: authenticated/protected boundary or RBAC enforcement detected.');
+    rationale.push('MIDDLEWARE layer active: authenticated/protected boundary or multi-role RBAC enforcement detected.');
   }
 
   const hasEtl =
@@ -407,6 +570,27 @@ export function architectProductSuiteTopology(
         'Unauthenticated requests to protected endpoints receive 401/403',
         'Non-admin persona is denied privileged mutations',
       ],
+    });
+  }
+
+  // 5b. Cross-Role RBAC Matrix whenever >= 2 distinct non-anonymous roles exist
+  if (distinctNonAnonRoles.length >= 2) {
+    const higherRole = distinctNonAnonRoles[0]!;
+    const lowerOrPeerRole = distinctNonAnonRoles[distinctNonAnonRoles.length - 1]!;
+    const primaryEntity = manifest.product.domainScope.coreEntities[0] ?? 'workspace resource';
+    const rbacLayer: SpecLayer = activeLayerSet.has('middleware') ? 'middleware' : 'be';
+    const rbacDir = `${layerToDirectory(rbacLayer)}/auth`;
+    addFeature({
+      layer: rbacLayer,
+      directory: rbacDir,
+      path: `${rbacDir}/cross-role-rbac-matrix.feature`,
+      domain: 'auth',
+      rationale: `Cross-role authorization matrix isolating "${lowerOrPeerRole.label}" from "${higherRole.label}" scoped ${primaryEntity} operations`,
+      starterScenarioTitles: [
+        `Role "${lowerOrPeerRole.label}" attempting unauthorized access or mutation on "${higherRole.label}" ${primaryEntity} receives 403 Forbidden`,
+      ],
+      starterWhenStep: `a "${lowerOrPeerRole.label}" persona attempts an unauthorized mutation or cross-scope read on a "${higherRole.label}" ${primaryEntity}`,
+      starterThenStep: `the server rejects the unauthorized request with HTTP 403 Forbidden and leaves the "${primaryEntity}" state unchanged`,
     });
   }
 

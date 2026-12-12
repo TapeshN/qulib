@@ -169,6 +169,35 @@ export const ReleaseCadenceSchema = z.enum([
 ]);
 export type ReleaseCadence = z.infer<typeof ReleaseCadenceSchema>;
 
+export const WritingRegisterSchema = z.enum([
+  'business_domain',
+  'technical_contract',
+  'hybrid',
+]);
+export type WritingRegister = z.infer<typeof WritingRegisterSchema>;
+
+export const DomainScopeSchema = z
+  .object({
+    vertical: secretFreeString(1, 80, 'product.domainScope.vertical').optional(),
+    writingRegister: WritingRegisterSchema.default('hybrid'),
+    coreEntities: z
+      .array(secretFreeString(1, 80, 'product.domainScope.coreEntities'))
+      .max(64)
+      .default([]),
+    criticalInvariants: z
+      .array(secretFreeString(1, 200, 'product.domainScope.criticalInvariants'))
+      .max(32)
+      .default([]),
+  })
+  .strict();
+export type DomainScope = z.infer<typeof DomainScopeSchema>;
+
+export const DEFAULT_DOMAIN_SCOPE: DomainScope = {
+  writingRegister: 'hybrid',
+  coreEntities: [],
+  criticalInvariants: [],
+};
+
 export const ProductInfoSchema = z
   .object({
     name: secretFreeString(1, 160, 'product.name'),
@@ -180,8 +209,40 @@ export const ProductInfoSchema = z
       })
       .strict(),
     releaseCadence: ReleaseCadenceSchema.optional(),
+    domainScope: DomainScopeSchema.default(DEFAULT_DOMAIN_SCOPE),
   })
   .strict();
+
+export const RolePrivilegeSchema = z.enum([
+  'admin',
+  'elevated',
+  'standard',
+  'external',
+  'anonymous',
+]);
+export type RolePrivilege = z.infer<typeof RolePrivilegeSchema>;
+
+export const RoleAuthMechanismSchema = z.enum([
+  'none',
+  'form_login',
+  'oidc_sso',
+  'b2c_oidc',
+  'jwt_bearer',
+  'api_key',
+  'session_cookie',
+]);
+export type RoleAuthMechanism = z.infer<typeof RoleAuthMechanismSchema>;
+
+export const ProductRoleSchema = z
+  .object({
+    id: secretFreeString(1, 64, 'roles[].id'),
+    name: secretFreeString(1, 100, 'roles[].name'),
+    privilege: RolePrivilegeSchema,
+    authMechanism: RoleAuthMechanismSchema.optional(),
+    allowedSurfaces: z.array(ProductSurfaceSchema).optional(),
+  })
+  .strict();
+export type ProductRole = z.infer<typeof ProductRoleSchema>;
 
 export const EnvironmentTierSchema = z.enum(['production', 'staging', 'preview', 'custom']);
 export const EnvironmentAccessSchema = z.enum(['public', 'protected', 'vpn']);
@@ -492,6 +553,7 @@ export const QulibProductManifestSchema = z
     schemaVersion: z.literal('1.0'),
     product: ProductInfoSchema,
     environments: z.array(ProductEnvironmentSchema),
+    roles: z.array(ProductRoleSchema).max(32).default([]),
     infra: ProductInfraSchema,
     tools: ProductToolsSchema,
     standards: ProductStandardsSchema,
@@ -519,8 +581,10 @@ export function createDefaultProductManifest(
         backend: [],
       },
       releaseCadence: 'weekly',
+      domainScope: { ...DEFAULT_DOMAIN_SCOPE, coreEntities: [], criticalInvariants: [] },
     },
     environments: [],
+    roles: [],
     infra: {
       cloudHosts: [],
       networkWaf: [],
@@ -610,6 +674,12 @@ export function createDefaultProductManifest(
                 ...overrides.product.frameworks,
               }
             : defaults.product.frameworks,
+          domainScope: overrides.product.domainScope
+            ? {
+                ...defaults.product.domainScope,
+                ...overrides.product.domainScope,
+              }
+            : defaults.product.domainScope,
         }
       : defaults.product,
     infra: overrides.infra

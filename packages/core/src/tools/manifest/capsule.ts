@@ -78,7 +78,7 @@ export function compileStandardsCapsule(
     );
   }
 
-  const { product, standards } = validated;
+  const { product, roles, standards } = validated;
   const { spec, fe, be, codeAndPr, tickets } = standards;
 
   const coreLines: string[] = [
@@ -89,6 +89,19 @@ export function compileStandardsCapsule(
     `- Frontend: ${formatList(product.frameworks.frontend)}`,
     `- Backend: ${formatList(product.frameworks.backend)}`,
     ...(product.releaseCadence ? [`- Release cadence: ${product.releaseCadence}`] : []),
+    ...(product.domainScope.vertical ? [`- Vertical: ${product.domainScope.vertical}`] : []),
+    `- Writing register: ${product.domainScope.writingRegister}`,
+    ...(product.domainScope.coreEntities.length > 0
+      ? [`- Core entities: ${product.domainScope.coreEntities.slice(0, 8).join(', ')}`]
+      : []),
+    ...(roles.length > 0
+      ? [
+          `- Roles (${roles.length}): ${roles
+            .slice(0, 6)
+            .map((r) => `${r.id}(${r.privilege})`)
+            .join(', ')}`,
+        ]
+      : []),
     '',
     '## Spec Standards',
     `- Format: ${spec.format}`,

@@ -388,11 +388,18 @@ export function benchmarkAndRefineSuite(
 
   for (const planned of topology.featurePlan) {
     const normLayer: SpecLayer = planned.layer === 'api' ? 'be' : planned.layer;
-    if (coveredNowLayers.has(normLayer)) continue;
+    const isCrossRoleMatrix = planned.path.endsWith('cross-role-rbac-matrix.feature');
+    const alreadyHasCrossRoleMatrix = workingFeatures.some((f) =>
+      f.path.endsWith('cross-role-rbac-matrix.feature') || /cross-role|403\s+forbidden/i.test(f.content)
+    );
+    if (coveredNowLayers.has(normLayer) && !(isCrossRoleMatrix && !alreadyHasCrossRoleMatrix)) {
+      continue;
+    }
 
     uncoveredGapsDetected += 1;
     const starterTitle = planned.starterScenarioTitles[0] ?? `${planned.domain} ${normLayer} guard`;
-    const traceTag = `@ac-${planned.domain.toUpperCase().replace(/[^A-Z0-9]+/g, '-')}-${normLayer.toUpperCase()}-001`;
+    const traceSuffix = isCrossRoleMatrix ? 'RBAC-MATRIX-001' : `${normLayer.toUpperCase()}-001`;
+    const traceTag = `@ac-${planned.domain.toUpperCase().replace(/[^A-Z0-9]+/g, '-')}-${traceSuffix}`;
     const allowSmoke = normLayer === 'middleware' && currentSmokeCount() < smokeMax;
     const tagsLine = allowSmoke ? `@p0 @smoke ${traceTag}` : `@p1 ${traceTag}`;
 

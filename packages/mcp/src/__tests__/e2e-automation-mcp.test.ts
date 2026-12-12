@@ -8,6 +8,7 @@ import { createDefaultProductManifest } from '@qulib/core';
 import {
   handleArchitectSuiteTopology,
   handleBenchmarkAndRefineSuite,
+  handleCompileCypressProfile,
   handleCompileTurnPrompt,
   handleDetectUiArchetypes,
   handleEvaluatePostRunJudge,
@@ -40,6 +41,7 @@ describe('MCP 0.16 E2E Automation Tools (8 new local OSS stdio tools)', () => {
       'qulib_evaluate_post_run_judge',
       'qulib_record_correction',
       'qulib_compile_turn_prompt',
+      'qulib_compile_cypress_profile',
     ]) {
       assert.ok(src.includes(`'${name}'`), `Expected ${name} to be registered`);
     }
@@ -224,6 +226,26 @@ describe('MCP 0.16 E2E Automation Tools (8 new local OSS stdio tools)', () => {
         assert.ok(compiled.layers.standardsCapsule.byteLength <= 4096);
         assert.ok(compiled.layers.learnedCorrections.byteLength <= 1024);
         assert.equal(compiled.layers.learnedCorrections.includedCount, 1);
+
+        // 9. Compile Cypress Principal-QE Capability Profile
+        const cyRes = await handleCompileCypressProfile({
+          manifest: {
+            ...manifest,
+            standards: {
+              ...manifest.standards,
+              fe: { ...manifest.standards.fe, runner: 'cypress-cucumber' },
+            },
+          },
+          crawledSnapshots: snapshots,
+        });
+        const cyProfile = JSON.parse(cyRes.content[0].text) as {
+          applicable: boolean;
+          selectorPolicy: { priority: string[] };
+          browserLaunchNodeEvents: { injectFakeMediaArgs: boolean };
+        };
+        assert.equal(cyProfile.applicable, true);
+        assert.ok(cyProfile.selectorPolicy.priority.includes('data-testid'));
+        assert.equal(cyProfile.browserLaunchNodeEvents.injectFakeMediaArgs, true);
       } finally {
         if (prevTier === undefined) delete process.env.TAP_TIER;
         else process.env.TAP_TIER = prevTier;

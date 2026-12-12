@@ -5,8 +5,11 @@ import {
   QulibProductManifestSchema,
   createDefaultProductManifest,
   findSecretViolationInString,
+  type ProductRole,
   type ProductSurface,
   type QulibProductManifest,
+  type RoleAuthMechanism,
+  type RolePrivilege,
 } from '../../schemas/product-manifest.schema.js';
 import {
   parseAllowedFilesystemRootsEnv,
@@ -371,6 +374,215 @@ function parseSafeVcsFromRepositoryField(
     repoUrl: `${parsedUrl.protocol}//${parsedUrl.host}${parsedUrl.pathname}`,
     defaultBranch: 'main',
     accessTier: 'tier1_read',
+  };
+}
+
+function inferRolePrivilege(rawRole: string): RolePrivilege {
+  const lower = rawRole.toLowerCase();
+  if (/(?:super[-_]?admin|sysadmin|admin|owner|root)/.test(lower)) return 'admin';
+  if (/(?:manager|moderator|lead|host|staff|operator|editor|reviewer|supervisor)/.test(lower)) {
+    return 'elevated';
+  }
+  if (/(?:anon|anonymous|unauthenticated|public)/.test(lower)) return 'anonymous';
+  if (/(?:guest|external|viewer|partner|client|auditor|observer|readonly|read[-_]?only)/.test(lower)) {
+    return 'external';
+  }
+  return 'standard';
+}
+
+function normalizeRoleId(rawRole: string): string {
+  return rawRole
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+}
+
+function formatRoleDisplayName(rawRole: string): string {
+  return rawRole
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .split(' ')
+    .map((w) => (w ? w[0]!.toUpperCase() + w.slice(1).toLowerCase() : ''))
+    .join(' ')
+    .slice(0, 100);
+}
+
+async function discoverRolesEntitiesAndAuthHints(
+  canonicalRepoRoot: string,
+  agentRulesMarkdown: string,
+  defaultAuthMech: RoleAuthMechanism | undefined,
+  surfaces: readonly ProductSurface[]
+): Promise<{
+  roles: ProductRole[];
+  coreEntities: string[];
+  detectedAuthMech?: RoleAuthMechanism;
+}> {
+  const tracker = new RepoScanBudgetTracker(canonicalRepoRoot, {
+    maxFilesPerGlob: 48,
+    maxTotalFilesRead: 48,
+    maxFileBytes: 256 * 1024,
+  });
+  const ignore = ['**/node_modules/**', '**/dist/**', '**/.next/**', '**/build/**', '**/bin/**', '**/obj/**'];
+
+  const roleMap = new Map<string, ProductRole>();
+  const entitySet = new Set<string>();
+  let detectedAuthMech: RoleAuthMechanism | undefined = defaultAuthMech;
+
+  const addRole = (raw: string, authOverride?: RoleAuthMechanism): void => {
+    const cleaned = raw.trim();
+    if (!cleaned || cleaned.length < 2 || cleaned.length > 64) return;
+    if (/^(?:string|number|boolean|unknown|any|null|undefined|true|false|default|none|type|enum)$/i.test(cleaned)) {
+      return;
+    }
+    if (findSecretViolationInString(cleaned)) return;
+    const id = normalizeRoleId(cleaned);
+    if (!id || roleMap.has(id) || roleMap.size >= 32) return;
+    const privilege = inferRolePrivilege(cleaned);
+    const effectiveAuth: RoleAuthMechanism | undefined =
+      privilege === 'anonymous' ? 'none' : authOverride ?? detectedAuthMech;
+    roleMap.set(id, {
+      id,
+      name: formatRoleDisplayName(cleaned),
+      privilege,
+      ...(effectiveAuth ? { authMechanism: effectiveAuth } : {}),
+      allowedSurfaces: [...surfaces],
+    });
+  };
+
+  const addEntity = (raw: string): void => {
+    const cleaned = raw.trim().replace(/Controller$/i, '');
+    if (!cleaned || cleaned.length < 2 || cleaned.length > 80) return;
+    if (/^(?:Error|Response|Request|Health|Status|Base|Abstract|Index|Home|App|Test)$/i.test(cleaned)) {
+      return;
+    }
+    if (findSecretViolationInString(cleaned) || entitySet.size >= 64) return;
+    entitySet.add(cleaned);
+  };
+
+  // 1. Prisma schemas (`**/schema.prisma`) — `enum *Role*` & `model <Entity>`
+  const prismaFiles = await tracker.boundedGlob(['**/schema.prisma', 'prisma/**/*.prisma'], { ignore });
+  for (const file of prismaFiles.slice(0, 8)) {
+    const content = await tracker.readBoundedTextFile(file);
+    if (!content) continue;
+    for (const enumMatch of content.matchAll(/\benum\s+([A-Za-z0-9_]*Role[A-Za-z0-9_]*)\s*\{([^}]+)\}/gi)) {
+      const body = enumMatch[2] ?? '';
+      for (const line of body.split(/\r?\n/)) {
+        const token = line.replace(/\/\/.*$/, '').trim().split(/\s+/)[0];
+        if (token && /^[A-Za-z][A-Za-z0-9_-]{1,40}$/.test(token)) {
+          addRole(token);
+        }
+      }
+    }
+    for (const modelMatch of content.matchAll(/\bmodel\s+([A-Z][A-Za-z0-9_]{1,60})\s*\{/g)) {
+      addEntity(modelMatch[1]!);
+    }
+  }
+
+  // 2. TypeScript / Zod role unions (`src/**/*.{ts,tsx}`)
+  const tsFiles = await tracker.boundedGlob(
+    ['src/**/*.{ts,tsx}', 'packages/*/src/**/*.{ts,tsx}', 'apps/*/src/**/*.{ts,tsx}'],
+    { ignore: [...ignore, '**/__tests__/**', '**/*.test.ts', '**/*.spec.ts'] }
+  );
+  for (const file of tsFiles.slice(0, 24)) {
+    const content = await tracker.readBoundedTextFile(file);
+    if (!content || !/role/i.test(content)) continue;
+    // type UserRole = 'admin' | 'member' | 'viewer'
+    for (const unionMatch of content.matchAll(
+      /\b(?:type|export\s+type)\s+[A-Za-z0-9_]*Role[A-Za-z0-9_]*\s*=\s*([^;\r\n]+)/gi
+    )) {
+      const rhs = unionMatch[1] ?? '';
+      for (const lit of rhs.matchAll(/['"]([A-Za-z][A-Za-z0-9 _-]{1,40})['"]/g)) {
+        addRole(lit[1]!);
+      }
+    }
+    // z.enum(['admin', 'member']) assigned to *Role*
+    for (const zodMatch of content.matchAll(
+      /\b[A-Za-z0-9_]*Role[A-Za-z0-9_]*\s*=\s*z\.enum\(\s*\[([^\]]+)\]/gi
+    )) {
+      const list = zodMatch[1] ?? '';
+      for (const lit of list.matchAll(/['"]([A-Za-z][A-Za-z0-9 _-]{1,40})['"]/g)) {
+        addRole(lit[1]!);
+      }
+    }
+  }
+
+  // 3. ASP.NET / C# controllers & `[Authorize(Roles = "...")]`
+  const csFiles = await tracker.boundedGlob(['**/*.cs'], { ignore });
+  for (const file of csFiles.slice(0, 24)) {
+    const content = await tracker.readBoundedTextFile(file);
+    if (!content) continue;
+    for (const authAttr of content.matchAll(/\[\s*Authorize\s*\([^)]*Roles\s*=\s*"([^"]+)"[^)]*\)\s*\]/gi)) {
+      for (const r of (authAttr[1] ?? '').split(',')) {
+        addRole(r);
+      }
+    }
+    if (/AddJwtBearer|JwtBearerDefaults/i.test(content) && !detectedAuthMech) {
+      detectedAuthMech = 'jwt_bearer';
+    } else if (/AddMicrosoftIdentityWebApi|AzureAdB2C/i.test(content)) {
+      detectedAuthMech = 'b2c_oidc';
+    }
+    for (const ctrl of content.matchAll(/\bclass\s+([A-Z][A-Za-z0-9_]+)Controller\b/g)) {
+      addEntity(ctrl[1]!);
+    }
+  }
+
+  // 4. OpenAPI specs — `components.schemas` entities & `securitySchemes` auth hints
+  const openApiFiles = await tracker.boundedGlob(
+    ['**/openapi.{yaml,yml,json}', '**/swagger.{yaml,yml,json}'],
+    { ignore }
+  );
+  for (const file of openApiFiles.slice(0, 4)) {
+    const content = await tracker.readBoundedTextFile(file);
+    if (!content) continue;
+    if (/openIdConnect|oauth2/i.test(content) && !detectedAuthMech) {
+      detectedAuthMech = 'oidc_sso';
+    } else if (/scheme:\s*bearer|"scheme"\s*:\s*"bearer"/i.test(content) && !detectedAuthMech) {
+      detectedAuthMech = 'jwt_bearer';
+    } else if (/type:\s*apiKey|"type"\s*:\s*"apiKey"/i.test(content) && !detectedAuthMech) {
+      detectedAuthMech = 'api_key';
+    }
+    if (file.endsWith('.json')) {
+      try {
+        const parsed = JSON.parse(content) as {
+          components?: { schemas?: Record<string, unknown> };
+        };
+        for (const key of Object.keys(parsed.components?.schemas ?? {})) {
+          addEntity(key);
+        }
+      } catch {
+        // Ignore malformed OpenAPI JSON
+      }
+    } else {
+      const schemasBlock = /schemas:\s*\n((?:[ \t]+[^\n]*\n?)*)/.exec(content);
+      if (schemasBlock?.[1]) {
+        for (const m of schemasBlock[1].matchAll(/^[ \t]{4,6}([A-Z][A-Za-z0-9_]{1,50}):\s*$/gm)) {
+          addEntity(m[1]!);
+        }
+      }
+    }
+  }
+
+  // 5. Root AGENTS.md / CLAUDE.md explicit `Roles:` line hints (sanitized text only)
+  if (agentRulesMarkdown) {
+    for (const m of agentRulesMarkdown.matchAll(/\bRoles?\s*:\s*([^\r\n]+)/gi)) {
+      for (const token of (m[1] ?? '').split(/[,/|]+/)) {
+        const cleaned = token.replace(/[`*_]/g, '').trim();
+        if (/^[A-Za-z][A-Za-z0-9 _-]{1,30}$/.test(cleaned)) {
+          addRole(cleaned);
+        }
+      }
+    }
+  }
+
+  return {
+    roles: [...roleMap.values()],
+    coreEntities: [...entitySet].sort(),
+    detectedAuthMech,
   };
 }
 
@@ -754,6 +966,37 @@ export async function inferProductManifestFromRepo(
   // Agent rules distillation from root AGENTS.md / CLAUDE.md / CONTRIBUTING.md
   const agentRulesMarkdown = await distillAgentRulesMarkdown(canonicalRepoRoot);
 
+  // Role, entity, and auth-layer discovery (Prisma, TS/Zod, ASP.NET C#, OpenAPI, AGENTS.md)
+  const defaultRoleAuthMech: RoleAuthMechanism | undefined =
+    inferredEnvAuth === 'b2c_oidc'
+      ? 'b2c_oidc'
+      : inferredEnvAuth === 'oidc_sso'
+      ? 'oidc_sso'
+      : inferredEnvAuth === 'storage_state'
+      ? 'session_cookie'
+      : inferredEnvAuth === 'form_login'
+      ? 'form_login'
+      : undefined;
+
+  const discoveredDomain = await discoverRolesEntitiesAndAuthHints(
+    canonicalRepoRoot,
+    agentRulesMarkdown,
+    defaultRoleAuthMech,
+    [...surfaces]
+  );
+
+  if (discoveredDomain.roles.filter((r) => r.privilege !== 'anonymous').length >= 2 && !specLayers.includes('middleware')) {
+    specLayers.push('middleware');
+  }
+  if (!authProvider && discoveredDomain.detectedAuthMech === 'b2c_oidc') {
+    authProvider = 'azure-b2c';
+  }
+  if (beAuthInjection === 'none' && discoveredDomain.detectedAuthMech === 'jwt_bearer') {
+    beAuthInjection = 'oidc-bearer-helper';
+  } else if (beAuthInjection === 'none' && discoveredDomain.detectedAuthMech === 'api_key') {
+    beAuthInjection = 'vault-api-key';
+  }
+
   // Environments
   const environments: QulibProductManifest['environments'] = [];
   if (stagingUrl) {
@@ -792,8 +1035,14 @@ export async function inferProductManifestFromRepo(
         backend: [...beFrameworks].sort(),
       },
       releaseCadence: cicd.some((c) => c.targetTier === 'production') ? 'continuous' : 'weekly',
+      domainScope: {
+        writingRegister: 'hybrid',
+        coreEntities: discoveredDomain.coreEntities,
+        criticalInvariants: [],
+      },
     },
     environments,
+    roles: discoveredDomain.roles,
     infra: {
       cloudHosts: [...cloudHosts].sort(),
       ...(database ? { database } : {}),

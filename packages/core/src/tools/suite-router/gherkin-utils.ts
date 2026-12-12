@@ -190,20 +190,54 @@ export function computeJaccardSimilarity(a: ReadonlySet<string>, b: ReadonlySet<
   return union === 0 ? 0 : intersection / union;
 }
 
+/**
+ * Single-pass, idempotent domain glossary normalization.
+ *
+ * Matches all `preferred` phrases (protected verbatim) and `avoid` phrases in a
+ * single longest-first regex pass so an already-substituted `preferred` phrase
+ * containing another `avoid` token (e.g. `avoid: ["payment", "charge"]` ->
+ * `preferred: "Idempotent Charge Intent"`) is NEVER double-mutated on either the
+ * first pass or repeated passes.
+ */
 export function applyDomainGlossary(
   text: string,
   glossary: readonly DomainGlossaryEntry[]
 ): string {
   if (!text || glossary.length === 0) return text;
-  let result = text;
+
+  const replacementMap = new Map<string, string>();
+  const allTerms: string[] = [];
+
   for (const entry of glossary) {
+    const pref = entry.preferred.trim();
+    if (!pref) continue;
+    const prefLower = pref.toLowerCase();
+    if (!replacementMap.has(prefLower)) {
+      replacementMap.set(prefLower, pref);
+      allTerms.push(pref);
+    }
     for (const avoidTerm of entry.avoid) {
-      const escaped = avoidTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(`\\b${escaped}\\b`, 'gi');
-      result = result.replace(re, entry.preferred);
+      const cleaned = avoidTerm.trim();
+      if (!cleaned) continue;
+      const lower = cleaned.toLowerCase();
+      if (lower === prefLower) continue;
+      if (!replacementMap.has(lower)) {
+        replacementMap.set(lower, pref);
+        allTerms.push(cleaned);
+      }
     }
   }
-  return result;
+
+  if (allTerms.length === 0) return text;
+
+  // Sort longest-first so multi-word preferred/avoid phrases match before shorter sub-tokens
+  allTerms.sort((a, b) => b.length - a.length);
+  const pattern = allTerms
+    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
+  const singlePassRe = new RegExp(`\\b(?:${pattern})\\b`, 'gi');
+
+  return text.replace(singlePassRe, (matched) => replacementMap.get(matched.toLowerCase()) ?? matched);
 }
 
 export function stripInlineSelectors(text: string): string {
@@ -423,6 +457,28 @@ export interface CalibrateTagsOptions {
  *       3. Traceability (`@ac-<DOMAIN>-<NNN>` or configured `traceabilityTagPrefix`)
  *       4. Required manifest tag(s) if configured and budget allows.
  */
+export function formatTraceabilityTag(rawId: string, configuredPrefix?: string): string {
+  const prefix = configuredPrefix
+    ? configuredPrefix.startsWith('@')
+      ? configuredPrefix
+      : `@${configuredPrefix}`
+    : '@ac-';
+  const cleaned = rawId.trim().replace(/^@/, '');
+  const prefixNoAt = prefix.slice(1);
+  if (!cleaned) {
+    return `${prefix}CORE-001`;
+  }
+  // Avoid double-prefixing if caller already passed "@pay-402" or "pay-402"
+  if (cleaned.toLowerCase().startsWith(prefixNoAt.toLowerCase())) {
+    return `@${cleaned}`;
+  }
+  // If no explicit custom prefix was configured and rawId already carries a standard prefix, keep it
+  if (!configuredPrefix && /^(?:ac|req|tc|bug|ticket)-/i.test(cleaned)) {
+    return `@${cleaned}`;
+  }
+  return `${prefix}${cleaned}`;
+}
+
 export function calibrateScenarioTags(opts: CalibrateTagsOptions): string[] {
   const { spec } = opts.manifest.standards;
   const budget = spec.tagBudgetPerScenario ?? 4;
@@ -448,9 +504,7 @@ export function calibrateScenarioTags(opts: CalibrateTagsOptions): string[] {
   const traceability =
     existingTrace ??
     (opts.traceabilityFallback
-      ? opts.traceabilityFallback.startsWith('@')
-        ? opts.traceabilityFallback
-        : `@${opts.traceabilityFallback}`
+      ? formatTraceabilityTag(opts.traceabilityFallback, spec.traceabilityTagPrefix)
       : `${tracePrefix}${(opts.domainSlug ?? 'CORE').toUpperCase().replace(/[^A-Z0-9]+/g, '-')}-001`);
 
   const selected: string[] = [];

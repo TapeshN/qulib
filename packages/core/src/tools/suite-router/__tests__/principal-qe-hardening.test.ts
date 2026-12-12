@@ -1,5 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   ALL_SPEC_LAYERS,
   HEADLESS_WEBRTC_FAKE_MEDIA_ARGS,
@@ -14,10 +17,14 @@ import {
   createDefaultProductManifest,
   evaluatePostRunVerdict,
   evolveSuiteFromTicketOrBug,
+  formatTraceabilityTag,
+  inferProductManifestFromRepo,
   parseFeatureDocument,
+  routeAndNormalizeScenario,
   validateArtifactAgainstStandards,
   type FeatureDocument,
 } from '../../../index.js';
+import { applyDomainGlossary } from '../gherkin-utils.js';
 
 const SYNTH_SECRET = ['sk_', 'live_', 'persona1234567890'].join('');
 
@@ -428,5 +435,189 @@ describe('Principal-QE Hardening 5 — Per-Environment Vaulted Personas & SPA_OR
     assert.ok(
       verdict.recommendedActions.some((a) => /dynamic|post-login\s+workspace\s+URL/i.test(a))
     );
+  });
+});
+
+describe('Frontier Hardening 6 — Role & Auth-Layer Discovery, DomainScope Register & Cross-Role RBAC Matrix', () => {
+  it('infers roles, privileges, coreEntities, and auth mechanisms deterministically from Prisma, TS/Zod, C#, and OpenAPI', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'qulib-role-discovery-'));
+    try {
+      await mkdir(join(dir, 'prisma'), { recursive: true });
+      await mkdir(join(dir, 'src', 'auth'), { recursive: true });
+      await mkdir(join(dir, 'api', 'Controllers'), { recursive: true });
+
+      await writeFile(
+        join(dir, 'package.json'),
+        JSON.stringify({
+          name: 'example-payments-api',
+          dependencies: { express: '4.19.0', zod: '4.0.0' },
+        })
+      );
+      await writeFile(
+        join(dir, 'prisma', 'schema.prisma'),
+        [
+          'enum UserRole {',
+          '  ADMIN',
+          '  MANAGER',
+          '  MEMBER',
+          '  VIEWER',
+          '}',
+          'model ChargeIntent {',
+          '  id String @id',
+          '}',
+          'model Invoice {',
+          '  id String @id',
+          '}',
+        ].join('\n')
+      );
+      await writeFile(
+        join(dir, 'src', 'auth', 'roles.ts'),
+        "export type WorkspaceRole = 'owner' | 'auditor';\n"
+      );
+      await writeFile(
+        join(dir, 'api', 'Controllers', 'SettlementController.cs'),
+        [
+          '// AddJwtBearer',
+          '[Authorize(Roles = "Admin,TreasuryOperator")]',
+          'public class SettlementController {}',
+        ].join('\n')
+      );
+      await writeFile(
+        join(dir, 'openapi.yaml'),
+        [
+          'openapi: 3.0.0',
+          'info:',
+          '  title: Payments API',
+          '  version: 1.0.0',
+          'paths:',
+          '  /api/charges:',
+          '    post:',
+          '      summary: Create charge',
+          'components:',
+          '  schemas:',
+          '    LedgerEntry:',
+          '      type: object',
+        ].join('\n')
+      );
+
+      const inferred = await inferProductManifestFromRepo({ repoPath: dir });
+      const roleIds = inferred.roles.map((r) => r.id);
+      assert.ok(roleIds.includes('admin'));
+      assert.ok(roleIds.includes('manager'));
+      assert.ok(roleIds.includes('member'));
+      assert.ok(roleIds.includes('viewer'));
+      assert.ok(roleIds.includes('owner'));
+      assert.ok(roleIds.includes('auditor'));
+      assert.ok(roleIds.includes('treasury-operator'));
+
+      const entities = inferred.product.domainScope.coreEntities;
+      assert.ok(entities.includes('ChargeIntent'));
+      assert.ok(entities.includes('Invoice'));
+      assert.ok(entities.includes('Settlement'));
+      assert.ok(entities.includes('LedgerEntry'));
+      assert.ok(inferred.standards.spec.layers.includes('middleware'));
+
+      // Topology auto-generates cross-role RBAC matrix and populates persona table from manifest.roles
+      const topology = architectProductSuiteTopology({ manifest: inferred });
+      assert.ok(
+        topology.featurePlan.some((f) => f.path.endsWith('cross-role-rbac-matrix.feature')),
+        'Expected cross-role RBAC matrix feature for >=2 roles'
+      );
+      const rbacPlan = topology.featurePlan.find((f) => f.path.endsWith('cross-role-rbac-matrix.feature'))!;
+      assert.ok(rbacPlan.starterThenStep.includes('403 Forbidden'));
+      assert.ok(topology.starterPersonaTable.some((r) => r.includes('admin-1')));
+      assert.equal(topology.starterPersonaTable.some((r) => r.includes('qa-member-1')), false);
+
+      // Register adaptation: business_domain vs technical_contract
+      const bizManifest = createDefaultProductManifest({
+        product: {
+          ...inferred.product,
+          domainScope: { ...inferred.product.domainScope, writingRegister: 'business_domain' },
+        },
+      });
+      const techManifest = createDefaultProductManifest({
+        product: {
+          ...inferred.product,
+          domainScope: { ...inferred.product.domainScope, writingRegister: 'technical_contract' },
+        },
+      });
+      const bizSteps = buildStarterStepsForLayer('be', 'charges', bizManifest);
+      const techSteps = buildStarterStepsForLayer('be', 'charges', techManifest);
+      assert.ok(bizSteps.thenStep.includes('business actions'));
+      assert.ok(techSteps.thenStep.includes('JSON Schema') && techSteps.thenStep.includes('HTTP 400'));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Frontier Hardening 7 — Live Routing & Linter Micro-Bug Fixes', () => {
+  it('applies domain glossary in a single idempotent pass without double-mutating overlapping preferred terms', () => {
+    const glossary = [
+      { preferred: 'Idempotent Charge Intent', avoid: ['payment', 'charge'] },
+    ];
+    const once = applyDomainGlossary('Submit payment and retry charge cleanly', glossary);
+    assert.equal(
+      once,
+      'Submit Idempotent Charge Intent and retry Idempotent Charge Intent cleanly'
+    );
+    assert.equal(once.includes('Idempotent Idempotent'), false);
+
+    // Second pass must be 100% idempotent!
+    const twice = applyDomainGlossary(once, glossary);
+    assert.equal(twice, once);
+  });
+
+  it('normalizes traceabilityTagPrefix cleanly without bare tags or double-prefixing', () => {
+    assert.equal(formatTraceabilityTag('402', '@pay-'), '@pay-402');
+    assert.equal(formatTraceabilityTag('pay-402', '@pay-'), '@pay-402');
+    assert.equal(formatTraceabilityTag('@pay-402', '@pay-'), '@pay-402');
+
+    const manifest = createDefaultProductManifest({
+      standards: {
+        ...createDefaultProductManifest().standards,
+        spec: {
+          ...createDefaultProductManifest().standards.spec,
+          traceabilityTagPrefix: '@pay-',
+        },
+      },
+    });
+    const routed = routeAndNormalizeScenario({
+      rawInput: {
+        title: 'Retry idempotent payment',
+        traceabilityId: '402',
+        steps: ['Given an order exists', 'When payment is retried', 'Then no duplicate charge occurs'],
+      },
+      existingFeatures: [],
+      manifest,
+    });
+    assert.ok(routed.recommendedTags.includes('@pay-402'));
+    assert.equal(routed.recommendedTags.includes('@402'), false);
+  });
+
+  it('validates data-testid casing across both unescaped and escaped quotes', () => {
+    const manifest = buildCypressB2cManifest();
+
+    const okEscaped = validateArtifactAgainstStandards(manifest, {
+      kind: 'test_code',
+      fileName: 'PaymentPage.ts',
+      content: [
+        'cy.get("[data-testid=\\"submit-charge-btn\\"]").click();',
+        "cy.get('[data-testid=\"confirm-order-btn\"]').click();",
+      ].join('\n'),
+    });
+    assert.equal(okEscaped.ok, true, JSON.stringify(okEscaped.violations));
+
+    const badEscaped = validateArtifactAgainstStandards(manifest, {
+      kind: 'test_code',
+      fileName: 'PaymentPage.ts',
+      content: [
+        'cy.get("[data-testid=\\"submitChargeBtn\\"]").click();',
+        "cy.get('[data-testid=\"confirmOrderBtn\"]').click();",
+      ].join('\n'),
+    });
+    assert.equal(badEscaped.ok, false);
+    const casingViolations = badEscaped.violations.filter((v) => v.code === 'TEST_ID_CASING_MISMATCH');
+    assert.equal(casingViolations.length, 2);
   });
 });

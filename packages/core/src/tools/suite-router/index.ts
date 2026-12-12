@@ -13,6 +13,7 @@ export {
   extractSliceTag,
   extractTraceabilityTag,
   parseFeatureDocument,
+  formatTraceabilityTag,
   calibrateFeatureHeaderTags,
   calibrateScenarioTags,
   matchCanonicalStanza,

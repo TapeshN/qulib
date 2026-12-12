@@ -24,6 +24,12 @@ export interface CypressCapabilityProfile {
     pattern: string;
     guidance: string;
   };
+  selectorPolicy: {
+    priority: readonly string[];
+    testIdCasing: QulibProductManifest['standards']['fe']['testIdCasing'];
+    pattern: QulibProductManifest['standards']['fe']['pattern'];
+    guidance: string;
+  };
   binaryFilesClockAndCanvas: {
     uploadCommand: string;
     downloadMagicByteChecks: Array<{ format: string; magicHex: string; signatureLabel: string }>;
@@ -134,6 +140,12 @@ export function compileCypressCapabilityProfile(
       pattern: 'cy.request() / cy.task() in Given steps',
       guidance:
         'Seed entities, fixtures, and user state via cy.request() or cy.task() in Given steps instead of clicking through repetitive UI setup forms.',
+    },
+    selectorPolicy: {
+      priority: [...validated.standards.fe.selectorPriority],
+      testIdCasing: validated.standards.fe.testIdCasing,
+      pattern: validated.standards.fe.pattern,
+      guidance: `Follow selector priority (${validated.standards.fe.selectorPriority.join(' -> ')}) with ${validated.standards.fe.testIdCasing} data-testid values encapsulated inside ${validated.standards.fe.pattern} helpers (zero raw selectors in .feature specs).`,
     },
     binaryFilesClockAndCanvas: {
       uploadCommand: 'cy.selectFile(fixturePath, { force: true }) on hidden <input type="file">',

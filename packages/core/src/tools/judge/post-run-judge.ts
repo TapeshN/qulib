@@ -186,10 +186,20 @@ export function evaluatePostRunVerdict(input: PostRunJudgeInput): PostRunJudgeRe
   const non404AuthClientErrors = (input.httpResponses ?? []).filter(
     (r) => r.status === 401 || r.status === 403
   );
+  const healthyRootOrLogin = (input.httpResponses ?? []).some((r) => r.status >= 200 && r.status < 400);
+  const probedNonRootProtectedPath = notFoundResponses.some((r) => {
+    try {
+      const p = new URL(r.url).pathname.replace(/\/+$/, '') || '/';
+      return p !== '/' && !/^\/(?:login|signin|sign-in|auth)$/i.test(p);
+    } catch {
+      return r.url.trim() !== '/' && !/\/(?:login|signin|sign-in)$/i.test(r.url);
+    }
+  });
 
   if (
     authBoundaryContext &&
     notFoundResponses.length > 0 &&
+    (healthyRootOrLogin || probedNonRootProtectedPath) &&
     apiErrors === 0 &&
     !hasUncaughtRuntimeError
   ) {

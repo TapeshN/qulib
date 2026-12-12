@@ -122,8 +122,9 @@ const BRITTLE_DOM_TRAVERSAL_PATTERNS: ReadonlyArray<{ readonly label: string; re
 ];
 
 const TEST_ID_LITERAL_PATTERNS: ReadonlyArray<RegExp> = [
-  /\bdata-testid\s*=\s*["']([^"'${}]+)["']/g,
-  /\bgetByTestId\s*\(\s*["']([^"'${}]+)["']\s*\)/g,
+  /\bdata-testid\s*=\s*["']([^"'\\${}]+)["']/g,
+  /\bdata-testid\s*=\s*\\["']([^"'\\${}]+)\\["']/g,
+  /\bgetByTestId\s*\(\s*["']([^"'\\${}]+)["']\s*\)/g,
 ];
 
 const CASING_REGEX: Record<'kebab-case' | 'camelCase' | 'snake_case', RegExp> = {

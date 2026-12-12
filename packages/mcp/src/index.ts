@@ -60,6 +60,7 @@ import {
   validateArtifactAgainstStandards,
   ARTIFACT_KINDS,
   architectProductSuiteTopology,
+  compileCypressCapabilityProfile,
   detectUiArchetypesAndPitfalls,
   routeAndNormalizeScenario,
   consolidateFeatureSuite,
@@ -2802,6 +2803,48 @@ mcpServer.registerTool(
     inputSchema: CompileTurnPromptInputSchema,
   },
   handleCompileTurnPrompt
+);
+
+export const CompileCypressProfileInputSchema = z.object({
+  manifest: QulibProductManifestSchema.describe('Validated secret-free QulibProductManifest'),
+  crawledSnapshots: z.array(CrawledUiSnapshotMcpSchema).max(50).optional(),
+  enableMediaStreamFlags: z.boolean().optional(),
+});
+
+export async function handleCompileCypressProfile(
+  input: z.infer<typeof CompileCypressProfileInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsed = CompileCypressProfileInputSchema.parse(input);
+    const crawledArchetypes = parsed.crawledSnapshots
+      ? detectUiArchetypesAndPitfalls(parsed.crawledSnapshots).detected
+      : undefined;
+    const profile = compileCypressCapabilityProfile(parsed.manifest, {
+      crawledArchetypes,
+      enableMediaStreamFlags: parsed.enableMediaStreamFlags,
+    });
+    log.info(
+      `qulib_compile_cypress_profile done runner=${profile.runner} cyOrigin=${profile.sessionAndOrigin.requiresCyOrigin}`
+    );
+    return { content: [{ type: 'text', text: JSON.stringify(profile, null, 2) }] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof z.ZodError || msg.includes('Secret-free')) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_compile_cypress_profile failed: ${msg}`);
+    return toolError('QULIB_CYPRESS_PROFILE_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_compile_cypress_profile',
+  {
+    description:
+      'Compile a Principal-QE Cypress Capability Profile tailored to a QulibProductManifest (cy.session + cy.origin OIDC/B2C, cy.intercept + cy.wait("@alias") contract & 503/delay stubbing, cy.request/cy.task seeding, selector priority + POM, cy.selectFile + cy.readFile magic bytes, dual-canvas getImageData, cy.clock/cy.tick, and before:browser:launch fake-media args). Zero LLM calls.',
+    inputSchema: CompileCypressProfileInputSchema,
+  },
+  handleCompileCypressProfile
 );
 
 async function startMcpServer(): Promise<void> {
