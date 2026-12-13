@@ -54,3 +54,49 @@ test('a 404 for a static asset (favicon) does not block a clean pass', () => {
   });
   assert.equal(r.shipGate, 'ship');
 });
+
+// ---------------------------------------------------------------------------
+// Red->Green proof: every baseline sibling must be re-checked
+// ---------------------------------------------------------------------------
+
+import { verifyRedToGreenRemediation } from '../red-green-proof.js';
+
+const RED_TARGET = {
+  scenarioId: 'checkout-pay',
+  runnerReportedStatus: 'failed' as const,
+  failureMessage: 'TypeError: cannot read properties of undefined',
+  consoleErrors: ['TypeError: cannot read properties of undefined'],
+};
+const GREEN_TARGET = { scenarioId: 'checkout-pay', runnerReportedStatus: 'passed' as const };
+const cleanSibling = (id: string) => ({ scenarioId: id, runnerReportedStatus: 'passed' as const });
+
+test('red-green: a baseline sibling omitted after remediation is not proven', () => {
+  const proof = verifyRedToGreenRemediation({
+    targetScenarioId: 'checkout-pay',
+    failingRun: { target: RED_TARGET, siblings: [cleanSibling('cart-add'), cleanSibling('login')] },
+    remediatedRun: { target: GREEN_TARGET, siblings: [cleanSibling('cart-add')] },
+  });
+  assert.equal(proof.proven, false);
+  assert.equal(proof.shipGate, 'no_ship');
+  assert.ok(proof.reasons.some((r) => /login/.test(r)), JSON.stringify(proof.reasons));
+});
+
+test('red-green: duplicate sibling IDs in the remediated run are rejected', () => {
+  const proof = verifyRedToGreenRemediation({
+    targetScenarioId: 'checkout-pay',
+    failingRun: { target: RED_TARGET, siblings: [cleanSibling('cart-add')] },
+    remediatedRun: { target: GREEN_TARGET, siblings: [cleanSibling('cart-add'), cleanSibling('cart-add')] },
+  });
+  assert.equal(proof.proven, false);
+  assert.equal(proof.shipGate, 'no_ship');
+});
+
+test('red-green: same clean siblings before and after with a target flip ships', () => {
+  const proof = verifyRedToGreenRemediation({
+    targetScenarioId: 'checkout-pay',
+    failingRun: { target: RED_TARGET, siblings: [cleanSibling('cart-add'), cleanSibling('login')] },
+    remediatedRun: { target: GREEN_TARGET, siblings: [cleanSibling('login'), cleanSibling('cart-add')] },
+  });
+  assert.equal(proof.proven, true, JSON.stringify(proof.reasons));
+  assert.equal(proof.shipGate, 'ship');
+});
