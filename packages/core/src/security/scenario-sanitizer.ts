@@ -201,6 +201,71 @@ function scrubTaintedLiterals(text: string, tainted: ReadonlySet<string>): strin
   return out;
 }
 
+/** A key-press value that types one printable character (one code point, not a key name such as "Enter"). */
+function isPrintableKeyValue(key: string | undefined): key is string {
+  if (!key) return false;
+  return [...key].length === 1 && !/[\u0000-\u001f\u007f]/.test(key);
+}
+
+/** Below this many consecutive printable keys, outside a credential context, a run reads as shortcuts. */
+const MIN_TYPED_KEY_RUN = 4;
+
+/**
+ * Consecutive printable key-press steps on one target are typed text, not shortcuts. Each single
+ * character passes every whole-value secret check, so a password recorded key by key would be
+ * written out as an ordered series of `.type("x")` calls. Collapse such a run into one `type` step
+ * carrying the credential placeholder whenever the field is sensitive, the flow is a credential
+ * flow and the field is not explicitly benign, or the run is long enough to be typed text into a
+ * field nothing marks as non-secret. Short shortcut runs (`j`, `k`) outside credential flows stay.
+ */
+function redactTypedKeyRuns(
+  steps: readonly TestStep[],
+  inAuthContext: boolean,
+  tainted: Set<string>,
+  warnings: string[]
+): TestStep[] {
+  const out: TestStep[] = [];
+  let i = 0;
+  while (i < steps.length) {
+    const first = steps[i]!;
+    if (first.action !== 'key-press' || !isPrintableKeyValue(first.value)) {
+      out.push(first);
+      i += 1;
+      continue;
+    }
+    const target = first.target ?? '';
+    let j = i;
+    while (
+      j < steps.length &&
+      steps[j]!.action === 'key-press' &&
+      isPrintableKeyValue(steps[j]!.value) &&
+      (steps[j]!.target ?? '') === target
+    ) {
+      j += 1;
+    }
+    const run = steps.slice(i, j);
+    const benign = BENIGN_SEMANTIC_FIELD_RE.test(target) || IDENTIFIER_FIELD_RE.test(target);
+    const sensitive =
+      SENSITIVE_FIELD_RE.test(target) || run.some((s) => SENSITIVE_FIELD_RE.test(s.description ?? ''));
+    if (sensitive || (!benign && (inAuthContext || run.length >= MIN_TYPED_KEY_RUN))) {
+      addTaintCandidate(tainted, run.map((s) => s.value).join(''));
+      warnings.push(
+        `steps ${i}-${j - 1} (key-press): replaced ${run.length} typed key(s) with ${SCENARIO_REDACTED_CREDENTIAL_PLACEHOLDER}`
+      );
+      out.push({
+        action: 'type',
+        ...(first.target !== undefined ? { target: first.target } : {}),
+        value: SCENARIO_REDACTED_CREDENTIAL_PLACEHOLDER,
+        description: `Type ${SCENARIO_REDACTED_CREDENTIAL_PLACEHOLDER} into ${target || 'the focused element'}`,
+      });
+    } else {
+      out.push(...run);
+    }
+    i = j;
+  }
+  return out;
+}
+
 function scenarioLooksAuthContext(scenario: NeutralScenario): boolean {
   if (isTrustedRecipeScenario(scenario) && scenario.tags?.includes('recipe-forms')) {
     return false;
@@ -276,7 +341,9 @@ export function sanitizeScenarioCredentials(
   // Applies only to the immediately following `type` step (reset on navigate/click/non-identifier type)
   let previousStepWasIdentifier = false;
 
-  const firstPassSteps: TestStep[] = scenario.steps.map((step, index) => {
+  const inputSteps = redactTypedKeyRuns(scenario.steps, inAuthContext, tainted, warnings);
+
+  const firstPassSteps: TestStep[] = inputSteps.map((step, index) => {
     const targetStr = step.target ?? '';
     const descStr = step.description ?? '';
 
