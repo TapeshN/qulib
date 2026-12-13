@@ -1616,9 +1616,10 @@ const SCORE_BUG_REPORT_DESCRIPTION =
 function enforceJudgeRateLimit(
   toolName: string,
   extra?: { sessionId?: string },
-  cost = 1
+  cost = 1,
+  options?: { cumulativeUnits?: number }
 ): { content: [{ type: 'text'; text: string }] } | null {
-  const decision = getJudgeRateLimiter().tryConsume(sessionKey(extra), cost);
+  const decision = getJudgeRateLimiter().tryConsume(sessionKey(extra), cost, options);
   if (decision.allowed) return null;
   if (decision.cumulativeExhausted) {
     log.warn(`${toolName} cumulative LLM budget exhausted: cost=${cost} remaining=${decision.cumulativeRemaining ?? 0}`);
@@ -1747,7 +1748,9 @@ export async function handleScoreDecisions(
   input: z.infer<typeof ScoreDecisionsInputSchema>,
   extra?: { sessionId?: string }
 ): Promise<{ content: [{ type: 'text'; text: string }] }> {
-  const limited = enforceJudgeRateLimit('qulib_score_decisions', extra, 1);
+  // Request throttle only: the cumulative LLM budget is charged below, once the path is valid
+  // and LLM refinement is confirmed, so invalid or deterministic calls cannot drain it.
+  const limited = enforceJudgeRateLimit('qulib_score_decisions', extra, 1, { cumulativeUnits: 0 });
   if (limited) return limited;
 
   const entitlementCtx = resolveEntitlementContext();
@@ -1801,10 +1804,10 @@ export async function handleScoreDecisions(
         model: modelCheck.model,
       });
       const extraUnits = Math.max(0, totalUnits - 1);
-      if (extraUnits > 0) {
-        const batchLimited = enforceJudgeRateLimit('qulib_score_decisions', extra, extraUnits);
-        if (batchLimited) return batchLimited;
-      }
+      const batchLimited = enforceJudgeRateLimit('qulib_score_decisions', extra, Math.max(1, extraUnits), {
+        cumulativeUnits: totalUnits,
+      });
+      if (batchLimited) return batchLimited;
       releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
       if (!releaseConcurrency) {
         return toolError(
