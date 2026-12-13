@@ -218,17 +218,35 @@ function parseIpv4Octets(ip: string): [number, number, number, number] | null {
   return nums as [number, number, number, number];
 }
 
+function isCloudMetadataIpv4(a: number, b: number, c: number, d: number): boolean {
+  if (a === 169 && b === 254 && c === 169 && d === 254) return true;
+  if (a === 169 && b === 254 && c === 170 && d === 2) return true;
+  if (a === 168 && b === 63 && c === 129 && d === 16) return true;
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  return false;
+}
+
+/**
+ * The IPv4 address an IPv6 address carries inside it, for the forms that route to that IPv4
+ * host: IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96, deprecated), NAT64 well-known
+ * prefix (64:ff9b::/96, RFC 6052) and 6to4 (2002::/16, RFC 3056). Null for any other address.
+ */
+function embeddedIpv4FromIpv6(v6: number[]): [number, number, number, number] | null {
+  const split = (hi: number, lo: number): [number, number, number, number] => [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff];
+  const zeroTo = (n: number) => v6.slice(0, n).every((g) => g === 0);
+  if (zeroTo(5) && (v6[5] === 0xffff || v6[5] === 0)) return split(v6[6]!, v6[7]!);
+  if (v6[0] === 0x0064 && v6[1] === 0xff9b && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0) {
+    return split(v6[6]!, v6[7]!);
+  }
+  if (v6[0] === 0x2002) return split(v6[1]!, v6[2]!);
+  return null;
+}
+
 export function isCloudMetadataIpOrHost(hostOrIp: string): boolean {
   const clean = hostOrIp.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (CLOUD_METADATA_HOSTS.has(clean)) return true;
   const v4 = parseIpv4Octets(clean);
-  if (v4) {
-    const [a, b, c, d] = v4;
-    if (a === 169 && b === 254 && c === 169 && d === 254) return true;
-    if (a === 169 && b === 254 && c === 170 && d === 2) return true;
-    if (a === 168 && b === 63 && c === 129 && d === 16) return true;
-    if (a === 100 && b === 100 && c === 100 && d === 200) return true;
-  }
+  if (v4) return isCloudMetadataIpv4(...v4);
   const v6 = expandIpv6Groups(clean);
   if (v6) {
     // fd00:ec2::254
@@ -244,13 +262,9 @@ export function isCloudMetadataIpOrHost(hostOrIp: string): boolean {
     ) {
       return true;
     }
-    // IPv4-mapped ::ffff:169.254.169.254, ::ffff:169.254.170.2, ::ffff:168.63.129.16, ::ffff:100.100.100.200
-    if (v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0xffff) {
-      if (v6[6] === 0xa9fe && v6[7] === 0xa9fe) return true;
-      if (v6[6] === 0xa9fe && v6[7] === 0xaa02) return true;
-      if (v6[6] === 0xa83f && v6[7] === 0x8110) return true;
-      if (v6[6] === 0x6464 && v6[7] === 0x64c8) return true;
-    }
+    // A metadata IPv4 wrapped in IPv4-mapped, IPv4-compatible, NAT64 or 6to4 form.
+    const embedded = embeddedIpv4FromIpv6(v6);
+    if (embedded && isCloudMetadataIpv4(...embedded)) return true;
   }
   return false;
 }
