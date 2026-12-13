@@ -596,8 +596,9 @@ function buildCypressStepBody(
       emitsViewportOracle: false,
       bodyLines: [
         "  const fixtureName = typeof param0 === 'string' && param0 ? param0 : 'sample-brief.pdf';",
-        '  // Feature text picks the fixture: confine it to cypress/fixtures (no traversal, no absolute path).',
-        "  if (!/^[A-Za-z0-9_][A-Za-z0-9._-]*(?:\\/[A-Za-z0-9_][A-Za-z0-9._-]*)*$/.test(fixtureName)) {",
+        '  // Feature text picks the fixture: one plain file name inside cypress/fixtures. Spaces and',
+        '  // Unicode letters are fine; separators, drive colons, a leading dot and control characters are not.',
+        "  if (fixtureName.startsWith('.') || /[\\\\/:\\u0000-\\u001f\\u007f]/.test(fixtureName)) {",
         "    throw new Error(`Refusing upload fixture outside cypress/fixtures: ${JSON.stringify(fixtureName)}`);",
         '  }',
         `  ${pageVarName}.uploadFixture(\`cypress/fixtures/\${fixtureName}\`);`,

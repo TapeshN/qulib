@@ -256,15 +256,36 @@ describe('A feature upload step can expose local files outside Cypress fixtures'
     return selected;
   }
 
-  it('a traversal or absolute filename in a quoted upload step is refused', () => {
-    for (const evil of ['../../.env', '../secrets.txt', '/etc/passwd', 'ok/../../x', '..', '.ssh/id_rsa']) {
-      assert.throws(() => runGeneratedUploadStep(evil), /Refusing upload fixture outside cypress\/fixtures/, evil);
+  it('each refused fixture-name shape throws before anything is selected', () => {
+    const refused: Array<[string, string]> = [
+      ['parent traversal', '../../.env'],
+      ['bare parent', '..'],
+      ['traversal behind a name', 'ok/../../x'],
+      ['absolute POSIX path', '/etc/passwd'],
+      ['absolute Windows path', 'C:\\Windows\\win.ini'],
+      ['drive-relative Windows path', 'C:secrets.txt'],
+      ['forward-slash separator', 'docs/brief.pdf'],
+      ['backslash separator', 'docs\\brief.pdf'],
+      ['leading dot', '.ssh'],
+      ['NUL byte', 'brief.pdf\u0000.png'],
+      ['newline', 'brief\n.pdf'],
+      ['tab', 'brief\t.pdf'],
+      ['DEL control character', 'brief\u007f.pdf'],
+    ];
+    for (const [shape, name] of refused) {
+      assert.throws(
+        () => runGeneratedUploadStep(name),
+        /Refusing upload fixture outside cypress\/fixtures/,
+        `${shape} must be refused: ${JSON.stringify(name)}`
+      );
     }
   });
 
-  it('an approved fixture name still generates a working upload step', () => {
+  it('ordinary fixture names, including spaces and Unicode letters, still upload', () => {
     assert.equal(runGeneratedUploadStep('scan-page.png'), 'cypress/fixtures/scan-page.png');
-    assert.equal(runGeneratedUploadStep('docs/brief_v2.pdf'), 'cypress/fixtures/docs/brief_v2.pdf');
+    assert.equal(runGeneratedUploadStep('my file.pdf'), 'cypress/fixtures/my file.pdf');
+    assert.equal(runGeneratedUploadStep('résumé Ünïcode 文件.pdf'), 'cypress/fixtures/résumé Ünïcode 文件.pdf');
+    assert.equal(runGeneratedUploadStep('brief (v2).pdf'), 'cypress/fixtures/brief (v2).pdf');
   });
 });
 
