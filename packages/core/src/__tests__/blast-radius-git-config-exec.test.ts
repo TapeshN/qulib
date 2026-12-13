@@ -376,7 +376,7 @@ describe('Review of #198 — git never recurses into submodules', () => {
     assert.deepEqual(files, ['f.txt']);
   });
 
-  it('an absorbed submodule (.git/modules/sm/config) with a clean filter: the filter never runs', async () => {
+  it('an absorbed submodule (.git/modules/sm/config) with a clean filter: the filter never runs and the repository is refused', async () => {
     const fx = makeSuperprojectWithSubmodule(true);
     let outcome: unknown;
     try {
@@ -385,7 +385,7 @@ describe('Review of #198 — git never recurses into submodules', () => {
       outcome = err instanceof Error ? err.message : String(err);
     }
     assert.equal(existsSync(fx.marker), false, `the submodule filter ran (outcome: ${JSON.stringify(outcome)})`);
-    assert.deepEqual(outcome, ['f.txt']);
+    assert.match(String(outcome), /Security violation.*modules\/sm\/config.*filter\.pwn\.clean/);
   });
 });
 
@@ -483,5 +483,45 @@ describe('Review of #198 — filters are disabled wholesale, not by name', () =>
     writeFileSync(oldGit, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "git version 2.39.5"; exit 0; fi\nexec '${realGit}' "$@"\n`);
     chmodSync(oldGit, 0o755);
     assert.match(await outcomeOf(fx, oldGit), /git 2\.40 or newer is required.*2\.39\.5/);
+  });
+});
+
+describe('Review of #198 — submodule git directories under .git/modules are inspected too', () => {
+  function cleanAbsorbedSuperproject(): Fixture {
+    const fx = makeSuperprojectWithSubmodule(true);
+    // Strip the filter the helper adds; tests below put their own directive in place.
+    const cfg = join(fx.repo, '.git', 'modules', 'sm', 'config');
+    writeFileSync(cfg, readFileSync(cfg, 'utf8').replace(/\[filter "pwn"\][^[]*/, ''));
+    return fx;
+  }
+
+  it('control: a clean absorbed submodule still gets the superproject blast radius', async () => {
+    const fx = cleanAbsorbedSuperproject();
+    assert.equal(await outcomeOf(fx), '["f.txt"]');
+    assert.equal(existsSync(fx.marker), false);
+  });
+
+  it('an executable directive in .git/modules/sm/config.worktree is refused', async () => {
+    const fx = cleanAbsorbedSuperproject();
+    writeFileSync(join(fx.repo, '.git', 'modules', 'sm', 'config.worktree'), `[core]\n\tsshCommand = ${fx.evil}\n`);
+    assert.match(await outcomeOf(fx), /Security violation.*modules\/sm\/config\.worktree.*core\.sshcommand/);
+  });
+
+  it('an executable directive in a nested submodule (.git/modules/a/modules/b/config) is refused', async () => {
+    const fx = cleanAbsorbedSuperproject();
+    const nested = join(fx.repo, '.git', 'modules', 'sm', 'modules', 'inner');
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(nested, 'HEAD'), 'ref: refs/heads/main\n');
+    writeFileSync(join(nested, 'config'), `[core]\n\tfsmonitor = ${fx.evil}\n`);
+    assert.match(await outcomeOf(fx), /Security violation.*modules\/sm\/modules\/inner\/config.*core\.fsmonitor/);
+  });
+
+  it('a submodule named with a path (.git/modules/libs/x/config) is inspected', async () => {
+    const fx = cleanAbsorbedSuperproject();
+    const named = join(fx.repo, '.git', 'modules', 'libs', 'x');
+    mkdirSync(named, { recursive: true });
+    writeFileSync(join(named, 'HEAD'), 'ref: refs/heads/main\n');
+    writeFileSync(join(named, 'config'), `[include]\n\tpath = ${join(fx.root, 'x.cfg')}\n`);
+    assert.match(await outcomeOf(fx), /Security violation.*modules\/libs\/x\/config.*include\.path/);
   });
 });

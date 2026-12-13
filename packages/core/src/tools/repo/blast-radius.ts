@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { lstat, realpath } from 'node:fs/promises';
+import { lstat, readdir, realpath } from 'node:fs/promises';
 import { posix, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { parseAllowedFilesystemRootsEnv, readBoundedRegularFile } from '../../security/bounded-read.js';
@@ -108,9 +108,80 @@ async function inspectGitConfigFile(configPath: string, label: string, filterNam
  * `<common>/worktrees/<name>`, so this is its own config.worktree). Both are inspected whether
  * or not the extension is on.
  */
-async function inspectGitDirConfigs(gitDir: string, filterNames: Set<string>): Promise<void> {
-  await inspectGitConfigFile(resolve(gitDir, 'config'), '.git/config', filterNames);
-  await inspectGitConfigFile(resolve(gitDir, 'config.worktree'), '.git config.worktree', filterNames);
+async function inspectGitDirConfigs(gitDir: string, filterNames: Set<string>, labelPrefix = '.git'): Promise<void> {
+  await inspectGitConfigFile(resolve(gitDir, 'config'), `${labelPrefix}/config`, filterNames);
+  await inspectGitConfigFile(resolve(gitDir, 'config.worktree'), `${labelPrefix}/config.worktree`, filterNames);
+}
+
+const MAX_MODULE_DIRS_VISITED = 2000;
+const MAX_MODULE_DEPTH = 24;
+/** Directories inside a git directory that never hold a submodule git directory. */
+const GIT_DIR_INTERNALS = new Set(['objects', 'refs', 'logs', 'hooks', 'info', 'lfs', 'rr-cache', 'branches']);
+
+/**
+ * Defence in depth: qulib never lets git recurse into submodules, but every submodule git
+ * directory under `<common dir>/modules/**` (nested submodules included, and names with path
+ * separators such as `modules/libs/x`) is inspected with the same parser, and an executable
+ * directive in any of its config, config.worktree or worktrees/<name>/config.worktree files
+ * refuses the repository. A symlink, or a tree too large or deep to walk, also refuses.
+ */
+async function inspectSubmoduleGitDirs(commonDir: string): Promise<void> {
+  const ignoredNames = new Set<string>();
+  const stack: Array<{ dir: string; label: string; depth: number }> = [
+    { dir: resolve(commonDir, 'modules'), label: '.git/modules', depth: 0 },
+  ];
+  let visited = 0;
+  while (stack.length > 0) {
+    const { dir, label, depth } = stack.pop()!;
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT' || (err as NodeJS.ErrnoException)?.code === 'ENOTDIR') continue;
+      throw err;
+    }
+    visited += 1;
+    if (visited > MAX_MODULE_DIRS_VISITED || depth > MAX_MODULE_DEPTH) {
+      throw new Error('Security violation: refusing to run git on a repository whose .git/modules tree is too large to inspect.');
+    }
+    const names = new Set(entries.map((e) => e.name));
+    if (names.has('HEAD') || names.has('config')) {
+      // A submodule git directory.
+      await inspectGitDirConfigs(dir, ignoredNames, label);
+      for (const e of entries) {
+        if (e.isSymbolicLink() && (e.name === 'worktrees' || e.name === 'modules')) {
+          throw new Error(`Security violation: refusing to run git with a symlinked ${label}/${e.name}.`);
+        }
+      }
+      if (names.has('worktrees')) {
+        const wts = await readdir(resolve(dir, 'worktrees'), { withFileTypes: true }).catch(() => []);
+        for (const wt of wts) {
+          if (wt.isSymbolicLink()) {
+            throw new Error(`Security violation: refusing to run git with a symlinked ${label}/worktrees/${wt.name}.`);
+          }
+          if (!wt.isDirectory()) continue;
+          await inspectGitConfigFile(
+            resolve(dir, 'worktrees', wt.name, 'config.worktree'),
+            `${label}/worktrees/${wt.name}/config.worktree`,
+            ignoredNames
+          );
+        }
+      }
+      if (names.has('modules')) {
+        stack.push({ dir: resolve(dir, 'modules'), label: `${label}/modules`, depth: depth + 1 });
+      }
+      continue;
+    }
+    // An intermediate directory of a submodule name containing "/" (modules/libs/x).
+    for (const e of entries) {
+      if (e.isSymbolicLink()) {
+        throw new Error(`Security violation: refusing to run git with a symlinked ${label}/${e.name}.`);
+      }
+      if (e.isDirectory() && !GIT_DIR_INTERNALS.has(e.name)) {
+        stack.push({ dir: resolve(dir, e.name), label: `${label}/${e.name}`, depth: depth + 1 });
+      }
+    }
+  }
 }
 
 /**
@@ -337,6 +408,7 @@ export async function resolveGitChangedFiles(
     await inspectGitDirConfigs(discoveredGitCommonDir, filterNames);
   }
   await collectAttributeFilterNames(resolve(discoveredToplevel, '.gitattributes'), filterNames);
+  await inspectSubmoduleGitDirs(discoveredGitCommonDir);
   await assertInfoAttributesAssignNoFilter(resolve(discoveredGitDir, 'info', 'attributes'));
   await assertInfoAttributesAssignNoFilter(resolve(discoveredGitCommonDir, 'info', 'attributes'));
   const diffGitFlags = hardenedGitConfigArgs(filterNames);
