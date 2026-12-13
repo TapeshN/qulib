@@ -47,6 +47,13 @@ export interface BrowserNetworkPolicy {
    * Defaults to `node:dns/promises` `lookup`.
    */
   lookupFn?: DnsLookupFn;
+  /**
+   * Injectable private/reserved-address classifier for deterministic policy testing (for
+   * example to treat a loopback literal as a public address). Defaults to
+   * `isPrivateOrReservedIp`. Applied to IP literals, DNS answers and the connected socket peer.
+   * Cloud metadata addresses stay unconditionally blocked whatever it returns.
+   */
+  isPrivateIp?: (ip: string) => boolean;
 }
 
 export interface ValidatedBrowserTarget {
@@ -54,6 +61,8 @@ export interface ValidatedBrowserTarget {
   pinnedAddresses: DnsLookupRecord[];
   allowPrivate: boolean;
   isExplicitlyAllowlistedOrigin: boolean;
+  /** Classifier the pinned transport applies to the connected peer; defaults to `isPrivateOrReservedIp`. */
+  isPrivateIp?: (ip: string) => boolean;
 }
 
 const MAX_PINNED_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -362,9 +371,10 @@ export async function resolveAndValidateBrowserTarget(
       ? policy.allowPrivateTargets
       : process.env.QULIB_BLOCK_PRIVATE_TARGETS !== '1';
 
+  const isPrivateIp = policy?.isPrivateIp ?? isPrivateOrReservedIp;
   const ipFamily = isIP(host);
   if (ipFamily !== 0) {
-    if (!allowPrivate && isPrivateOrReservedIp(host)) {
+    if (!allowPrivate && isPrivateIp(host)) {
       throw new Error(
         `Network policy violation: private or reserved IP "${host}" is blocked by browser network policy.`
       );
@@ -374,6 +384,7 @@ export async function resolveAndValidateBrowserTarget(
       pinnedAddresses: [{ address: host, family: ipFamily }],
       allowPrivate,
       isExplicitlyAllowlistedOrigin,
+      isPrivateIp,
     };
   }
 
@@ -409,7 +420,7 @@ export async function resolveAndValidateBrowserTarget(
         `Network policy violation: "${host}" resolved to unconditionally blocked cloud metadata address "${rec.address}".`
       );
     }
-    if (!allowPrivate && isPrivateOrReservedIp(rec.address)) {
+    if (!allowPrivate && isPrivateIp(rec.address)) {
       throw new Error(
         `Network policy violation: "${host}" resolved to private or reserved address "${rec.address}".`
       );
@@ -421,6 +432,7 @@ export async function resolveAndValidateBrowserTarget(
     pinnedAddresses: records,
     allowPrivate,
     isExplicitlyAllowlistedOrigin,
+    isPrivateIp,
   };
 }
 
@@ -457,9 +469,11 @@ async function executePinnedHttpRequest(params: {
   body: Buffer | null;
   pinnedRecord: DnsLookupRecord;
   allowPrivate: boolean;
+  isPrivateIp?: (ip: string) => boolean;
   proxyBudget?: PinnedProxyBudget;
 }): Promise<{ status: number; headers: Record<string, string>; body: Buffer }> {
   const { parsedUrl, method, headers, body, pinnedRecord, allowPrivate, proxyBudget } = params;
+  const isPrivateIp = params.isPrivateIp ?? isPrivateOrReservedIp;
   const isHttps = parsedUrl.protocol === 'https:';
   const transport = isHttps ? https : http;
   const port = parsedUrl.port ? Number(parsedUrl.port) : isHttps ? 443 : 80;
@@ -574,7 +588,7 @@ async function executePinnedHttpRequest(params: {
         const verifyPeer = () => {
           const remote = socket.remoteAddress;
           if (!remote) return;
-          if (isCloudMetadataIpOrHost(remote) || (!allowPrivate && isPrivateOrReservedIp(remote))) {
+          if (isCloudMetadataIpOrHost(remote) || (!allowPrivate && isPrivateIp(remote))) {
             socket.destroy(
               new Error(`Network policy violation: connected peer "${remote}" violates browser network policy.`)
             );
@@ -677,6 +691,7 @@ async function executePinnedAcrossRecords(params: {
         body: params.body,
         pinnedRecord: rec,
         allowPrivate: params.validated.allowPrivate,
+        isPrivateIp: params.validated.isPrivateIp,
         proxyBudget: params.proxyBudget,
       });
     } catch (err) {
