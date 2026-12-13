@@ -93,6 +93,7 @@ import { z } from 'zod';
 import { buildAnalyzeAppMcpPayload } from './analyze-app-mcp-payload.js';
 import { resolveJourneyScenarios } from './journey-input.js';
 import { log } from './logger.js';
+import { intersectFormLoginAuthOrigins } from './auth-origins.js';
 import { safeErrorDetail, toolError } from './tool-error.js';
 import { computeLlmCostUnits, getJudgeRateLimiter, sessionKey } from './rate-limit.js';
 import {
@@ -171,7 +172,7 @@ export const FormLoginMcpAuthSchema = z.object({
     .boolean()
     .optional()
     .describe(
-      'Optional opt-in for an initial SSO/OIDC/B2C redirect to an IdP origin that is both in host QULIB_MCP_ALLOWED_AUTH_ORIGINS and bound in the credential handle. It never approves any other origin: a redirect, frame, or popup elsewhere is refused before credentials are entered.'
+      'Optional marker that the login starts with an SSO/OIDC/B2C redirect. It approves no origin and never widens allowedAuthOrigins: the IdP origin must be passed in allowedAuthOrigins, be in host QULIB_MCP_ALLOWED_AUTH_ORIGINS, and be bound in the credential handle. A redirect, frame, or popup to any other origin is refused before credentials are entered.'
     ),
   successUrlContains: z.string().max(512).optional(),
 });
@@ -543,29 +544,16 @@ export async function handleAnalyzeApp(
     let verifiedAuthOrigins: string[] | undefined;
 
     if (input.auth?.type === 'form-login') {
-      const loginOrigin = assertHttpUrl(input.auth.loginUrl, 'auth.loginUrl').origin;
-      if (loginOrigin !== targetOrigin && !hostAllowedAuthOrigins.has(loginOrigin)) {
-        return toolError(
-          'QULIB_POLICY_VIOLATION',
-          `Cross-origin auth.loginUrl "${loginOrigin}" is not permitted by host QULIB_MCP_ALLOWED_AUTH_ORIGINS.`,
-          undefined
-        );
+      const hostChecked = intersectFormLoginAuthOrigins({
+        targetOrigin,
+        loginUrl: input.auth.loginUrl,
+        requested: input.auth.allowedAuthOrigins,
+        hostAllowed: hostAllowedAuthOrigins,
+      });
+      if (!hostChecked.ok) {
+        return toolError('QULIB_POLICY_VIOLATION', hostChecked.message, undefined);
       }
-      if (input.auth.allowedAuthOrigins && input.auth.allowedAuthOrigins.length > 0) {
-        const subset: string[] = [];
-        for (const rawOrigin of input.auth.allowedAuthOrigins) {
-          const orig = assertHttpUrl(rawOrigin, 'auth.allowedAuthOrigins').origin;
-          if (orig !== targetOrigin && !hostAllowedAuthOrigins.has(orig)) {
-            return toolError(
-              'QULIB_POLICY_VIOLATION',
-              `Requested auth origin "${orig}" is not in host-owned QULIB_MCP_ALLOWED_AUTH_ORIGINS; untrusted MCP input cannot expand approved credential origins.`,
-              undefined
-            );
-          }
-          subset.push(orig);
-        }
-        verifiedAuthOrigins = [...new Set(subset)];
-      }
+      verifiedAuthOrigins = hostChecked.origins;
     } else if (input.auth?.type === 'storage-state') {
       if (input.auth.allowedOrigins && input.auth.allowedOrigins.length > 0) {
         const subset: string[] = [];
@@ -653,9 +641,17 @@ export async function handleAnalyzeApp(
         usernameOverride: input.auth.username,
         expectedOrigins: [...new Set([targetOrigin, loginOrigin, ...(verifiedAuthOrigins ?? [])])],
       });
-      // Restrict form-login auth origins strictly to the handle's immutable binding
-      const handleBound = new Set(resolvedFormCredentials.allowedOrigins);
-      verifiedAuthOrigins = (verifiedAuthOrigins ?? [loginOrigin]).filter((o) => handleBound.has(o));
+      const bound = intersectFormLoginAuthOrigins({
+        targetOrigin,
+        loginUrl: input.auth.loginUrl,
+        requested: input.auth.allowedAuthOrigins,
+        hostAllowed: hostAllowedAuthOrigins,
+        handleBound: new Set(resolvedFormCredentials.allowedOrigins),
+      });
+      if (!bound.ok) {
+        return toolError('QULIB_POLICY_VIOLATION', bound.message, undefined);
+      }
+      verifiedAuthOrigins = bound.origins;
     }
 
     const authConfig =
@@ -2933,31 +2929,16 @@ export async function handleDiscoverSuite(
     let verifiedAuthOrigins: string[] | undefined;
 
     if (parsed.auth?.type === 'form-login') {
-      const loginOrigin = assertHttpUrl(parsed.auth.loginUrl, 'auth.loginUrl').origin;
-      if (loginOrigin !== targetOrigin && !hostAllowedAuthOrigins.has(loginOrigin)) {
-        return toolError(
-          'QULIB_POLICY_VIOLATION',
-          `Cross-origin auth.loginUrl "${loginOrigin}" is not permitted by host QULIB_MCP_ALLOWED_AUTH_ORIGINS.`,
-          undefined
-        );
+      const hostChecked = intersectFormLoginAuthOrigins({
+        targetOrigin,
+        loginUrl: parsed.auth.loginUrl,
+        requested: parsed.auth.allowedAuthOrigins,
+        hostAllowed: hostAllowedAuthOrigins,
+      });
+      if (!hostChecked.ok) {
+        return toolError('QULIB_POLICY_VIOLATION', hostChecked.message, undefined);
       }
-      if (parsed.auth.allowedAuthOrigins && parsed.auth.allowedAuthOrigins.length > 0) {
-        const subset: string[] = [];
-        for (const rawOrigin of parsed.auth.allowedAuthOrigins) {
-          const orig = assertHttpUrl(rawOrigin, 'auth.allowedAuthOrigins').origin;
-          if (orig !== targetOrigin && !hostAllowedAuthOrigins.has(orig)) {
-            return toolError(
-              'QULIB_POLICY_VIOLATION',
-              `Requested auth origin "${orig}" is not in host-owned QULIB_MCP_ALLOWED_AUTH_ORIGINS; untrusted MCP input cannot expand approved credential origins.`,
-              undefined
-            );
-          }
-          subset.push(orig);
-        }
-        verifiedAuthOrigins = [...new Set(subset)];
-      } else if (parsed.auth.allowInitialIdpRedirect === true && hostAllowedAuthOrigins.size > 0) {
-        verifiedAuthOrigins = [...hostAllowedAuthOrigins];
-      }
+      verifiedAuthOrigins = hostChecked.origins;
     } else if (parsed.auth?.type === 'storage-state') {
       if (parsed.auth.allowedOrigins && parsed.auth.allowedOrigins.length > 0) {
         const subset: string[] = [];
@@ -2984,10 +2965,17 @@ export async function handleDiscoverSuite(
         usernameOverride: parsed.auth.username,
         expectedOrigins: [...new Set([targetOrigin, loginOrigin, ...(verifiedAuthOrigins ?? [])])],
       });
-      const handleBound = new Set(resolvedCreds.allowedOrigins);
-      const boundedOrigins = (verifiedAuthOrigins ?? [loginOrigin]).filter((o) =>
-        handleBound.has(o)
-      );
+      const bound = intersectFormLoginAuthOrigins({
+        targetOrigin,
+        loginUrl: parsed.auth.loginUrl,
+        requested: parsed.auth.allowedAuthOrigins,
+        hostAllowed: hostAllowedAuthOrigins,
+        handleBound: new Set(resolvedCreds.allowedOrigins),
+      });
+      if (!bound.ok) {
+        return toolError('QULIB_POLICY_VIOLATION', bound.message, undefined);
+      }
+      const boundedOrigins = bound.origins;
       authConfig = {
         type: 'form-login',
         loginUrl: parsed.auth.loginUrl,

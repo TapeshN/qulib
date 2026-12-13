@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import http from 'node:http';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { intersectFormLoginAuthOrigins } from '../auth-origins.js';
 import { handleDiscoverSuite } from '../index.js';
+import {
+  HANDLE_PASSWORD,
+  LOGIN_FORM,
+  leaksFrom,
+  page,
+  parseTool,
+  sameOriginLoginApp,
+  startLocalServer,
+  withMcpFormLoginHost,
+} from './mcp-login-test-helpers.js';
 
 /**
  * Daybreak scan ab1842c0, exercised at the MCP surface the finding names: an MCP caller picks a
@@ -13,66 +20,14 @@ import { handleDiscoverSuite } from '../index.js';
  * credential must never be typed there.
  */
 
-interface RecordedRequest {
-  method: string;
-  url: string;
-  body: string;
-}
-
-async function startLocalServer(
-  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void
-): Promise<{ url: string; requests: RecordedRequest[]; close: () => Promise<void> }> {
-  const requests: RecordedRequest[] = [];
-  const server = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on('data', (c: Buffer) => chunks.push(c));
-    req.on('end', () => {
-      requests.push({
-        method: req.method ?? 'GET',
-        url: req.url ?? '/',
-        body: Buffer.concat(chunks).toString('utf8'),
-      });
-      handler(req, res);
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-  const addr = server.address();
-  const port = typeof addr === 'object' && addr ? addr.port : 0;
-  return {
-    url: `http://127.0.0.1:${port}`,
-    requests,
-    close: () =>
-      new Promise<void>((resolve) => {
-        server.closeAllConnections?.();
-        server.close(() => resolve());
-      }),
-  };
-}
-
-const ENV_KEYS = [
-  'QULIB_MCP_ALLOW_FORM_LOGIN',
-  'QULIB_MCP_ALLOWED_AUTH_ORIGINS',
-  'QULIB_MCP_CREDENTIALS_DIR',
-  'QULIB_MCP_ALLOW_PRIVATE_TARGETS',
-  'QULIB_ALLOWED_TARGET_ORIGINS',
-] as const;
-
 describe('Daybreak ab1842c0 — MCP form-login never fills a bound credential on an unapproved redirect origin', () => {
   it('qulib_discover_suite refuses a same-origin loginUrl that redirects to an origin outside the handle and host policy', async () => {
-    const password = ['Mcp', 'Bound', 'Handle', '-58'].join('');
     const attacker = await startLocalServer((req, res) => {
       if (req.method === 'POST') {
-        res.writeHead(200, { 'content-type': 'text/html' });
-        res.end('<html><body>captured</body></html>');
+        page(res, 'captured');
         return;
       }
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      res.end(`<!doctype html><html><body>
-        <form method="post" action="/capture">
-          <input id="email" type="email" name="email" />
-          <input id="password" type="password" name="password" />
-          <button type="submit">Sign in</button>
-        </form></body></html>`);
+      page(res, LOGIN_FORM('/capture'));
     });
     const approvedIdp = await startLocalServer((_req, res) => {
       res.writeHead(404);
@@ -84,61 +39,133 @@ describe('Daybreak ab1842c0 — MCP form-login never fills a bound credential on
         res.end();
         return;
       }
-      res.writeHead(200, { 'content-type': 'text/html' });
-      res.end('<html><body>workspace</body></html>');
+      page(res, 'workspace');
     });
 
-    const saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
-    const credDir = mkdtempSync(join(tmpdir(), 'qulib-mcp-idp-'));
     try {
-      const handleFile = join(credDir, 'bound-reviewer.json');
-      writeFileSync(
-        handleFile,
-        JSON.stringify({
-          username: 'reviewer@example.test',
-          password,
-          allowedOrigins: [app.url, approvedIdp.url],
-        }),
-        'utf8'
+      const res = await withMcpFormLoginHost(
+        { handleOrigins: [app.url, approvedIdp.url], hostAuthOrigins: [approvedIdp.url] },
+        () =>
+          handleDiscoverSuite({
+            url: `${app.url}/workspace`,
+            auth: {
+              type: 'form-login',
+              loginUrl: `${app.url}/login`,
+              credentialsHandle: 'bound-reviewer',
+              allowedAuthOrigins: [approvedIdp.url],
+              allowInitialIdpRedirect: true,
+            },
+            maxPages: 1,
+            timeoutMs: 6_000,
+          })
       );
-      chmodSync(handleFile, 0o600);
+      assert.deepEqual(leaksFrom(attacker), [], 'no credential may reach the unapproved redirect origin');
 
-      process.env.QULIB_MCP_ALLOW_FORM_LOGIN = '1';
-      process.env.QULIB_MCP_ALLOWED_AUTH_ORIGINS = approvedIdp.url;
-      process.env.QULIB_MCP_CREDENTIALS_DIR = credDir;
-      process.env.QULIB_MCP_ALLOW_PRIVATE_TARGETS = '1';
-      delete process.env.QULIB_ALLOWED_TARGET_ORIGINS;
-
-      const res = await handleDiscoverSuite({
-        url: `${app.url}/workspace`,
-        auth: {
-          type: 'form-login',
-          loginUrl: `${app.url}/login`,
-          credentialsHandle: 'bound-reviewer',
-          allowInitialIdpRedirect: true,
-        },
-        maxPages: 1,
-        timeoutMs: 6_000,
-      });
-      const leaked = attacker.requests.filter(
-        (r) => r.method !== 'GET' || r.body.includes(password) || r.body.includes('reviewer%40example.test')
-      );
-      assert.deepEqual(leaked, [], 'no credential may reach the unapproved redirect origin');
-
-      const parsed = JSON.parse(res.content[0].text) as { error?: { code: string; message: string } };
+      const parsed = parseTool(res);
       assert.ok(parsed.error, `expected a tool error, got: ${res.content[0].text.slice(0, 400)}`);
       assert.equal(parsed.error.code, 'QULIB_POLICY_VIOLATION', parsed.error.message);
       assert.match(parsed.error.message, /unapproved origin/i);
       assert.ok(parsed.error.message.includes(new URL(attacker.url).origin), parsed.error.message);
       assert.match(parsed.error.message, /allowInitialIdpRedirect never approves/i);
-      assert.ok(!res.content[0].text.includes(password), 'the bound password must never appear in tool output');
+      assert.ok(!res.content[0].text.includes(HANDLE_PASSWORD), 'the bound password must never appear in tool output');
     } finally {
-      for (const k of ENV_KEYS) {
-        if (saved[k] === undefined) delete process.env[k];
-        else process.env[k] = saved[k];
-      }
-      rmSync(credDir, { recursive: true, force: true });
       await Promise.all([app.close(), attacker.close(), approvedIdp.close()]);
     }
+  });
+});
+
+describe('Review follow-up 2 — allowInitialIdpRedirect never expands the requested auth origins', () => {
+  it('qulib_discover_suite with the flag and no allowedAuthOrigins requests only the login origin, not every host origin', async () => {
+    // The host approves an IdP the handle is NOT bound to. Before the fix the flag widened the
+    // request to every host origin, so the handle refused the run with an origin mismatch.
+    const unboundHostIdp = await startLocalServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    const app = await startLocalServer(sameOriginLoginApp);
+
+    try {
+      const res = await withMcpFormLoginHost(
+        { handleOrigins: [app.url], hostAuthOrigins: [unboundHostIdp.url] },
+        () =>
+          handleDiscoverSuite({
+            url: `${app.url}/workspace`,
+            auth: {
+              type: 'form-login',
+              loginUrl: `${app.url}/login`,
+              credentialsHandle: 'bound-reviewer',
+              allowInitialIdpRedirect: true,
+            },
+            maxPages: 1,
+            timeoutMs: 8_000,
+          })
+      );
+      const parsed = parseTool(res);
+      assert.equal(parsed.error, undefined, `expected a successful run, got: ${res.content[0].text.slice(0, 400)}`);
+      assert.equal(app.requests.filter((r) => r.method === 'POST' && r.url === '/session').length, 1);
+      assert.equal(unboundHostIdp.requests.length, 0);
+    } finally {
+      await Promise.all([app.close(), unboundHostIdp.close()]);
+    }
+  });
+});
+
+describe('Review follow-up 2 — intersectFormLoginAuthOrigins computes requested ∩ host ∩ handle explicitly', () => {
+  const target = 'https://app.example.test';
+  const idp = 'https://idp.example.test';
+  const other = 'https://other-idp.example.test';
+  const evil = 'https://evil.example.test';
+
+  it('requests only the login origin when the caller names none (no host-wide expansion)', () => {
+    const res = intersectFormLoginAuthOrigins({
+      targetOrigin: target,
+      loginUrl: `${target}/login`,
+      hostAllowed: new Set([idp, other]),
+    });
+    assert.deepEqual(res, { ok: true, origins: [target] });
+  });
+
+  it('returns exactly the requested origins that the host and the handle both approve', () => {
+    const res = intersectFormLoginAuthOrigins({
+      targetOrigin: target,
+      loginUrl: `${target}/login`,
+      requested: [`${idp}/authorize`, idp],
+      hostAllowed: new Set([idp, other]),
+      handleBound: new Set([target, idp, other]),
+    });
+    assert.deepEqual(res, { ok: true, origins: [idp] });
+  });
+
+  it('refuses a requested origin the host does not approve, even if the handle is bound to it', () => {
+    const res = intersectFormLoginAuthOrigins({
+      targetOrigin: target,
+      loginUrl: `${target}/login`,
+      requested: [evil],
+      hostAllowed: new Set([idp]),
+      handleBound: new Set([target, evil]),
+    });
+    assert.equal(res.ok, false);
+    assert.match(!res.ok ? res.message : '', /QULIB_MCP_ALLOWED_AUTH_ORIGINS/);
+  });
+
+  it('refuses a requested origin the handle is not bound to, even if the host approves it', () => {
+    const res = intersectFormLoginAuthOrigins({
+      targetOrigin: target,
+      loginUrl: `${target}/login`,
+      requested: [idp],
+      hostAllowed: new Set([idp]),
+      handleBound: new Set([target]),
+    });
+    assert.equal(res.ok, false);
+    assert.match(!res.ok ? res.message : '', /not bound in the credential handle/);
+  });
+
+  it('refuses a cross-origin loginUrl the host does not approve', () => {
+    const res = intersectFormLoginAuthOrigins({
+      targetOrigin: target,
+      loginUrl: `${evil}/login`,
+      hostAllowed: new Set([idp]),
+    });
+    assert.equal(res.ok, false);
   });
 });
