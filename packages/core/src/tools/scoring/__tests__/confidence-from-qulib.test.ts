@@ -379,3 +379,61 @@ test('incomplete blast radius is surfaced in test-automation and crawl evidence 
   const rc = computeReleaseConfidence(input);
   assert.ok(rc.topRisks.some((r) => /blast radius/i.test(r)), JSON.stringify(rc.topRisks));
 });
+
+test('incomplete blast radius forces at least caution — a strong bundle that would ship does not', async () => {
+  const { computeReleaseConfidence } = await import('../confidence.js');
+  const blastRadius = {
+    computedAt: NOW,
+    repoPath: '/tmp/fake-repo',
+    diffRef: 'HEAD~1',
+    changedFiles: ['src/lib/money.ts'],
+    reachedFiles: ['src/lib/money.ts'],
+    affectedRoutes: [],
+    untestedAffectedRoutes: [],
+    affectedApis: [],
+    globalImpact: false,
+    globalImpactReasons: [],
+  };
+  const complete = computeReleaseConfidence(
+    buildConfidenceInputFromQulib({
+      analyze: makeAnalyzeResult(),
+      maturity: makeMaturity(95),
+      blastRadius,
+      subject: baseSubject,
+    })
+  );
+  assert.equal(complete.verdict, 'ship', 'control: the complete bundle ships');
+
+  const truncatedInput = buildConfidenceInputFromQulib({
+    analyze: makeAnalyzeResult(),
+    maturity: makeMaturity(95),
+    blastRadius: { ...blastRadius, truncated: true, omittedCount: 2 },
+    subject: baseSubject,
+  });
+  assert.ok((truncatedInput.incompleteInputs ?? []).some((n) => /blast radius/i.test(n)));
+  const rc = computeReleaseConfidence(truncatedInput);
+  assert.equal(rc.verdict, 'caution');
+  assert.ok(rc.honestyNotes.some((n) => /incomplete/i.test(n) && /ship/i.test(n)), JSON.stringify(rc.honestyNotes));
+});
+
+test('incomplete blast radius caps the verdict even with no analyze or maturity collector', async () => {
+  const { computeReleaseConfidence } = await import('../confidence.js');
+  const input = buildConfidenceInputFromQulib({
+    apiCoverage: makeApiCoverage('applicable'),
+    blastRadius: {
+      computedAt: NOW,
+      repoPath: '/tmp/fake-repo',
+      diffRef: 'HEAD~1',
+      changedFiles: [],
+      reachedFiles: [],
+      affectedRoutes: [],
+      untestedAffectedRoutes: [],
+      affectedApis: [],
+      globalImpact: false,
+      globalImpactReasons: [],
+      truncated: true,
+    },
+    subject: baseSubject,
+  });
+  assert.notEqual(computeReleaseConfidence(input).verdict, 'ship');
+});

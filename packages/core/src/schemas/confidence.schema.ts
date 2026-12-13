@@ -137,6 +137,12 @@ export const ConfidenceInputSchema = z.object({
   subject: ConfidenceSubjectSchema,
   evidence: z.array(EvidenceItemSchema),
   policy: ConfidencePolicySchema.optional(),
+  /**
+   * Optional (additive): disclosures of collector inputs known to be incomplete or truncated
+   * (e.g. a PR blast radius whose scan skipped files). Any entry caps the verdict at 'caution'
+   * — it never upgrades a worse verdict — and each entry is echoed into honestyNotes.
+   */
+  incompleteInputs: z.array(z.string().max(500)).max(20).optional(),
 });
 export type ConfidenceInput = z.infer<typeof ConfidenceInputSchema>;
 

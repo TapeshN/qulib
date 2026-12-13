@@ -308,6 +308,13 @@ export function computeReleaseConfidence(input: ConfidenceInput): ReleaseConfide
     }
   }
 
+  // Fail closed on incomplete inputs: a disclosed incomplete/truncated collector input caps
+  // the verdict at caution. Never upgrades a worse verdict.
+  const incompleteInputs = input.incompleteInputs ?? [];
+  if (verdict === 'ship' && incompleteInputs.length > 0) {
+    verdict = 'caution';
+  }
+
   // Level / label from shared ladder.
   const { level, label } = scoreLevel(confidenceScore ?? 0);
 
@@ -325,6 +332,9 @@ export function computeReleaseConfidence(input: ConfidenceInput): ReleaseConfide
     honestyNotes.push(
       buildCoverageSummaryNote(applicable.length, MODEL_SOURCES.length, weightSum, modelWeightSum)
     );
+  }
+  for (const note of incompleteInputs) {
+    honestyNotes.push(`Incomplete input: ${note} Verdict cannot be ship.`);
   }
   for (const source of unsatisfiedRequired) {
     honestyNotes.push(

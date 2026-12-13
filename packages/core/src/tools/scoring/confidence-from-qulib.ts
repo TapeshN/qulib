@@ -388,9 +388,12 @@ export function buildConfidenceInputFromQulib(args: {
     policy = ConfidencePolicySchema.parse({ ...(args.policy ?? {}), requiredSources: [...required] });
   }
 
+  const blastNote = incompleteBlastRadiusNote(args.blastRadius);
   return {
     subject: args.subject,
     evidence: items.map((item) => attachEvidenceReceipt(item, args.receiptSubject ?? args.subject)),
     policy,
+    // An incomplete/truncated blast radius forces at least 'caution' (never 'ship').
+    ...(blastNote ? { incompleteInputs: [blastNote] } : {}),
   };
 }

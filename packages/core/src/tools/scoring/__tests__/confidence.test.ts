@@ -356,3 +356,24 @@ test('requiredSources: a present, applicable required source still permits ship'
   const rc = computeReleaseConfidence(baseInput(items, { requiredSources: ['ci-results'] }));
   assert.equal(rc.verdict, 'ship');
 });
+
+// ---------------------------------------------------------------------------
+// Incomplete inputs cap the verdict at caution
+// ---------------------------------------------------------------------------
+
+test('incompleteInputs: a disclosed incomplete input downgrades ship to caution', () => {
+  const items = [makeItem('live-app-quality', 95, 0.5), makeItem('test-automation', 95, 0.5)];
+  assert.equal(computeReleaseConfidence(baseInput(items)).verdict, 'ship', 'control');
+  const rc = computeReleaseConfidence({
+    ...baseInput(items),
+    incompleteInputs: ['PR blast radius (HEAD~1) INCOMPLETE — 3 source file(s) skipped.'],
+  });
+  assert.equal(rc.verdict, 'caution');
+  assert.ok(rc.honestyNotes.some((n) => /INCOMPLETE/.test(n)));
+});
+
+test('incompleteInputs never upgrades a worse verdict', () => {
+  const items = [makeItem('live-app-quality', 10, 1)];
+  const rc = computeReleaseConfidence({ ...baseInput(items), incompleteInputs: ['x incomplete'] });
+  assert.equal(rc.verdict, 'hold');
+});
