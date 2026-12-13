@@ -53,6 +53,23 @@ export const RouteSemanticSnapshotSchema = z.object({
   elements: z.array(SemanticElementNodeSchema),
 });
 
+export const RouteUiSignalsSchema = z.object({
+  fileAccepts: z.array(z.string()).default([]),
+  canvasCount: z.number().int().min(0).default(0),
+  imgCount: z.number().int().min(0).default(0),
+  hasThumbnails: z.boolean().default(false),
+  hasZoomControls: z.boolean().default(false),
+  hasAnnotationTools: z.boolean().default(false),
+  hasStampModal: z.boolean().default(false),
+  hasSearchInput: z.boolean().default(false),
+  hasSortControl: z.boolean().default(false),
+  hasFilterDrawer: z.boolean().default(false),
+  mediaStreamsDetected: z.boolean().default(false),
+  hasDownloadAll: z.boolean().default(false),
+  apiEndpoints: z.array(z.string()).default([]),
+  roleHints: z.array(z.string()).default([]),
+});
+
 export const RouteSchema = z.object({
   path: z.string(),
   pageTitle: z.string(),
@@ -75,6 +92,8 @@ export const RouteSchema = z.object({
   noOpControls: z.array(NoOpControlSchema).optional(),
   /** Optional: bounded accessibility-tree semantic element fingerprints for drift attribution. */
   semanticElements: z.array(SemanticElementNodeSchema).optional(),
+  /** Optional: structured UI-archetype, same-origin XHR/fetch API, and role signals captured from the live DOM. */
+  uiSignals: RouteUiSignalsSchema.optional(),
 });
 
 export const RouteInventorySchema = z.object({
@@ -91,5 +110,6 @@ export type LayoutViolation = z.infer<typeof LayoutViolationSchema>;
 export type NoOpControl = z.infer<typeof NoOpControlSchema>;
 export type SemanticElementNode = z.infer<typeof SemanticElementNodeSchema>;
 export type RouteSemanticSnapshot = z.infer<typeof RouteSemanticSnapshotSchema>;
+export type RouteUiSignals = z.infer<typeof RouteUiSignalsSchema>;
 export type RouteInventory = z.infer<typeof RouteInventorySchema>;
 export type Route = z.infer<typeof RouteSchema>;

@@ -1,0 +1,95 @@
+export {
+  ALL_SPEC_LAYERS,
+  layerToDirectory,
+  slugifyIdentifier,
+  inferLayerFromPathAndTags,
+  normalizeStepToTemplate,
+  tokenizeSemanticText,
+  computeJaccardSimilarity,
+  applyDomainGlossary,
+  stripInlineSelectors,
+  hasRawSelectorOrUrl,
+  extractPriorityTag,
+  extractSliceTag,
+  extractTraceabilityTag,
+  parseFeatureDocument,
+  formatTraceabilityTag,
+  calibrateFeatureHeaderTags,
+  calibrateScenarioTags,
+  matchCanonicalStanza,
+  serializeFeatureDocument,
+  type FeatureDocument,
+  type GherkinKeyword,
+  type ParsedGherkinStep,
+  type ParsedGherkinScenario,
+  type ParsedFeatureDocument,
+  type CalibrateTagsOptions,
+} from './gherkin-utils.js';
+export {
+  UI_ARCHETYPE_IDS,
+  routeInventoryToUiSnapshots,
+  detectUiArchetypesAndPitfalls,
+  type UiArchetypeId,
+  type CrawledUiSnapshot,
+  type ArchetypeRecommendedScenario,
+  type DetectedUiArchetype,
+  type UiArchetypeDetectionResult,
+} from './ui-archetypes.js';
+export {
+  architectProductSuiteTopology,
+  buildStarterStepsForLayer,
+  type ArchitectTopologyInput,
+  type PlannedFeatureFile,
+  type SuiteTopologyArchitecture,
+} from './topology.js';
+export {
+  inferTargetLayerFromText,
+  routeAndNormalizeScenario,
+  measureSuiteStepMetrics,
+  consolidateFeatureSuite,
+  suggestCompanionLayers,
+  type RawScenarioInput,
+  type RouteScenarioInput,
+  type RouteDecision,
+  type RouteScenarioResult,
+  type ConsolidateSuiteInput,
+  type SuiteStepMetrics,
+  type ConsolidateSuiteResult,
+  type CompanionLayerSuggestion,
+  type SuggestCompanionLayersInput,
+} from './router.js';
+export {
+  benchmarkAndRefineSuite,
+  type BenchmarkAndRefineSuiteInput,
+  type BenchmarkSnapshotMetrics,
+  type BenchmarkGatesResult,
+  type BenchmarkAndRefineSuiteResult,
+} from './benchmark-suite.js';
+export {
+  evolveSuiteFromTicketOrBug,
+  type TicketDiffEvolutionEvent,
+  type VerifiedBugEvolutionEvent,
+  type SuiteEvolutionEvent,
+  type EvolveSuiteInput,
+  type PriorityPromotion,
+  type EvolveSuiteResult,
+} from './tag-evolution.js';
+export {
+  compileCypressCapabilityProfile,
+  type CypressCapabilityProfile,
+  type CompileCypressCapabilityProfileOptions,
+} from './cypress-capabilities.js';
+export {
+  discoverAuthenticatedSuite,
+  type DiscoverAuthenticatedSuiteInput,
+  type DiscoverAuthenticatedSuiteResult,
+} from './discover-suite.js';
+export {
+  compileExecutableSpecBundle,
+  type ExecutableTargetRunner,
+  type CompiledExecutableFileKind,
+  type CompiledExecutableFile,
+  type CompiledBundleViolation,
+  type CompileExecutableSpecBundleInput,
+  type CompileExecutableSpecBundleResult,
+} from './compile-executable.js';

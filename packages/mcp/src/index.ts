@@ -52,9 +52,37 @@ import {
   parseAllowedFilesystemRootsEnv,
   parseAllowedReportRootsEnv,
   assertHttpUrl,
+  QulibProductManifestSchema,
+  SpecLayerSchema,
+  PriorityLevelSchema,
+  inferProductManifestFromRepo,
+  compileStandardsCapsule,
+  validateArtifactAgainstStandards,
+  ARTIFACT_KINDS,
+  architectProductSuiteTopology,
+  compileCypressCapabilityProfile,
+  compileExecutableSpecBundle,
+  detectUiArchetypesAndPitfalls,
+  discoverAuthenticatedSuite,
+  routeAndNormalizeScenario,
+  consolidateFeatureSuite,
+  benchmarkAndRefineSuite,
+  evolveSuiteFromTicketOrBug,
+  evaluatePostRunVerdict,
+  verifyRedToGreenRemediation,
+  CorrectionCategorySchema,
+  CorrectionSeveritySchema,
+  CorrectionRecordSchema,
+  AppendCorrectionInputSchema,
+  appendCorrectionRecord,
+  readCorrectionLedger,
+  MIN_MAX_CORRECTIONS_BYTES,
+  TurnTypeSchema,
+  compileEvolvableTurnPrompt,
 } from '@qulib/core';
 import type {
   AnalyzeDiffResult,
+  AuthConfig,
   BlastRadiusResult,
   HarnessConfig,
   AnalyzeProgressSink,
@@ -65,6 +93,7 @@ import { z } from 'zod';
 import { buildAnalyzeAppMcpPayload } from './analyze-app-mcp-payload.js';
 import { resolveJourneyScenarios } from './journey-input.js';
 import { log } from './logger.js';
+import { intersectFormLoginAuthOrigins } from './auth-origins.js';
 import { safeErrorDetail, toolError } from './tool-error.js';
 import { computeLlmCostUnits, getJudgeRateLimiter, sessionKey } from './rate-limit.js';
 import {
@@ -136,9 +165,15 @@ export const FormLoginMcpAuthSchema = z.object({
     .max(512)
     .optional()
     .describe('Optional non-secret username override when not present in the credentials handle file.'),
-  usernameSelector: z.string().max(512),
-  passwordSelector: z.string().max(512),
-  submitSelector: z.string().max(512),
+  usernameSelector: z.string().max(512).optional(),
+  passwordSelector: z.string().max(512).optional(),
+  submitSelector: z.string().max(512).optional(),
+  allowInitialIdpRedirect: z
+    .boolean()
+    .optional()
+    .describe(
+      'Optional marker that the login starts with an SSO/OIDC/B2C redirect. It approves no origin and never widens allowedAuthOrigins: the IdP origin must be passed in allowedAuthOrigins, be in host QULIB_MCP_ALLOWED_AUTH_ORIGINS, and be bound in the credential handle. A redirect, frame, or popup to any other origin is refused before credentials are entered.'
+    ),
   successUrlContains: z.string().max(512).optional(),
 });
 
@@ -509,29 +544,16 @@ export async function handleAnalyzeApp(
     let verifiedAuthOrigins: string[] | undefined;
 
     if (input.auth?.type === 'form-login') {
-      const loginOrigin = assertHttpUrl(input.auth.loginUrl, 'auth.loginUrl').origin;
-      if (loginOrigin !== targetOrigin && !hostAllowedAuthOrigins.has(loginOrigin)) {
-        return toolError(
-          'QULIB_POLICY_VIOLATION',
-          `Cross-origin auth.loginUrl "${loginOrigin}" is not permitted by host QULIB_MCP_ALLOWED_AUTH_ORIGINS.`,
-          undefined
-        );
+      const hostChecked = intersectFormLoginAuthOrigins({
+        targetOrigin,
+        loginUrl: input.auth.loginUrl,
+        requested: input.auth.allowedAuthOrigins,
+        hostAllowed: hostAllowedAuthOrigins,
+      });
+      if (!hostChecked.ok) {
+        return toolError('QULIB_POLICY_VIOLATION', hostChecked.message, undefined);
       }
-      if (input.auth.allowedAuthOrigins && input.auth.allowedAuthOrigins.length > 0) {
-        const subset: string[] = [];
-        for (const rawOrigin of input.auth.allowedAuthOrigins) {
-          const orig = assertHttpUrl(rawOrigin, 'auth.allowedAuthOrigins').origin;
-          if (orig !== targetOrigin && !hostAllowedAuthOrigins.has(orig)) {
-            return toolError(
-              'QULIB_POLICY_VIOLATION',
-              `Requested auth origin "${orig}" is not in host-owned QULIB_MCP_ALLOWED_AUTH_ORIGINS; untrusted MCP input cannot expand approved credential origins.`,
-              undefined
-            );
-          }
-          subset.push(orig);
-        }
-        verifiedAuthOrigins = [...new Set(subset)];
-      }
+      verifiedAuthOrigins = hostChecked.origins;
     } else if (input.auth?.type === 'storage-state') {
       if (input.auth.allowedOrigins && input.auth.allowedOrigins.length > 0) {
         const subset: string[] = [];
@@ -613,15 +635,23 @@ export async function handleAnalyzeApp(
       | { username: string; password: string; allowedOrigins: string[] }
       | undefined;
     if (input.auth?.type === 'form-login') {
-      const loginOrigin = assertHttpUrl(input.auth.loginUrl, 'auth.loginUrl').origin;
+      // Origin binding is decided by intersectFormLoginAuthOrigins below (target, login and
+      // requested origins must all be bound), so every refusal is one typed policy error.
       resolvedFormCredentials = await resolveMcpCredentialsHandle(input.auth.credentialsHandle, {
         credentialsDir: defaultMcpCredentialsRoot(),
         usernameOverride: input.auth.username,
-        expectedOrigins: [...new Set([targetOrigin, loginOrigin, ...(verifiedAuthOrigins ?? [])])],
       });
-      // Restrict form-login auth origins strictly to the handle's immutable binding
-      const handleBound = new Set(resolvedFormCredentials.allowedOrigins);
-      verifiedAuthOrigins = (verifiedAuthOrigins ?? [loginOrigin]).filter((o) => handleBound.has(o));
+      const bound = intersectFormLoginAuthOrigins({
+        targetOrigin,
+        loginUrl: input.auth.loginUrl,
+        requested: input.auth.allowedAuthOrigins,
+        hostAllowed: hostAllowedAuthOrigins,
+        handleBound: new Set(resolvedFormCredentials.allowedOrigins),
+      });
+      if (!bound.ok) {
+        return toolError('QULIB_POLICY_VIOLATION', bound.message, undefined);
+      }
+      verifiedAuthOrigins = bound.origins;
     }
 
     const authConfig =
@@ -634,10 +664,15 @@ export async function handleAnalyzeApp(
               username: resolvedFormCredentials!.username,
               password: resolvedFormCredentials!.password,
             },
+            ...(input.auth.allowInitialIdpRedirect === true &&
+            verifiedAuthOrigins &&
+            verifiedAuthOrigins.length > 0
+              ? { allowInitialIdpRedirect: true }
+              : {}),
             selectors: {
-              username: input.auth.usernameSelector,
-              password: input.auth.passwordSelector,
-              submit: input.auth.submitSelector,
+              ...(input.auth.usernameSelector ? { username: input.auth.usernameSelector } : {}),
+              ...(input.auth.passwordSelector ? { password: input.auth.passwordSelector } : {}),
+              ...(input.auth.submitSelector ? { submit: input.auth.submitSelector } : {}),
             },
             successIndicator,
           }
@@ -699,7 +734,11 @@ export async function handleAnalyzeApp(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('Credential handle origin mismatch')) {
+    if (
+      msg.includes('Credential handle origin mismatch') ||
+      msg.includes('Refusing credential') ||
+      msg.includes('Security violation:')
+    ) {
       return toolError('QULIB_POLICY_VIOLATION', msg, undefined);
     }
     if (
@@ -1971,6 +2010,1114 @@ mcpServer.registerTool(
     inputSchema: ValidateSpecInputSchema,
   },
   handleValidateSpec
+);
+
+// ---------------------------------------------------------------------------
+// Product & FE/BE Engineering Standards Manifest tools (0.16 — local OSS, deterministic, zero-LLM)
+// ---------------------------------------------------------------------------
+
+export const InferProductManifestInputSchema = z.object({
+  repoPath: z
+    .string()
+    .min(1)
+    .describe('Absolute path to the repository on the MCP host filesystem'),
+  productName: z
+    .string()
+    .min(1)
+    .max(160)
+    .optional()
+    .describe('Optional override for the inferred product name'),
+  stagingUrl: CredentialFreeHttpUrlSchema.optional().describe(
+    'Optional credential-free staging HTTP(S) URL to include in manifest environments'
+  ),
+  productionUrl: CredentialFreeHttpUrlSchema.optional().describe(
+    'Optional credential-free production HTTP(S) URL to include in manifest environments'
+  ),
+});
+
+const INFER_PRODUCT_MANIFEST_DESCRIPTION =
+  'Deterministically infer a secret-free Qulib Product & FE/BE Engineering Standards Manifest (qulib.manifest.json) from a local repository. Reuses repo scanning, framework detection, API surface discovery, CI probes, and sanitized AGENTS.md/CLAUDE.md/CONTRIBUTING.md rules. Zero LLM calls, zero network egress, read-only.';
+
+export async function handleInferProductManifest(
+  input: z.infer<typeof InferProductManifestInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const absRepoPath = validateAbsoluteRepoPath(input.repoPath);
+    if (input.stagingUrl) {
+      assertCredentialFreeCliUrl(input.stagingUrl, 'stagingUrl');
+    }
+    if (input.productionUrl) {
+      assertCredentialFreeCliUrl(input.productionUrl, 'productionUrl');
+    }
+    log.info(`qulib_infer_product_manifest repoPath=${absRepoPath}`);
+    const manifest = await inferProductManifestFromRepo({
+      repoPath: absRepoPath,
+      ...(input.productName ? { productName: input.productName } : {}),
+      ...(input.stagingUrl ? { stagingUrl: input.stagingUrl } : {}),
+      ...(input.productionUrl ? { productionUrl: input.productionUrl } : {}),
+    });
+    log.info(
+      `qulib_infer_product_manifest done product=${manifest.product.name} runner=${manifest.standards.fe.runner}`
+    );
+    return {
+      content: [{ type: 'text', text: JSON.stringify(manifest, null, 2) }],
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      msg.includes('repoPath must') ||
+      msg.includes('QULIB_MCP_ALLOWED_ROOTS') ||
+      msg.includes('Security policy:') ||
+      msg.includes('Security violation:') ||
+      msg.includes('does not exist') ||
+      msg.includes('is not a directory') ||
+      err instanceof z.ZodError
+    ) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_infer_product_manifest failed: ${msg}`);
+    return toolError('QULIB_MANIFEST_INFER_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_infer_product_manifest',
+  {
+    description: INFER_PRODUCT_MANIFEST_DESCRIPTION,
+    inputSchema: InferProductManifestInputSchema,
+  },
+  handleInferProductManifest
+);
+
+export const CompileStandardsCapsuleInputSchema = z.object({
+  manifest: QulibProductManifestSchema.describe(
+    'Validated secret-free QulibProductManifest object (schemaVersion: "1.0")'
+  ),
+  maxBytes: z
+    .number()
+    .int()
+    .min(256)
+    .max(16384)
+    .optional()
+    .describe('Maximum UTF-8 byte length for the compiled Markdown capsule (default 4096, range 256–16384)'),
+});
+
+const COMPILE_STANDARDS_CAPSULE_DESCRIPTION =
+  'Deterministically compile a secret-free QulibProductManifest into a compact <=4 KB Markdown Standards Capsule ({ markdown, byteLength, sha256 }) ready for injection into local or frontier coding/triage workers. Zero LLM calls, zero network egress.';
+
+export async function handleCompileStandardsCapsule(
+  input: z.infer<typeof CompileStandardsCapsuleInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsedInput = CompileStandardsCapsuleInputSchema.parse(input);
+    const result = compileStandardsCapsule(parsedInput.manifest, {
+      ...(parsedInput.maxBytes !== undefined ? { maxBytes: parsedInput.maxBytes } : {}),
+    });
+    log.info(
+      `qulib_compile_standards_capsule done product=${parsedInput.manifest.product.name} byteLength=${result.byteLength}`
+    );
+    return {
+      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof z.ZodError || msg.includes('maxBytes') || msg.includes('Secret-free')) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_compile_standards_capsule failed: ${msg}`);
+    return toolError('QULIB_STANDARDS_CAPSULE_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_compile_standards_capsule',
+  {
+    description: COMPILE_STANDARDS_CAPSULE_DESCRIPTION,
+    inputSchema: CompileStandardsCapsuleInputSchema,
+  },
+  handleCompileStandardsCapsule
+);
+
+export const ValidateStandardsConformanceInputSchema = z.object({
+  manifest: QulibProductManifestSchema.describe(
+    'Validated secret-free QulibProductManifest object (schemaVersion: "1.0")'
+  ),
+  artifact: z
+    .object({
+      kind: z
+        .enum(ARTIFACT_KINDS)
+        .describe('Artifact kind to validate (gherkin_feature | test_code | code_patch | commit_message | branch_name | bug_ticket)'),
+      content: z
+        .string()
+        .max(262144)
+        .describe('Artifact text content to lint deterministically (max 256 KiB)'),
+      fileName: z
+        .string()
+        .max(260)
+        .optional()
+        .describe('Optional artifact filename used for context-aware checks (e.g. checkout.spec.ts)'),
+    })
+    .strict(),
+});
+
+const VALIDATE_STANDARDS_CONFORMANCE_DESCRIPTION =
+  'Deterministically lint an artifact (gherkin_feature, test_code, code_patch, commit_message, branch_name, or bug_ticket) against a QulibProductManifest. Flags raw selectors or hardcoded URLs in specs, hardcoded numeric waits, secret leaks, commit/branch naming mismatches, and ticket/diff policy violations. Zero LLM calls, zero network egress.';
+
+export async function handleValidateStandardsConformance(
+  input: z.infer<typeof ValidateStandardsConformanceInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsedInput = ValidateStandardsConformanceInputSchema.parse(input);
+    const result = validateArtifactAgainstStandards(parsedInput.manifest, parsedInput.artifact);
+    log.info(
+      `qulib_validate_standards_conformance done kind=${parsedInput.artifact.kind} ok=${result.ok} violations=${result.violations.length}`
+    );
+    return {
+      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof z.ZodError || msg.includes('Secret-free')) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_validate_standards_conformance failed: ${msg}`);
+    return toolError('QULIB_STANDARDS_VALIDATE_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_validate_standards_conformance',
+  {
+    description: VALIDATE_STANDARDS_CONFORMANCE_DESCRIPTION,
+    inputSchema: ValidateStandardsConformanceInputSchema,
+  },
+  handleValidateStandardsConformance
+);
+
+// ---------------------------------------------------------------------------
+// E2E Automation Architecture, Archetypes, Benchmark, Evolution, Judge & Learning tools (0.16)
+// ---------------------------------------------------------------------------
+
+const FeatureDocumentMcpSchema = z
+  .object({
+    path: z.string().min(1).max(260).describe('Relative feature path (e.g. FE/documents/upload.feature)'),
+    content: z.string().max(262144).describe('Gherkin feature file content (max 256 KiB)'),
+  })
+  .strict();
+
+const CrawledUiSnapshotMcpSchema = z
+  .object({
+    path: z.string().min(1).max(512),
+    title: z.string().max(512).optional(),
+    bodyText: z.string().max(16384).optional(),
+    htmlSnippet: z.string().max(16384).optional(),
+    buttons: z.array(z.string().max(200)).max(100).optional(),
+    inputs: z.array(z.string().max(200)).max(100).optional(),
+    fileAccepts: z.array(z.string().max(200)).max(32).optional(),
+    canvasCount: z.number().int().min(0).max(100).optional(),
+    imgCount: z.number().int().min(0).max(500).optional(),
+    hasThumbnails: z.boolean().optional(),
+    hasZoomControls: z.boolean().optional(),
+    hasAnnotationTools: z.boolean().optional(),
+    hasStampModal: z.boolean().optional(),
+    hasSearchInput: z.boolean().optional(),
+    hasSortControl: z.boolean().optional(),
+    hasFilterDrawer: z.boolean().optional(),
+    mediaStreamsDetected: z.boolean().optional(),
+    hasDownloadAll: z.boolean().optional(),
+    apiEndpoints: z.array(z.string().max(300)).max(100).optional(),
+  })
+  .strict();
+
+export const ArchitectSuiteTopologyInputSchema = z.object({
+  manifest: QulibProductManifestSchema.describe(
+    'Validated secret-free QulibProductManifest (kept in private .qulib/ or ~/.qulib/ storage, not public repos)'
+  ),
+  repoPath: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Optional absolute repository path on the MCP host to scan routes & API surface'),
+  crawledSnapshots: z
+    .array(CrawledUiSnapshotMcpSchema)
+    .max(50)
+    .optional()
+    .describe('Optional crawled UI snapshots for automatic archetype-aware topology expansion'),
+});
+
+export async function handleArchitectSuiteTopology(
+  input: z.infer<typeof ArchitectSuiteTopologyInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsed = ArchitectSuiteTopologyInputSchema.parse(input);
+    let repoScan;
+    let apiSurface;
+    if (parsed.repoPath) {
+      const absRepo = validateAbsoluteRepoPath(parsed.repoPath);
+      repoScan = await scanRepo(absRepo);
+      apiSurface = await discoverApiSurfaceWithRepo(absRepo, repoScan, { enableTier3: false });
+    }
+    const crawledArchetypes = parsed.crawledSnapshots
+      ? detectUiArchetypesAndPitfalls(parsed.crawledSnapshots).detected
+      : undefined;
+
+    const result = architectProductSuiteTopology({
+      manifest: parsed.manifest,
+      repoScan,
+      apiSurface,
+      crawledArchetypes,
+    });
+    log.info(
+      `qulib_architect_suite_topology done product=${result.productName} layers=${result.activeLayers.join(',')}`
+    );
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      err instanceof z.ZodError ||
+      msg.includes('repoPath must') ||
+      msg.includes('QULIB_MCP_ALLOWED_ROOTS') ||
+      msg.includes('Security violation:')
+    ) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_architect_suite_topology failed: ${msg}`);
+    return toolError('QULIB_SUITE_ARCHITECT_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_architect_suite_topology',
+  {
+    description:
+      'Deterministically design the exact QA suite directory & feature-file hierarchy (FE/, BE/, MIDDLEWARE/, ETL/, WEBHOOKS/, JOBS/, MOBILE/, DB/, INTEGRATIONS/) emitting only layers the product needs, plus canonical starter stanzas and persona DataTables. Zero LLM calls, zero network egress.',
+    inputSchema: ArchitectSuiteTopologyInputSchema,
+  },
+  handleArchitectSuiteTopology
+);
+
+export const DetectUiArchetypesInputSchema = z.object({
+  snapshots: z
+    .array(CrawledUiSnapshotMcpSchema)
+    .min(1)
+    .max(50)
+    .describe('Crawled UI route snapshots to analyze for high-pitfall SaaS UI archetypes'),
+});
+
+export async function handleDetectUiArchetypes(
+  input: z.infer<typeof DetectUiArchetypesInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsed = DetectUiArchetypesInputSchema.parse(input);
+    const result = detectUiArchetypesAndPitfalls(parsed.snapshots);
+    log.info(
+      `qulib_detect_ui_archetypes done snapshots=${result.snapshotsAnalyzed} detected=${result.detected.length}`
+    );
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof z.ZodError) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_detect_ui_archetypes failed: ${msg}`);
+    return toolError('QULIB_ARCHETYPES_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_detect_ui_archetypes',
+  {
+    description:
+      'Detect high-pitfall UI archetypes (multi-format file upload & conversion ETL, document viewport renderer, canvas annotation & stamping, search/sort/filter lists, WebRTC pre-join & post-session portals) from crawled UI snapshots and emit pitfall-aware FE/BE/ETL Gherkin scenarios. Zero LLM calls.',
+    inputSchema: DetectUiArchetypesInputSchema,
+  },
+  handleDetectUiArchetypes
+);
+
+export const RouteOrConsolidateScenarioInputSchema = z.object({
+  mode: z
+    .enum(['route', 'consolidate'])
+    .describe('"route" normalizes & anti-duplicates one scenario against existingFeatures; "consolidate" refines the entire feature suite.'),
+  manifest: QulibProductManifestSchema,
+  existingFeatures: z.array(FeatureDocumentMcpSchema).max(200),
+  rawInput: z
+    .object({
+      title: z.string().max(240).optional(),
+      description: z.string().max(4000).optional(),
+      gherkin: z.string().max(65536).optional(),
+      steps: z.array(z.string().max(400)).max(50).optional(),
+      layerHint: SpecLayerSchema.optional(),
+      domainHint: z.string().max(80).optional(),
+      priorityHint: PriorityLevelSchema.optional(),
+      sliceHint: z.enum(['smoke', 'sanity']).optional(),
+      traceabilityId: z.string().max(80).optional(),
+    })
+    .strict()
+    .optional()
+    .describe('Required when mode="route"'),
+});
+
+export async function handleRouteOrConsolidateScenario(
+  input: z.infer<typeof RouteOrConsolidateScenarioInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsed = RouteOrConsolidateScenarioInputSchema.parse(input);
+    if (parsed.mode === 'route') {
+      if (!parsed.rawInput) {
+        return toolError('QULIB_INPUT_INVALID', 'rawInput is required when mode="route".', undefined);
+      }
+      const res = routeAndNormalizeScenario({
+        rawInput: parsed.rawInput,
+        existingFeatures: parsed.existingFeatures,
+        manifest: parsed.manifest,
+      });
+      log.info(
+        `qulib_route_or_consolidate_scenario mode=route decision=${res.decision} layer=${res.targetLayer}`
+      );
+      return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+    }
+
+    const res = consolidateFeatureSuite({
+      features: parsed.existingFeatures,
+      manifest: parsed.manifest,
+    });
+    log.info(
+      `qulib_route_or_consolidate_scenario mode=consolidate templates=${res.beforeMetrics.uniqueStepTemplates}->${res.afterMetrics.uniqueStepTemplates}`
+    );
+    return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof z.ZodError || msg.includes('Secret-free')) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_route_or_consolidate_scenario failed: ${msg}`);
+    return toolError('QULIB_SUITE_ROUTE_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_route_or_consolidate_scenario',
+  {
+    description:
+      'Route & normalize a candidate scenario against an existing Gherkin suite (already_covered / update_existing_scenario / append_to_existing_feature / create_new_feature) onto canonical stanzas + DataTables + domainGlossary with zero CSS selectors, or consolidate an entire feature suite. Zero LLM calls.',
+    inputSchema: RouteOrConsolidateScenarioInputSchema,
+  },
+  handleRouteOrConsolidateScenario
+);
+
+export const BenchmarkAndRefineSuiteInputSchema = z.object({
+  manifest: QulibProductManifestSchema,
+  existingFeatures: z.array(FeatureDocumentMcpSchema).max(200),
+  repoPath: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Optional absolute repo path on the MCP host for route & API discovery'),
+  crawledSnapshots: z.array(CrawledUiSnapshotMcpSchema).max(50).optional(),
+});
+
+export async function handleBenchmarkAndRefineSuite(
+  input: z.infer<typeof BenchmarkAndRefineSuiteInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsed = BenchmarkAndRefineSuiteInputSchema.parse(input);
+    let repoScan;
+    let apiSurface;
+    if (parsed.repoPath) {
+      const absRepo = validateAbsoluteRepoPath(parsed.repoPath);
+      repoScan = await scanRepo(absRepo);
+      apiSurface = await discoverApiSurfaceWithRepo(absRepo, repoScan, { enableTier3: false });
+    }
+    const result = benchmarkAndRefineSuite({
+      existingFeatures: parsed.existingFeatures,
+      manifest: parsed.manifest,
+      repoScan,
+      apiSurface,
+      crawledSnapshots: parsed.crawledSnapshots,
+    });
+    log.info(
+      `qulib_benchmark_and_refine_suite done passedAllGates=${result.passedAllGates} score=${result.before.suiteMaturityScore}->${result.after.suiteMaturityScore}`
+    );
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      err instanceof z.ZodError ||
+      msg.includes('repoPath must') ||
+      msg.includes('QULIB_MCP_ALLOWED_ROOTS') ||
+      msg.includes('Security violation:')
+    ) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_benchmark_and_refine_suite failed: ${msg}`);
+    return toolError('QULIB_SUITE_BENCHMARK_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_benchmark_and_refine_suite',
+  {
+    description:
+      'Run the deterministic 4-Gate Suite Refinement & Unbuilt-Coverage Benchmark (Gate 1 stanza consolidation, Gate 2 lean tags & @smoke slice cap, Gate 3 unbuilt layer & UI archetype gap expansion, Gate 4 monotonic suiteMaturityScore improvement). Zero LLM calls.',
+    inputSchema: BenchmarkAndRefineSuiteInputSchema,
+  },
+  handleBenchmarkAndRefineSuite
+);
+
+const TicketDiffEventMcpSchema = z
+  .object({
+    kind: z.literal('ticket_diff'),
+    ticketId: z.string().min(1).max(80),
+    changedPaths: z.array(z.string().min(1).max(260)).max(200),
+    changedEndpoints: z.array(z.string().min(1).max(260)).max(100).optional(),
+    title: z.string().max(240).optional(),
+    summary: z.string().max(2000).optional(),
+  })
+  .strict();
+
+const VerifiedBugEventMcpSchema = z
+  .object({
+    kind: z.literal('verified_bug'),
+    bugId: z.string().min(1).max(80),
+    title: z.string().min(1).max(240),
+    summary: z.string().min(1).max(2000),
+    severity: z.enum(['critical', 'high', 'medium', 'low']),
+    layer: SpecLayerSchema.optional(),
+    affectedPath: z.string().max(260).optional(),
+    domain: z.string().max(80).optional(),
+    recurringCount: z.number().int().min(1).max(1000).optional(),
+    scenarioIdHint: z.string().max(120).optional(),
+    isBlankViewportRender: z.boolean().optional(),
+  })
+  .strict();
+
+export const EvolveSuiteTagsInputSchema = z.object({
+  manifest: QulibProductManifestSchema,
+  existingFeatures: z.array(FeatureDocumentMcpSchema).max(200),
+  event: z.discriminatedUnion('kind', [TicketDiffEventMcpSchema, VerifiedBugEventMcpSchema]),
+});
+
+export async function handleEvolveSuiteTags(
+  input: z.infer<typeof EvolveSuiteTagsInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsed = EvolveSuiteTagsInputSchema.parse(input);
+    const result = evolveSuiteFromTicketOrBug({
+      event: parsed.event,
+      existingFeatures: parsed.existingFeatures,
+      manifest: parsed.manifest,
+    });
+    log.info(
+      `qulib_evolve_suite_tags done kind=${result.eventKind} added=${result.addedScenarios.length} smokePromoted=${result.promotedToSmoke.length}`
+    );
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof z.ZodError || msg.includes('Secret-free')) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_evolve_suite_tags failed: ${msg}`);
+    return toolError('QULIB_SUITE_EVOLVE_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_evolve_suite_tags',
+  {
+    description:
+      'Evolve Smoke/Sanity/Regression slices and @p0-@p3 priority tags from a ticket_diff or verified_bug event: selects impacted scenarios into @sanity, composes missing regression guards (including blank-viewport PNG render checks), promotes priority, and rebalances @smoke under smokeMaxScenarios.',
+    inputSchema: EvolveSuiteTagsInputSchema,
+  },
+  handleEvolveSuiteTags
+);
+
+const ViewportCanvasSampleMcpSchema = z
+  .object({
+    selector: z.string().max(200).optional(),
+    role: z.enum(['base_document', 'annotation_overlay', 'thumbnail', 'generic']).optional(),
+    width: z.number().min(0).max(20000),
+    height: z.number().min(0).max(20000),
+    whitePixelRatio: z.number().min(0).max(1),
+    luminanceVariance: z.number().min(0).max(1),
+    uniformPixelRatio: z.number().min(0).max(1).optional(),
+  })
+  .strict();
+
+const ViewportImageSampleMcpSchema = z
+  .object({
+    src: z.string().max(512).optional(),
+    alt: z.string().max(256).optional(),
+    complete: z.boolean(),
+    naturalWidth: z.number().int().min(0).max(50000),
+    naturalHeight: z.number().int().min(0).max(50000),
+    isThumbnail: z.boolean().optional(),
+  })
+  .strict();
+
+const FailedMediaRequestMcpSchema = z
+  .object({
+    url: z.string().max(512),
+    status: z.number().int().min(0).max(599).optional(),
+    failureReason: z.string().max(256).optional(),
+    resourceType: z.string().max(64).optional(),
+  })
+  .strict();
+
+const ViewportMetricsMcpSchema = z
+  .object({
+    url: z.string().max(512).optional(),
+    canvases: z.array(ViewportCanvasSampleMcpSchema).max(50),
+    images: z.array(ViewportImageSampleMcpSchema).max(100).optional(),
+    failedMediaRequests: z.array(FailedMediaRequestMcpSchema).max(50).optional(),
+    hasGreenSuccessToast: z.boolean().optional(),
+    httpStatus: z.number().int().min(0).max(599).optional(),
+  })
+  .strict();
+
+const PostRunObservationMcpSchema = z
+  .object({
+    scenarioId: z.string().min(1).max(120),
+    scenarioTitle: z.string().max(240).optional(),
+    runnerReportedStatus: z.enum(['passed', 'failed', 'timed_out']),
+    httpResponses: z
+      .array(
+        z.object({
+          url: z.string().max(512),
+          status: z.number().int().min(100).max(599),
+          method: z.string().max(16).optional(),
+        })
+      )
+      .max(200)
+      .optional(),
+    consoleErrors: z.array(z.string().max(500)).max(100).optional(),
+    uiToasts: z.array(z.string().max(200)).max(20).optional(),
+    viewportMetrics: ViewportMetricsMcpSchema.optional(),
+    failureMessage: z.string().max(2000).optional(),
+    selectorDriftDetected: z.boolean().optional(),
+    apiErrorCount: z.number().int().min(0).max(1000).optional(),
+  })
+  .strict();
+
+export const EvaluatePostRunJudgeInputSchema = z.object({
+  observation: PostRunObservationMcpSchema.describe(
+    'Post-run scenario observation (or failingRun target when remediatedRun is supplied)'
+  ),
+  remediatedRun: z
+    .object({
+      target: PostRunObservationMcpSchema,
+      siblings: z.array(PostRunObservationMcpSchema).max(50).optional(),
+    })
+    .strict()
+    .optional()
+    .describe('Optional remediated run bundle to prove Red->Green remediation with zero sibling regressions'),
+  failingSiblings: z.array(PostRunObservationMcpSchema).max(50).optional(),
+});
+
+export async function handleEvaluatePostRunJudge(
+  input: z.infer<typeof EvaluatePostRunJudgeInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsed = EvaluatePostRunJudgeInputSchema.parse(input);
+    if (parsed.remediatedRun) {
+      const proof = verifyRedToGreenRemediation({
+        failingRun: {
+          target: parsed.observation,
+          siblings: parsed.failingSiblings,
+        },
+        remediatedRun: parsed.remediatedRun,
+        targetScenarioId: parsed.observation.scenarioId,
+      });
+      log.info(
+        `qulib_evaluate_post_run_judge red-green target=${proof.targetScenarioId} proven=${proof.proven} shipGate=${proof.shipGate}`
+      );
+      return { content: [{ type: 'text', text: JSON.stringify(proof, null, 2) }] };
+    }
+
+    const verdict = evaluatePostRunVerdict(parsed.observation);
+    log.info(
+      `qulib_evaluate_post_run_judge target=${verdict.scenarioId} verdict=${verdict.verdict} shipGate=${verdict.shipGate}`
+    );
+    return { content: [{ type: 'text', text: JSON.stringify(verdict, null, 2) }] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof z.ZodError) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_evaluate_post_run_judge failed: ${msg}`);
+    return toolError('QULIB_JUDGE_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_evaluate_post_run_judge',
+  {
+    description:
+      'Deterministic Post-Run Judge + Blank-Viewport Render Oracle + optional Red->Green Remediation Proof Gate. Catches silent visual render failures (blank base canvas >=99.8% white or luminance variance < epsilon, annotation ink drawn on a blank base, img.naturalWidth === 0, failed blob/CORS media) even when HTTP 200 and green toasts fire.',
+    inputSchema: EvaluatePostRunJudgeInputSchema,
+  },
+  handleEvaluatePostRunJudge
+);
+
+export const RecordCorrectionInputSchema = z.object({
+  category: CorrectionCategorySchema,
+  mistake: z.string().min(1).max(400),
+  correction: z.string().min(1).max(500),
+  ruleDirective: z.string().min(1).max(240),
+  severity: CorrectionSeveritySchema.optional(),
+  productName: z.string().min(1).max(160).optional(),
+  layer: SpecLayerSchema.optional(),
+  archetype: z.string().min(1).max(80).optional(),
+  ledgerPath: z
+    .string()
+    .min(1)
+    .max(512)
+    .optional()
+    .describe(
+      'Optional absolute path to a private local JSONL ledger (default: ~/.qulib/learning/corrections.jsonl; never commit client ledgers to public GitHub). Must be inside ~/.qulib/learning/, or inside QULIB_MCP_ALLOWED_ROOTS when the host configures it; symlinks and files holding anything other than ledger records are refused.'
+    ),
+});
+
+export async function handleRecordCorrection(
+  input: z.infer<typeof RecordCorrectionInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsed = RecordCorrectionInputSchema.parse(input);
+    let resolvedLedger: string | undefined;
+    if (parsed.ledgerPath) {
+      const norm = normalize(parsed.ledgerPath.trim());
+      if (!isAbsolute(norm) || norm.includes('..')) {
+        return toolError(
+          'QULIB_INPUT_INVALID',
+          'ledgerPath must be an absolute path without traversal segments.',
+          undefined
+        );
+      }
+      // Location confinement (default ledger directory, or QULIB_MCP_ALLOWED_ROOTS when set),
+      // symlink refusal and the non-ledger-content check all live in appendCorrectionRecord.
+      resolvedLedger = resolve(norm);
+    }
+
+    const validRecord = AppendCorrectionInputSchema.parse({
+      category: parsed.category,
+      mistake: parsed.mistake,
+      correction: parsed.correction,
+      ruleDirective: parsed.ruleDirective,
+      ...(parsed.severity ? { severity: parsed.severity } : {}),
+      ...(parsed.productName ? { productName: parsed.productName } : {}),
+      ...(parsed.layer ? { layer: parsed.layer } : {}),
+      ...(parsed.archetype ? { archetype: parsed.archetype } : {}),
+    });
+
+    const result = await appendCorrectionRecord(validRecord, {
+      ...(resolvedLedger ? { ledgerPath: resolvedLedger } : {}),
+    });
+    log.info(
+      `qulib_record_correction done id=${result.record.id} occurrences=${result.record.occurrences}`
+    );
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      err instanceof z.ZodError ||
+      msg.includes('Secret-free') ||
+      msg.includes('QULIB_MCP_ALLOWED_ROOTS') ||
+      msg.includes('Security violation:')
+    ) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_record_correction failed: ${msg}`);
+    return toolError('QULIB_LEARN_RECORD_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_record_correction',
+  {
+    description:
+      'Record a secret-free QA mistake and imperative correction directive into a private local JSONL ledger (defaults to ~/.qulib/learning/corrections.jsonl with 0600 permissions; deduplicates matching rules and increments occurrences). Zero LLM calls.',
+    inputSchema: RecordCorrectionInputSchema,
+  },
+  handleRecordCorrection
+);
+
+export const CompileTurnPromptInputSchema = z.object({
+  turnType: TurnTypeSchema,
+  manifest: QulibProductManifestSchema,
+  corrections: z.array(CorrectionRecordSchema).max(200).optional(),
+  ledgerPath: z
+    .string()
+    .min(1)
+    .max(512)
+    .optional()
+    .describe(
+      'Optional absolute path to a private JSONL correction ledger to read when corrections[] is omitted. Must be inside ~/.qulib/learning/, or inside QULIB_MCP_ALLOWED_ROOTS when the host configures it.'
+    ),
+  targetLayer: SpecLayerSchema.optional(),
+  taskContext: z.string().max(8192).optional(),
+  maxCapsuleBytes: z.number().int().min(256).max(16384).optional(),
+  maxCorrectionsBytes: z.number().int().min(MIN_MAX_CORRECTIONS_BYTES).max(4096).optional(),
+});
+
+export async function handleCompileTurnPrompt(
+  input: z.infer<typeof CompileTurnPromptInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsed = CompileTurnPromptInputSchema.parse(input);
+    let corrections = parsed.corrections;
+    if (!corrections && parsed.ledgerPath) {
+      const norm = normalize(parsed.ledgerPath.trim());
+      if (!isAbsolute(norm) || norm.includes('..')) {
+        return toolError(
+          'QULIB_INPUT_INVALID',
+          'ledgerPath must be an absolute path without traversal segments.',
+          undefined
+        );
+      }
+      // readCorrectionLedger confines the path exactly as appendCorrectionRecord does.
+      const resolvedLedger = resolve(norm);
+      corrections = await readCorrectionLedger({
+        ledgerPath: resolvedLedger,
+        productName: parsed.manifest.product.name,
+      });
+    }
+
+    const compiled = compileEvolvableTurnPrompt({
+      turnType: parsed.turnType,
+      manifest: parsed.manifest,
+      corrections: corrections ?? [],
+      ...(parsed.targetLayer ? { targetLayer: parsed.targetLayer } : {}),
+      ...(parsed.taskContext ? { taskContext: parsed.taskContext } : {}),
+      ...(parsed.maxCapsuleBytes !== undefined ? { maxCapsuleBytes: parsed.maxCapsuleBytes } : {}),
+      ...(parsed.maxCorrectionsBytes !== undefined
+        ? { maxCorrectionsBytes: parsed.maxCorrectionsBytes }
+        : {}),
+    });
+    log.info(
+      `qulib_compile_turn_prompt done turn=${compiled.turnType} totalBytes=${compiled.totalByteLength} correctionsIncluded=${compiled.layers.learnedCorrections.includedCount}`
+    );
+    return { content: [{ type: 'text', text: JSON.stringify(compiled, null, 2) }] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      err instanceof z.ZodError ||
+      msg.includes('Secret-free') ||
+      msg.includes('maxBytes') ||
+      msg.includes('maxCorrectionsBytes') ||
+      msg.includes('QULIB_MCP_ALLOWED_ROOTS') ||
+      msg.includes('Security violation:')
+    ) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_compile_turn_prompt failed: ${msg}`);
+    return toolError('QULIB_COMPILE_PROMPT_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_compile_turn_prompt',
+  {
+    description:
+      'Compile a deterministic 3-layer Evolvable Turn Prompt combining Layer 1 (Turn Rubric), Layer 2 (<=4 KB Standards Capsule), and Layer 3 (<=1 KB Top-K Learned Corrections from private mistake memory). Zero LLM calls, zero network egress.',
+    inputSchema: CompileTurnPromptInputSchema,
+  },
+  handleCompileTurnPrompt
+);
+
+export const CompileCypressProfileInputSchema = z.object({
+  manifest: QulibProductManifestSchema.describe('Validated secret-free QulibProductManifest'),
+  crawledSnapshots: z.array(CrawledUiSnapshotMcpSchema).max(50).optional(),
+  enableMediaStreamFlags: z.boolean().optional(),
+});
+
+export async function handleCompileCypressProfile(
+  input: z.infer<typeof CompileCypressProfileInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsed = CompileCypressProfileInputSchema.parse(input);
+    const crawledArchetypes = parsed.crawledSnapshots
+      ? detectUiArchetypesAndPitfalls(parsed.crawledSnapshots).detected
+      : undefined;
+    const profile = compileCypressCapabilityProfile(parsed.manifest, {
+      crawledArchetypes,
+      enableMediaStreamFlags: parsed.enableMediaStreamFlags,
+    });
+    log.info(
+      `qulib_compile_cypress_profile done runner=${profile.runner} cyOrigin=${profile.sessionAndOrigin.requiresCyOrigin}`
+    );
+    return { content: [{ type: 'text', text: JSON.stringify(profile, null, 2) }] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof z.ZodError || msg.includes('Secret-free')) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_compile_cypress_profile failed: ${msg}`);
+    return toolError('QULIB_CYPRESS_PROFILE_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_compile_cypress_profile',
+  {
+    description:
+      'Compile a Principal-QE Cypress Capability Profile tailored to a QulibProductManifest (cy.session + cy.origin OIDC/B2C, cy.intercept + cy.wait("@alias") contract & 503/delay stubbing, cy.request/cy.task seeding, selector priority + POM, cy.selectFile + cy.readFile magic bytes, dual-canvas getImageData, cy.clock/cy.tick, and before:browser:launch fake-media args). Zero LLM calls.',
+    inputSchema: CompileCypressProfileInputSchema,
+  },
+  handleCompileCypressProfile
+);
+
+export const DiscoverSuiteInputSchema = z.object({
+  url: CredentialFreeHttpUrlSchema.describe('Target HTTP(S) URL to crawl (credential-free)'),
+  manifest: QulibProductManifestSchema.optional().describe(
+    'Optional validated QulibProductManifest (inferred from repoPath or defaulted when omitted)'
+  ),
+  existingFeatures: z
+    .array(FeatureDocumentMcpSchema)
+    .max(200)
+    .optional()
+    .describe('Optional existing .feature documents to refine and deduplicate against'),
+  auth: z
+    .discriminatedUnion('type', [FormLoginMcpAuthSchema, StorageStateMcpAuthSchema])
+    .optional()
+    .describe(
+      'Optional MCP-safe authentication (storage-state session handle under ~/.qulib/sessions, or form-login credentialsHandle when host QULIB_MCP_ALLOW_FORM_LOGIN=1).'
+    ),
+  repoPath: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Optional absolute repository path on the MCP host for route & API discovery'),
+  maxPages: z.number().int().min(1).max(50).optional(),
+  timeoutMs: z.number().int().positive().max(120000).optional(),
+  enableFakeMediaStream: z
+    .boolean()
+    .optional()
+    .describe(
+      'When true, enables headless fake camera/microphone Chromium flags so WebRTC pre-join lobbies crawl cleanly.'
+    ),
+});
+
+export async function handleDiscoverSuite(
+  input: z.infer<typeof DiscoverSuiteInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsed = DiscoverSuiteInputSchema.parse(input);
+
+    if (
+      parsed.auth?.type === 'form-login' &&
+      process.env.QULIB_MCP_ALLOW_FORM_LOGIN !== '1' &&
+      process.env.QULIB_MCP_ALLOW_MUTATIONS !== '1' &&
+      process.env.QULIB_MCP_ALLOW_NON_READONLY !== '1'
+    ) {
+      return toolError(
+        'QULIB_POLICY_VIOLATION',
+        'MCP form-login performs an unsafe credential POST and is disabled by default in read-only mode. Use pre-captured storage-state auth (`qulib auth init`) or set host QULIB_MCP_ALLOW_FORM_LOGIN=1 (or QULIB_MCP_ALLOW_MUTATIONS=1).',
+        undefined
+      );
+    }
+
+    try {
+      assertCredentialFreeCliUrl(parsed.url, 'url');
+      if (parsed.auth?.type === 'form-login') {
+        assertCredentialFreeCliUrl(parsed.auth.loginUrl, 'auth.loginUrl');
+      }
+    } catch (err) {
+      return toolError(
+        'QULIB_INPUT_INVALID',
+        err instanceof Error ? err.message : 'Credential-bearing URL is not permitted.',
+        undefined
+      );
+    }
+
+    const targetOrigin = assertHttpUrl(parsed.url, 'url').origin;
+    const hostAllowedAuthOrigins = parseHostAllowedAuthOriginsEnv();
+    let verifiedAuthOrigins: string[] | undefined;
+
+    if (parsed.auth?.type === 'form-login') {
+      const hostChecked = intersectFormLoginAuthOrigins({
+        targetOrigin,
+        loginUrl: parsed.auth.loginUrl,
+        requested: parsed.auth.allowedAuthOrigins,
+        hostAllowed: hostAllowedAuthOrigins,
+      });
+      if (!hostChecked.ok) {
+        return toolError('QULIB_POLICY_VIOLATION', hostChecked.message, undefined);
+      }
+      verifiedAuthOrigins = hostChecked.origins;
+    } else if (parsed.auth?.type === 'storage-state') {
+      if (parsed.auth.allowedOrigins && parsed.auth.allowedOrigins.length > 0) {
+        const subset: string[] = [];
+        for (const rawOrigin of parsed.auth.allowedOrigins) {
+          const orig = assertHttpUrl(rawOrigin, 'auth.allowedOrigins').origin;
+          if (orig !== targetOrigin && !hostAllowedAuthOrigins.has(orig)) {
+            return toolError(
+              'QULIB_POLICY_VIOLATION',
+              `Requested storage-state origin "${orig}" is not in host-owned QULIB_MCP_ALLOWED_AUTH_ORIGINS; untrusted MCP input cannot expand approved session origins.`,
+              undefined
+            );
+          }
+          subset.push(orig);
+        }
+        verifiedAuthOrigins = [...new Set(subset)];
+      }
+    }
+
+    let authConfig: AuthConfig | undefined;
+    if (parsed.auth?.type === 'form-login') {
+      // Origin binding is decided by intersectFormLoginAuthOrigins below (target, login and
+      // requested origins must all be bound), so every refusal is one typed policy error.
+      const resolvedCreds = await resolveMcpCredentialsHandle(parsed.auth.credentialsHandle, {
+        credentialsDir: defaultMcpCredentialsRoot(),
+        usernameOverride: parsed.auth.username,
+      });
+      const bound = intersectFormLoginAuthOrigins({
+        targetOrigin,
+        loginUrl: parsed.auth.loginUrl,
+        requested: parsed.auth.allowedAuthOrigins,
+        hostAllowed: hostAllowedAuthOrigins,
+        handleBound: new Set(resolvedCreds.allowedOrigins),
+      });
+      if (!bound.ok) {
+        return toolError('QULIB_POLICY_VIOLATION', bound.message, undefined);
+      }
+      const boundedOrigins = bound.origins;
+      authConfig = {
+        type: 'form-login',
+        loginUrl: parsed.auth.loginUrl,
+        ...(boundedOrigins.length > 0 ? { allowedAuthOrigins: boundedOrigins } : {}),
+        ...(parsed.auth.allowInitialIdpRedirect === true && boundedOrigins.length > 0
+          ? { allowInitialIdpRedirect: true }
+          : {}),
+        credentials: {
+          username: resolvedCreds.username,
+          password: resolvedCreds.password,
+        },
+        selectors: {
+          ...(parsed.auth.usernameSelector ? { username: parsed.auth.usernameSelector } : {}),
+          ...(parsed.auth.passwordSelector ? { password: parsed.auth.passwordSelector } : {}),
+          ...(parsed.auth.submitSelector ? { submit: parsed.auth.submitSelector } : {}),
+        },
+        successIndicator: parsed.auth.successUrlContains
+          ? { urlContains: parsed.auth.successUrlContains }
+          : {},
+      };
+    } else if (parsed.auth?.type === 'storage-state') {
+      authConfig = {
+        type: 'storage-state',
+        path: parsed.auth.path,
+        allowedRootDir: defaultMcpStorageStateRoot(),
+        requireOwnerOnly: true,
+        strictAllEntriesApproved: true,
+        ...(verifiedAuthOrigins ? { allowedOrigins: verifiedAuthOrigins } : {}),
+      };
+    }
+
+    let repoScan;
+    let apiSurface;
+    let effectiveManifest = parsed.manifest;
+    if (parsed.repoPath) {
+      const absRepo = validateAbsoluteRepoPath(parsed.repoPath);
+      repoScan = await scanRepo(absRepo);
+      apiSurface = await discoverApiSurfaceWithRepo(absRepo, repoScan, { enableTier3: false });
+      if (!effectiveManifest) {
+        effectiveManifest = await inferProductManifestFromRepo({ repoPath: absRepo });
+      }
+    }
+
+    const result = await discoverAuthenticatedSuite({
+      url: parsed.url,
+      manifest: effectiveManifest,
+      existingFeatures: parsed.existingFeatures ?? [],
+      auth: authConfig,
+      maxPages: parsed.maxPages,
+      timeoutMs: parsed.timeoutMs,
+      enableFakeMediaStream: parsed.enableFakeMediaStream === true,
+      readOnlyMode: true,
+      networkPolicy: buildMcpBrowserNetworkPolicy(),
+      repoScan,
+      apiSurface,
+    });
+
+    log.info(
+      `qulib_discover_suite done routes=${result.routeInventory.routes.length} archetypes=${result.detectedArchetypes.length} score=${result.before.suiteMaturityScore}->${result.after.suiteMaturityScore}`
+    );
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      err instanceof z.ZodError ||
+      msg.includes('Secret-free') ||
+      msg.includes('repoPath must') ||
+      msg.includes('QULIB_MCP_ALLOWED_ROOTS')
+    ) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    if (
+      msg.includes('Network policy violation') ||
+      msg.includes('Security violation:') ||
+      msg.includes('Refusing credential')
+    ) {
+      return toolError('QULIB_POLICY_VIOLATION', msg, undefined);
+    }
+    log.error(`qulib_discover_suite failed: ${msg}`);
+    return toolError('QULIB_SUITE_DISCOVER_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_discover_suite',
+  {
+    description:
+      'Authenticated post-login QA suite discovery & 4-gate refinement pipeline (noEgress: true, zero LLM calls): authenticates via pre-captured storage-state or opaque credentialsHandle, crawls routes via PlaywrightExplorer capturing live UI archetype & XHR API signals, runs detectUiArchetypesAndPitfalls + benchmarkAndRefineSuite, and returns refined & generated .feature specs.',
+    inputSchema: DiscoverSuiteInputSchema,
+  },
+  handleDiscoverSuite
+);
+
+export const CompileExecutableSpecsInputSchema = z.object({
+  manifest: QulibProductManifestSchema.describe('Validated secret-free QulibProductManifest'),
+  features: z
+    .array(FeatureDocumentMcpSchema)
+    .min(1)
+    .max(200)
+    .describe('Gherkin FeatureDocument[] array to compile into ready-to-run executable test artifacts'),
+  targetRunner: z
+    .enum(['cypress-cucumber', 'playwright'])
+    .optional()
+    .describe('Target runner ("cypress-cucumber" | "playwright"; defaults from manifest.standards.fe.runner)'),
+});
+
+export async function handleCompileExecutableSpecs(
+  input: z.infer<typeof CompileExecutableSpecsInputSchema>
+): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const parsed = CompileExecutableSpecsInputSchema.parse(input);
+    const result = compileExecutableSpecBundle({
+      manifest: parsed.manifest,
+      features: parsed.features,
+      ...(parsed.targetRunner ? { targetRunner: parsed.targetRunner } : {}),
+    });
+    log.info(
+      `qulib_compile_executable_specs done runner=${result.targetRunner} files=${result.files.length} violations=${result.violationCount}`
+    );
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof z.ZodError || msg.includes('Secret-free')) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_compile_executable_specs failed: ${msg}`);
+    return toolError('QULIB_COMPILE_SPECS_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
+mcpServer.registerTool(
+  'qulib_compile_executable_specs',
+  {
+    description:
+      'Deterministic Build->Ready Executable Spec Compiler: compiles FeatureDocument[] + QulibProductManifest into ready-to-run A+ Principal-QE cypress-cucumber or playwright test files (Page Objects, cy.session/cy.origin or storageState auth helpers, cy.intercept/waitForResponse waits, and dual-canvas 2D getImageData blank-viewport pixel-luminance oracles), self-verified with 0 standards violations. Zero LLM calls.',
+    inputSchema: CompileExecutableSpecsInputSchema,
+  },
+  handleCompileExecutableSpecs
 );
 
 async function startMcpServer(): Promise<void> {

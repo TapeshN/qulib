@@ -9,6 +9,7 @@ qulib-storage-state.json
 .scan-state/
 output/
 .qulib-baselines/
+.qulib/
 .DS_Store
 .ci-evidence/
 .qulib-ci-runs/

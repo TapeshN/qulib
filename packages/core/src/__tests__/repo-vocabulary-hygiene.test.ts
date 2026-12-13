@@ -91,14 +91,23 @@ describe('repository vocabulary hygiene', () => {
   });
 
   it('honors external blocklist file on branch changes when configured', async () => {
-    const blocklistPath = process.env.QULIB_VOCAB_BLOCKLIST || process.env.TAP_CORE_BLOCKLIST;
+    const qulibBlocklist = process.env.QULIB_VOCAB_BLOCKLIST?.trim();
+    const fallbackBlocklist = process.env.TAP_CORE_BLOCKLIST?.trim();
+    const blocklistPath = qulibBlocklist || fallbackBlocklist;
     if (!blocklistPath || !existsSync(blocklistPath)) {
       return;
     }
+    // Public OSS schema provider identifiers intentionally supported by QulibProductManifestSchema
+    // (VcsProviderSchema / TrackerProviderSchema). When falling back to a foreign repo's
+    // TAP_CORE_BLOCKLIST, do not falsely reject Qulib's own public schema enums while still
+    // enforcing every client/private term in the blocklist.
+    const QULIB_PUBLIC_SCHEMA_PROVIDERS = new Set(['gitlab', 'bitbucket', 'jira']);
+    const usingForeignFallback = !qulibBlocklist && Boolean(fallbackBlocklist);
     const terms = readFileSync(blocklistPath, 'utf8')
       .split(/\r?\n/)
       .map((l) => l.trim())
-      .filter((l) => l.length >= 3 && !l.startsWith('#'));
+      .filter((l) => l.length >= 3 && !l.startsWith('#'))
+      .filter((l) => !(usingForeignFallback && QULIB_PUBLIC_SCHEMA_PROVIDERS.has(l.toLowerCase())));
 
     if (terms.length === 0) return;
 

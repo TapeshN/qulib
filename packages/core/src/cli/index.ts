@@ -32,6 +32,10 @@ import { registerScoreBugReportCommand } from './score-bug-report-run.js';
 import { registerGenerateCypressCommand } from './generate-cypress-run.js';
 import { registerJourneyHealthCommand } from './journey-health-run.js';
 import { registerBlastRadiusCommand } from './blast-radius-run.js';
+import { registerManifestCommand } from './manifest-run.js';
+import { registerSuiteCommand } from './suite-run.js';
+import { registerJudgeCommand } from './judge-run.js';
+import { registerLearnCommand } from './learn-run.js';
 import { computeBlastRadius } from '../tools/repo/blast-radius.js';
 
 const program = new Command();
@@ -41,9 +45,9 @@ const FormLoginCliSchema = z.object({
   loginUrl: z.string().url(),
   username: z.string().min(1),
   password: z.string(),
-  usernameSelector: z.string().min(1),
-  passwordSelector: z.string().min(1),
-  submitSelector: z.string().min(1),
+  usernameSelector: z.string().min(1).optional(),
+  passwordSelector: z.string().min(1).optional(),
+  submitSelector: z.string().min(1).optional(),
 });
 
 function redactConfigForLog(config: HarnessConfig): Record<string, unknown> {
@@ -256,6 +260,10 @@ registerScoreBugReportCommand(program);
 registerGenerateCypressCommand(program);
 registerJourneyHealthCommand(program);
 registerBlastRadiusCommand(program);
+registerManifestCommand(program);
+registerSuiteCommand(program);
+registerJudgeCommand(program);
+registerLearnCommand(program);
 
 program
   .command('clean')

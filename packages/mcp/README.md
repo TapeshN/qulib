@@ -181,7 +181,7 @@ Enable form login on the MCP host with `QULIB_MCP_ALLOW_FORM_LOGIN=1` (and optio
 | `QULIB_MCP_ALLOW_MUTATIONS` | unset (`false`) | Set to `1` to allow callers to pass `readOnlyMode: false`. |
 | `QULIB_MCP_ALLOW_FORM_LOGIN` | unset (`false`) | Set to `1` to allow host-local `credentialsHandle` form-login flows. |
 | `QULIB_MCP_ALLOWED_AUTH_ORIGINS` | unset | Host-owned origin allowlist for cross-origin IdP login / storage-state sessions. |
-| `QULIB_MCP_ALLOWED_ROOTS` | unset | Colon/comma-separated canonical filesystem roots confining repo scans, `qulib_diff`, and `qulib_score_decisions`. |
+| `QULIB_MCP_ALLOWED_ROOTS` | unset | Colon/comma-separated canonical filesystem roots confining repo scans, `qulib_diff`, and `qulib_score_decisions`. Also the only way to keep a correction ledger outside `~/.qulib/learning/`: when unset, `qulib_record_correction` and `qulib_compile_turn_prompt` accept ledger paths in that directory only. |
 | `QULIB_MCP_ALLOWED_ANTHROPIC_MODELS` | Haiku / Sonnet defaults | Host-owned comma-separated allowlist of permitted Anthropic model IDs. |
 | `QULIB_MCP_MAX_OUTPUT_TOKENS_PER_CALL` | `4096` | Monotonic ceiling on per-call LLM output tokens. |
 | `QULIB_JUDGE_MAX_CALLS_PER_MIN` | `20` | Cost-weighted sliding-window rate limit for LLM-capable MCP tools. |
