@@ -54,6 +54,12 @@ export interface BrowserNetworkPolicy {
    * Cloud metadata addresses stay unconditionally blocked whatever it returns.
    */
   isPrivateIp?: (ip: string) => boolean;
+  /**
+   * Never relax certificate verification in the pinned transport, even when the browser context
+   * was created with `ignoreHTTPSErrors`. `buildMcpBrowserNetworkPolicy` always sets it, so MCP
+   * mode never honours `ignoreHTTPSErrors`; CLI / local callers leave it unset.
+   */
+  strictTls?: boolean;
 }
 
 export interface ValidatedBrowserTarget {
@@ -207,6 +213,7 @@ export function buildMcpBrowserNetworkPolicy(env: NodeJS.ProcessEnv = process.en
     allowedWebSocketOrigins: parseAllowedWebSocketOriginsEnv(env.QULIB_MCP_ALLOWED_WS_ORIGINS),
     requireExplicitWebSocketOptIn: true,
     pinResolvedDns: true,
+    strictTls: true,
   };
 }
 
@@ -493,6 +500,8 @@ async function executePinnedHttpRequest(params: {
   allowPrivate: boolean;
   isPrivateIp?: (ip: string) => boolean;
   proxyBudget?: PinnedProxyBudget;
+  /** Skip certificate verification (CLI / local contexts with ignoreHTTPSErrors only). */
+  ignoreHttpsErrors?: boolean;
 }): Promise<{ status: number; headers: Record<string, string>; body: Buffer }> {
   const { parsedUrl, method, headers, body, pinnedRecord, allowPrivate, proxyBudget } = params;
   const isPrivateIp = params.isPrivateIp ?? isPrivateOrReservedIp;
@@ -532,8 +541,13 @@ async function executePinnedHttpRequest(params: {
 
     const needsContentLength =
       (body && body.length > 0) || method === 'POST' || method === 'PUT' || method === 'PATCH';
+    // URL.hostname keeps the brackets of an IPv6 literal ("[::1]"). Use the bare address for the
+    // connection and the certificate check, and send no SNI for an IP literal (RFC 6066 allows
+    // only DNS names there); an empty servername tells Node not to derive one.
+    const bareHost = parsedUrl.hostname.replace(/^\[|\]$/g, '');
+    const serverName = isIP(bareHost) === 0 ? bareHost : '';
     const reqOptions: https.RequestOptions = {
-      hostname: parsedUrl.hostname,
+      hostname: bareHost,
       port,
       path: `${parsedUrl.pathname}${parsedUrl.search}`,
       method,
@@ -545,7 +559,7 @@ async function executePinnedHttpRequest(params: {
       },
       timeout: PINNED_REQUEST_TIMEOUT_MS,
       lookup: pinnedLookup as unknown as http.RequestOptions['lookup'],
-      ...(isHttps ? { servername: parsedUrl.hostname, rejectUnauthorized: true } : {}),
+      ...(isHttps ? { servername: serverName, rejectUnauthorized: params.ignoreHttpsErrors !== true } : {}),
     };
 
     try {
@@ -702,6 +716,7 @@ async function executePinnedAcrossRecords(params: {
   headers: Record<string, string>;
   body: Buffer | null;
   proxyBudget?: PinnedProxyBudget;
+  ignoreHttpsErrors?: boolean;
 }): Promise<{ status: number; headers: Record<string, string>; body: Buffer }> {
   let lastErr: Error | null = null;
   for (const rec of params.validated.pinnedAddresses) {
@@ -715,6 +730,7 @@ async function executePinnedAcrossRecords(params: {
         allowPrivate: params.validated.allowPrivate,
         isPrivateIp: params.validated.isPrivateIp,
         proxyBudget: params.proxyBudget,
+        ignoreHttpsErrors: params.ignoreHttpsErrors,
       });
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
@@ -758,6 +774,15 @@ export async function probePinnedHttpUrl(
  * Never hands raw `3xx` redirects back to Chromium `Fetch.fulfillRequest` (which
  * would follow `Location` unintercepted via OS DNS, bypassing `context.route`!).
  */
+/**
+ * Whether the context was created with `ignoreHTTPSErrors: true`. Playwright keeps the creation
+ * options on the client-side context object; anything unexpected reads as false (verify).
+ */
+function contextIgnoresHttpsErrors(context: BrowserContext): boolean {
+  const opts = (context as unknown as { _options?: { ignoreHTTPSErrors?: unknown } })._options;
+  return opts?.ignoreHTTPSErrors === true;
+}
+
 export async function fulfillViaPinnedAddress(
   route: Route,
   context: BrowserContext,
@@ -791,6 +816,9 @@ export async function fulfillViaPinnedAddress(
 
   let currentBody = currentMethod !== 'GET' && currentMethod !== 'HEAD' ? req.postDataBuffer() : null;
   let currentValidated = validated;
+  // Chromium used to apply the context's ignoreHTTPSErrors itself; the pinned transport now does,
+  // for CLI / local callers only. A strictTls policy (MCP mode) always verifies certificates.
+  const ignoreHttpsErrors = options?.networkPolicy?.strictTls !== true && contextIgnoresHttpsErrors(context);
 
   for (let hop = 0; hop <= MAX_PINNED_REDIRECTS; hop += 1) {
     const response = await executePinnedAcrossRecords({
@@ -799,6 +827,7 @@ export async function fulfillViaPinnedAddress(
       headers: currentHeaders,
       body: currentBody,
       proxyBudget: options?.proxyBudget,
+      ignoreHttpsErrors,
     });
 
     if (REDIRECT_STATUSES.has(response.status) && response.headers.location) {
