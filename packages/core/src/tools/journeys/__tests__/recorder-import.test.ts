@@ -1092,14 +1092,16 @@ test("cypress-e2e adapter: 'type' action value containing a Cypress special-sequ
   const flow = {
     title: 'Editor template picker',
     steps: [
-      { type: 'change', selectors: [['#template']], value: 'template: {editor}' },
+      // A field the importer recognises as non-secret (search), so the recorded value is kept and
+      // its escaping is what this test exercises; an opaque field's value is redacted on import.
+      { type: 'change', selectors: [['#template-search']], value: 'template: {editor}' },
     ],
   };
   const { scenario } = importRecorderFlow(flow);
   const { code } = new CypressE2EAdapter().render(scenario);
   assert.match(
     code,
-    /cy\.get\("#template"\)\.type\("template: \{\{\}editor\}"\);/,
+    /cy\.get\("#template-search"\)\.type\("template: \{\{\}editor\}"\);/,
     `expected the "{" in the recorded value to be escaped as "{{}", got:\n${code}`
   );
   assert.ok(!code.includes('.type("template: {editor}")'), 'must NEVER emit the raw, unescaped value — Cypress throws on it at runtime');

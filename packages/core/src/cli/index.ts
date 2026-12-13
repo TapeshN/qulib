@@ -7,7 +7,8 @@ import { z } from 'zod';
 const requirePkg = createRequire(import.meta.url);
 const pkg = requirePkg('../../package.json') as { version: string };
 import { type HarnessConfig } from '../schemas/config.schema.js';
-import { DEFAULT_HARNESS_CONFIG, loadConfigFile } from './config-loader.js';
+import { DEFAULT_HARNESS_CONFIG, applyCliNetworkPolicyDefault, loadConfigFile } from './config-loader.js';
+import { buildCliBrowserNetworkPolicy } from '../security/network-policy.js';
 import { assertCredentialFreeCliUrl } from '../security/url-safety.js';
 
 export { DEFAULT_HARNESS_CONFIG };
@@ -36,6 +37,7 @@ import { registerManifestCommand } from './manifest-run.js';
 import { registerSuiteCommand } from './suite-run.js';
 import { registerJudgeCommand } from './judge-run.js';
 import { registerLearnCommand } from './learn-run.js';
+import { resolveSessionOutputPath } from './session-output.js';
 import { computeBlastRadius } from '../tools/repo/blast-radius.js';
 
 const program = new Command();
@@ -165,6 +167,7 @@ async function runAnalyze(options: {
   llmModel?: string;
   llmBaseUrl?: string;
   diff?: string;
+  allowPrivateTargets?: boolean;
 }): Promise<void> {
   if (options.ephemeral && options.agentSummary) {
     throw new Error('Use either --agent-summary or --ephemeral, not both — pick one stdout output mode.');
@@ -185,7 +188,8 @@ async function runAnalyze(options: {
       priorityPaths = br.affectedRoutes;
     }
   }
-  const config: HarnessConfig = {
+  const config: HarnessConfig = applyCliNetworkPolicyDefault(
+    {
     ...authMerged,
     ...(options.readOnly === false ? { readOnlyMode: false } : {}),
     ...(options.noEgress ? { noEgress: true } : {}),
@@ -193,7 +197,10 @@ async function runAnalyze(options: {
     ...(options.llmModel ? { llmModel: options.llmModel } : {}),
     ...(options.llmBaseUrl ? { llmBaseUrl: options.llmBaseUrl } : {}),
     ...(priorityPaths ? { priorityPaths } : {}),
-  };
+    },
+    validatedUrl,
+    { allowPrivateTargets: options.allowPrivateTargets }
+  );
   const ephemeral = options.ephemeral ?? false;
   const agentSummary = options.agentSummary ?? false;
   const writeArtifacts = !ephemeral && !agentSummary;
@@ -339,6 +346,11 @@ program
   .option('--llm-model <model>', 'Override LLM model identifier (e.g. qwen3.5:9b)')
   .option('--llm-base-url <url>', 'Loopback base URL for local Ollama provider (default http://127.0.0.1:11434)')
   .option('--diff <gitRef>', 'Prioritize crawling routes affected by a git diff ref (requires --repo)')
+  .option(
+    '--allow-private-targets',
+    'Let the scanned site reach private, loopback and reserved addresses (DNS answers and redirect hops). Default: allowed only when --url itself is a private IP or local hostname. Grants scanned content local-network access.',
+    false
+  )
   .action(async (options) => {
     const authFormLogin = Boolean(options.authFormLogin);
     const loginUrl = options.loginUrl as string | undefined;
@@ -378,6 +390,7 @@ program
       llmModel: options.llmModel as string | undefined,
       llmBaseUrl: options.llmBaseUrl as string | undefined,
       diff: options.diff as string | undefined,
+      allowPrivateTargets: options.allowPrivateTargets === true,
     });
   });
 
@@ -388,7 +401,12 @@ program
   .option('--timeout <ms>', 'Navigation timeout in ms', '20000')
   .action(async (options) => {
     const safeUrl = assertCredentialFreeCliUrl(options.url, '--url').toString();
-    const result = await exploreAuth(safeUrl, parseInt(options.timeout, 10));
+    const result = await exploreAuth(
+      safeUrl,
+      parseInt(options.timeout, 10),
+      undefined,
+      buildCliBrowserNetworkPolicy(safeUrl)
+    );
     console.log(JSON.stringify(result, null, 2));
   });
 
@@ -399,7 +417,12 @@ program
   .option('--timeout <ms>', 'Page load timeout in ms', '15000')
   .action(async (options) => {
     const safeUrl = assertCredentialFreeCliUrl(options.url, '--url').toString();
-    const result = await detectAuth(safeUrl, parseInt(options.timeout, 10));
+    const result = await detectAuth(
+      safeUrl,
+      parseInt(options.timeout, 10),
+      undefined,
+      buildCliBrowserNetworkPolicy(safeUrl)
+    );
     console.log(JSON.stringify(result, null, 2));
   });
 
@@ -445,13 +468,17 @@ authCmd
   .command('init')
   .description('Open a browser, let the user log in manually, save the storage state to a file for reuse')
   .requiredOption('--base-url <url>', 'The base URL of the app to log into')
-  .option('--out <path>', 'Output file path for the storage state JSON', './qulib-storage-state.json')
+  .option(
+    '--out <path>',
+    'Output file path for the storage state JSON (default ./qulib-storage-state.json, refused if that file already exists inside a git checkout)'
+  )
   .option('--timeout <ms>', 'Maximum time to wait for the user to finish logging in (default 5 min)', '300000')
   .option('--allowed-origins <origins>', 'Optional comma-separated extra origins to retain in storage state')
   .action(async (options) => {
     const { assertHttpUrl, sanitizeUrlForOutput } = await import('../security/url-safety.js');
     const { filterAndSaveStorageState } = await import('../security/storage-state-guard.js');
     const targetParsed = assertCredentialFreeCliUrl(options.baseUrl, '--base-url');
+    const outPath = resolveSessionOutputPath(options.out);
     const extraOrigins =
       typeof options.allowedOrigins === 'string' && options.allowedOrigins.trim().length > 0
         ? options.allowedOrigins
@@ -508,7 +535,7 @@ authCmd
 
       const rawState = await context.storageState();
       const saved = await filterAndSaveStorageState(rawState, {
-        outPath: options.out,
+        outPath,
         targetUrl: options.baseUrl,
         allowedOrigins: extraOrigins,
       });
@@ -534,7 +561,10 @@ authCmd
     '--credentials-file <path>',
     'Path to an owner-only (chmod 600) JSON file with the credentials object (or set QULIB_AUTH_CREDENTIALS_FILE)'
   )
-  .option('--out <path>', 'Output file path for the storage state JSON', './qulib-storage-state.json')
+  .option(
+    '--out <path>',
+    'Output file path for the storage state JSON (default ./qulib-storage-state.json, refused if that file already exists inside a git checkout)'
+  )
   .option(
     '--success-url-contains <substring>',
     'Substring that must appear in the URL after login (stronger success detection). If omitted, success is inferred from navigation or hidden password fields.'
@@ -546,18 +576,19 @@ authCmd
       baseUrl: string;
       authPath?: string;
       credentialsFile?: string;
-      out: string;
+      out?: string;
       successUrlContains?: string;
       timeout: string;
       headed?: boolean;
     }) => {
       const effectiveCredFile = options.credentialsFile ?? process.env.QULIB_AUTH_CREDENTIALS_FILE;
       const safeBaseUrl = assertCredentialFreeCliUrl(options.baseUrl, '--base-url').toString();
+      const outPath = resolveSessionOutputPath(options.out);
       assertExactlyOneCredentialSource(undefined, effectiveCredFile);
       const credentials = await loadOwnerOnlyCredentialsFile(effectiveCredFile!);
 
       const timeoutMs = parseInt(options.timeout, 10);
-      const detection = await detectAuth(safeBaseUrl, timeoutMs);
+      const detection = await detectAuth(safeBaseUrl, timeoutMs, undefined, buildCliBrowserNetworkPolicy(safeBaseUrl));
       const { path } = resolveAuthLoginConfig({
         baseUrl: safeBaseUrl,
         authOptions: detection.authOptions,
@@ -570,7 +601,7 @@ authCmd
         loginUrl,
         path,
         credentials,
-        outPath: options.out,
+        outPath,
         headed: Boolean(options.headed),
         timeoutMs,
         successUrlContains: options.successUrlContains,

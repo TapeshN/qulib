@@ -72,10 +72,20 @@ export interface ValidatedBrowserTarget {
 }
 
 const MAX_PINNED_RESPONSE_BYTES = 8 * 1024 * 1024;
+/**
+ * Largest request body the pinned proxy forwards (OPTIONS in read-only mode, any non-GET/HEAD
+ * otherwise). Bodies are also reserved against the per-context byte budget before queueing.
+ */
+export const MAX_PINNED_REQUEST_BODY_BYTES = 1024 * 1024;
 const MAX_CONTEXT_INFLIGHT_PINNED_BYTES = 32 * 1024 * 1024;
 const MAX_CONTEXT_CONCURRENT_PINNED_REQUESTS = 16;
 const MAX_CONTEXT_QUEUED_PINNED_REQUESTS = 256;
 const PINNED_REQUEST_TIMEOUT_MS = 15_000;
+/**
+ * Absolute wall-clock ceiling for one pinned request (connect + headers + body). The socket
+ * inactivity timeout above cannot stop a response that trickles a byte at a time.
+ */
+const PINNED_REQUEST_DEADLINE_MS = 30_000;
 const MAX_PINNED_REDIRECTS = 10;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
@@ -457,6 +467,48 @@ export async function resolveAndValidateBrowserTarget(
   };
 }
 
+export interface CliNetworkPolicyOptions {
+  /** Explicit operator opt-in (e.g. `--allow-private-targets`). */
+  allowPrivateTargets?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Default browser network policy for CLI scans. Private / loopback / reserved destinations (every
+ * DNS answer and redirect hop) are blocked unless the operator opted in
+ * (`allowPrivateTargets` or QULIB_ALLOW_PRIVATE_TARGETS=1), or the operator's own base URL is a
+ * private IP literal or a local hostname (localhost, *.localhost, *.local, *.internal): scanning a
+ * local service is then the intent. QULIB_BLOCK_PRIVATE_TARGETS=1 always blocks. Cloud metadata
+ * stays blocked in every case.
+ */
+export function buildCliBrowserNetworkPolicy(
+  baseUrl: string,
+  options: CliNetworkPolicyOptions = {}
+): BrowserNetworkPolicy {
+  const env = options.env ?? process.env;
+  let allowPrivateTargets: boolean;
+  if (env.QULIB_BLOCK_PRIVATE_TARGETS === '1') {
+    allowPrivateTargets = false;
+  } else if (options.allowPrivateTargets === true || env.QULIB_ALLOW_PRIVATE_TARGETS === '1') {
+    allowPrivateTargets = true;
+  } else {
+    allowPrivateTargets = isOperatorLocalBaseUrl(baseUrl);
+  }
+  return { allowPrivateTargets };
+}
+
+function isOperatorLocalBaseUrl(baseUrl: string): boolean {
+  let host: string;
+  try {
+    host = new URL(baseUrl).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  } catch {
+    return false;
+  }
+  if (isCloudMetadataIpOrHost(host)) return false;
+  if (isIP(host) !== 0) return isPrivateOrReservedIp(host);
+  return isLocalHostname(host);
+}
+
 /**
  * Enforces HTTP(S) scheme, unconditional cloud-metadata blocking (literal + DNS),
  * optional operator origin allowlist, and DNS/IP private-network SSRF rejection.
@@ -491,6 +543,19 @@ const HOP_BY_HOP_HEADERS = new Set([
  */
 const CROSS_ORIGIN_REDIRECT_HEADER_ALLOWLIST = new Set(['accept', 'accept-language', 'user-agent', 'content-type']);
 
+function collectResponseHeaders(res: http.IncomingMessage): Record<string, string> {
+  const respHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(res.headers)) {
+    if (v === undefined) continue;
+    const lower = k.toLowerCase();
+    if (lower === 'transfer-encoding' || lower === 'connection' || lower === 'keep-alive') {
+      continue;
+    }
+    respHeaders[lower] = Array.isArray(v) ? (lower === 'set-cookie' ? v.join('\n') : v.join(', ')) : v;
+  }
+  return respHeaders;
+}
+
 async function executePinnedHttpRequest(params: {
   parsedUrl: URL;
   method: string;
@@ -502,13 +567,22 @@ async function executePinnedHttpRequest(params: {
   proxyBudget?: PinnedProxyBudget;
   /** Skip certificate verification (CLI / local contexts with ignoreHTTPSErrors only). */
   ignoreHttpsErrors?: boolean;
+  /** Absolute epoch-ms deadline; defaults to now + PINNED_REQUEST_DEADLINE_MS. */
+  deadlineAt?: number;
+  /** Resolve from the status line and headers; the body is never read (link probes). */
+  headersOnly?: boolean;
 }): Promise<{ status: number; headers: Record<string, string>; body: Buffer }> {
   const { parsedUrl, method, headers, body, pinnedRecord, allowPrivate, proxyBudget } = params;
   const isPrivateIp = params.isPrivateIp ?? isPrivateOrReservedIp;
   const isHttps = parsedUrl.protocol === 'https:';
   const transport = isHttps ? https : http;
   const port = parsedUrl.port ? Number(parsedUrl.port) : isHttps ? 443 : 80;
+  const deadlineAt = params.deadlineAt ?? Date.now() + PINNED_REQUEST_DEADLINE_MS;
+  const deadlineError = () => new Error('Pinned request exceeded its absolute deadline.');
 
+  if (Date.now() >= deadlineAt) {
+    throw deadlineError();
+  }
   if (proxyBudget) {
     await acquirePinnedProxySlot(proxyBudget);
   }
@@ -516,9 +590,11 @@ async function executePinnedHttpRequest(params: {
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
     let reservedBytes = 0;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (err: Error | null, value?: { status: number; headers: Record<string, string>; body: Buffer }) => {
       if (settled) return;
       settled = true;
+      if (deadlineTimer) clearTimeout(deadlineTimer);
       if (proxyBudget) {
         releasePinnedProxySlot(proxyBudget, reservedBytes);
       }
@@ -564,6 +640,12 @@ async function executePinnedHttpRequest(params: {
 
     try {
       const req = transport.request(reqOptions, (res) => {
+        if (params.headersOnly) {
+          finish(null, { status: res.statusCode ?? 502, headers: collectResponseHeaders(res), body: Buffer.alloc(0) });
+          res.destroy();
+          req.destroy();
+          return;
+        }
         const chunks: Buffer[] = [];
         let totalBytes = 0;
 
@@ -590,19 +672,7 @@ async function executePinnedHttpRequest(params: {
 
         res.on('end', () => {
           if (settled) return;
-          const respHeaders: Record<string, string> = {};
-          for (const [k, v] of Object.entries(res.headers)) {
-            if (v === undefined) continue;
-            const lower = k.toLowerCase();
-            if (lower === 'transfer-encoding' || lower === 'connection' || lower === 'keep-alive') {
-              continue;
-            }
-            respHeaders[lower] = Array.isArray(v)
-              ? lower === 'set-cookie'
-                ? v.join('\n')
-                : v.join(', ')
-              : v;
-          }
+          const respHeaders = collectResponseHeaders(res);
           const finalBody =
             chunks.length === 0
               ? Buffer.alloc(0)
@@ -640,6 +710,11 @@ async function executePinnedHttpRequest(params: {
       req.on('timeout', () => {
         req.destroy(new Error(`Pinned browser request timed out after ${PINNED_REQUEST_TIMEOUT_MS}ms`));
       });
+      deadlineTimer = setTimeout(() => {
+        const err = deadlineError();
+        req.destroy(err);
+        finish(err);
+      }, Math.max(0, deadlineAt - Date.now()));
       req.on('error', (err) => finish(err));
 
       if (body && body.length > 0 && method !== 'GET' && method !== 'HEAD') {
@@ -717,9 +792,14 @@ async function executePinnedAcrossRecords(params: {
   body: Buffer | null;
   proxyBudget?: PinnedProxyBudget;
   ignoreHttpsErrors?: boolean;
+  deadlineAt?: number;
+  headersOnly?: boolean;
 }): Promise<{ status: number; headers: Record<string, string>; body: Buffer }> {
   let lastErr: Error | null = null;
+  // One deadline for the whole request across every validated address.
+  const deadlineAt = params.deadlineAt ?? Date.now() + PINNED_REQUEST_DEADLINE_MS;
   for (const rec of params.validated.pinnedAddresses) {
+    if (lastErr && Date.now() >= deadlineAt) break;
     try {
       return await executePinnedHttpRequest({
         parsedUrl: params.validated.parsed,
@@ -731,6 +811,8 @@ async function executePinnedAcrossRecords(params: {
         isPrivateIp: params.validated.isPrivateIp,
         proxyBudget: params.proxyBudget,
         ignoreHttpsErrors: params.ignoreHttpsErrors,
+        deadlineAt,
+        headersOnly: params.headersOnly,
       });
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
@@ -740,16 +822,60 @@ async function executePinnedAcrossRecords(params: {
 }
 
 /**
+ * One DNS-pinned HTTP(S) request outside the browser (e.g. a remote LLM endpoint): the URL is
+ * validated against `policy` and the connection is bound to the validated addresses with
+ * socket-peer verification, so the host cannot re-resolve between check and connect. Redirects
+ * are never followed; certificates are always verified.
+ */
+export async function pinnedHttpRequest(
+  rawUrl: string,
+  init: {
+    method: string;
+    headers: Record<string, string>;
+    body?: Buffer | null;
+    policy?: BrowserNetworkPolicy;
+    deadlineAt?: number;
+    label?: string;
+  }
+): Promise<{ status: number; headers: Record<string, string>; body: Buffer }> {
+  const validated = await resolveAndValidateBrowserTarget(rawUrl, init.policy, init.label ?? 'pinned request');
+  if (validated.pinnedAddresses.length === 0) {
+    throw new Error(`Network policy violation: ${init.label ?? 'pinned request'} destination did not resolve.`);
+  }
+  return executePinnedAcrossRecords({
+    validated,
+    method: init.method,
+    headers: init.headers,
+    body: init.body ?? null,
+    deadlineAt: init.deadlineAt,
+  });
+}
+
+/** Default absolute deadline for one link probe request. */
+export const LINK_PROBE_DEADLINE_MS = 10_000;
+
+export interface PinnedProbeOptions {
+  /** Absolute epoch-ms deadline (e.g. the remaining crawl budget); capped at LINK_PROBE_DEADLINE_MS. */
+  deadlineAt?: number;
+  /** Skip certificate verification (CLI / local contexts with ignoreHTTPSErrors, never strictTls). */
+  ignoreHttpsErrors?: boolean;
+}
+
+/**
  * Performs a single DNS-pinned HTTP(S) probe (`HEAD` or `GET`, zero auto-redirects)
  * with socket-peer validation for `probeInternalLink`, eliminating TOCTOU DNS rebinding
- * on Playwright `page.request` calls that bypass `context.route`.
+ * on Playwright `page.request` calls that bypass `context.route`. Resolves from the status line
+ * and headers (the body is never read) within an absolute deadline.
  */
 export async function probePinnedHttpUrl(
   rawUrl: string,
   method: 'HEAD' | 'GET',
   policy?: BrowserNetworkPolicy,
-  cookieHeader?: string
+  cookieHeader?: string,
+  options?: PinnedProbeOptions
 ): Promise<{ status: number; location?: string }> {
+  const probeDeadline = Date.now() + LINK_PROBE_DEADLINE_MS;
+  const deadlineAt = Math.min(probeDeadline, options?.deadlineAt ?? probeDeadline);
   const validated = await resolveAndValidateBrowserTarget(rawUrl, policy, 'link probe');
   const response = await executePinnedAcrossRecords({
     validated,
@@ -759,6 +885,9 @@ export async function probePinnedHttpUrl(
       ...(cookieHeader ? { cookie: cookieHeader } : {}),
     },
     body: null,
+    deadlineAt,
+    headersOnly: true,
+    ignoreHttpsErrors: options?.ignoreHttpsErrors === true && policy?.strictTls !== true,
   });
   return {
     status: response.status,
@@ -778,7 +907,7 @@ export async function probePinnedHttpUrl(
  * Whether the context was created with `ignoreHTTPSErrors: true`. Playwright keeps the creation
  * options on the client-side context object; anything unexpected reads as false (verify).
  */
-function contextIgnoresHttpsErrors(context: BrowserContext): boolean {
+export function contextIgnoresHttpsErrors(context: BrowserContext): boolean {
   const opts = (context as unknown as { _options?: { ignoreHTTPSErrors?: unknown } })._options;
   return opts?.ignoreHTTPSErrors === true;
 }
@@ -791,9 +920,9 @@ export async function fulfillViaPinnedAddress(
 ): Promise<void> {
   const req = route.request();
   const resourceType = req.resourceType();
-  let currentMethod = req.method().toUpperCase();
+  const currentMethod = req.method().toUpperCase();
   const rawHeaders = await req.allHeaders().catch(() => req.headers());
-  let currentHeaders: Record<string, string> = {};
+  const currentHeaders: Record<string, string> = {};
 
   for (const [k, v] of Object.entries(rawHeaders)) {
     const lower = k.toLowerCase();
@@ -814,7 +943,46 @@ export async function fulfillViaPinnedAddress(
     }
   }
 
-  let currentBody = currentMethod !== 'GET' && currentMethod !== 'HEAD' ? req.postDataBuffer() : null;
+  const requestBody = currentMethod !== 'GET' && currentMethod !== 'HEAD' ? req.postDataBuffer() : null;
+  const requestBodyBytes = requestBody?.length ?? 0;
+  if (requestBodyBytes > MAX_PINNED_REQUEST_BODY_BYTES) {
+    throw new Error(
+      `Network policy violation: request body of ${requestBodyBytes} bytes exceeds the ${MAX_PINNED_REQUEST_BODY_BYTES} byte pinned proxy limit.`
+    );
+  }
+  // Reserve the body against the per-context aggregate budget BEFORE queueing for a proxy slot,
+  // so queued requests cannot hold bodies outside the budget.
+  const proxyBudget = options?.proxyBudget;
+  if (proxyBudget && requestBodyBytes > 0) {
+    if (proxyBudget.inFlightBytes + requestBodyBytes > proxyBudget.maxInFlightBytes) {
+      throw new Error(
+        `Network policy violation: pinned proxy aggregate memory budget exceeded by a request body (${proxyBudget.maxInFlightBytes} bytes).`
+      );
+    }
+    proxyBudget.inFlightBytes += requestBodyBytes;
+  }
+  try {
+    await followPinnedHops(route, context, validated, currentMethod, currentHeaders, requestBody, resourceType, options);
+  } finally {
+    if (proxyBudget && requestBodyBytes > 0) {
+      proxyBudget.inFlightBytes = Math.max(0, proxyBudget.inFlightBytes - requestBodyBytes);
+    }
+  }
+}
+
+async function followPinnedHops(
+  route: Route,
+  context: BrowserContext,
+  validated: ValidatedBrowserTarget,
+  initialMethod: string,
+  initialHeaders: Record<string, string>,
+  initialBody: Buffer | null,
+  resourceType: string,
+  options?: FulfillPinnedOptions
+): Promise<void> {
+  let currentMethod = initialMethod;
+  let currentHeaders = initialHeaders;
+  let currentBody = initialBody;
   let currentValidated = validated;
   // Chromium used to apply the context's ignoreHTTPSErrors itself; the pinned transport now does,
   // for CLI / local callers only. A strictTls policy (MCP mode) always verifies certificates.
@@ -900,6 +1068,19 @@ export async function fulfillViaPinnedAddress(
       continue;
     }
 
+    // The response is fulfilled on the ORIGINAL request URL, so the page treats it as coming from
+    // that origin. When redirects moved the request to another origin, hand the body over only
+    // when that origin's CORS policy would have let the requester read it.
+    if (currentValidated.parsed.origin !== validated.parsed.origin) {
+      const allowOrigin = (response.headers['access-control-allow-origin'] ?? '').trim();
+      const requesterOrigin = requesterOriginOf(route, initialHeaders, validated);
+      if (allowOrigin !== '*' && allowOrigin !== requesterOrigin) {
+        throw new Error(
+          `Network policy violation: cross-origin redirect response from ${currentValidated.parsed.origin} is not CORS-approved for ${requesterOrigin}.`
+        );
+      }
+    }
+
     await route.fulfill({
       status: response.status,
       headers: response.headers,
@@ -907,6 +1088,29 @@ export async function fulfillViaPinnedAddress(
     });
     return;
   }
+}
+
+/** Origin of the document that issued the intercepted request (frame, then Origin header, then the URL). */
+function requesterOriginOf(
+  route: Route,
+  initialHeaders: Record<string, string>,
+  validated: ValidatedBrowserTarget
+): string {
+  try {
+    const frameUrl = route.request().frame()?.url();
+    if (frameUrl && /^https?:\/\//i.test(frameUrl)) return new URL(frameUrl).origin;
+  } catch {
+    /* detached frame or service-worker request */
+  }
+  const originHeader = initialHeaders['origin'];
+  if (originHeader && originHeader !== 'null') {
+    try {
+      return new URL(originHeader).origin;
+    } catch {
+      /* malformed Origin header */
+    }
+  }
+  return validated.parsed.origin;
 }
 
 /**

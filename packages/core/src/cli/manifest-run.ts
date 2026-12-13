@@ -155,8 +155,10 @@ export async function runManifestInit(
   });
 
   const serialized = `${JSON.stringify(manifest, null, 2)}\n`;
+  // A local client manifest (staging URL, roles, workflows) is owner-only, like other host state.
   const writtenPath = await safeWriteFileWithinRoot(canonicalRepoRoot, relOut, serialized, {
-    mode: 0o644,
+    mode: 0o600,
+    dirMode: 0o700,
     trustedBaseDir: canonicalRepoRoot,
   });
 

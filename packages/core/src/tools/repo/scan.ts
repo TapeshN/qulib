@@ -75,7 +75,7 @@ async function probeCiWithinBudget(
 
   let canonicalRoot: string;
   try {
-    canonicalRoot = await realpath(repoPath);
+    canonicalRoot = await tracker.getCanonicalRoot();
   } catch {
     return {
       status: 'unknown',
@@ -232,6 +232,43 @@ function extractCoveredPaths(content: string): string[] {
   return [...out];
 }
 
+const MAX_METHOD_EVIDENCE_PER_TEST = 200;
+const EVIDENCE_PATH = String.raw`(\/[a-zA-Z0-9\/_\-\[\]:.{}$]*)`;
+const Q = String.raw`['"\x60]`;
+const METHOD_EVIDENCE_PATTERNS: ReadonlyArray<{ re: RegExp; method: number; path: number }> = [
+  // request(app).post('/x'), axios.delete('/x'), request.patch('/x'), page.request.put('/x')
+  { re: new RegExp(String.raw`\.(get|head|post|put|patch|delete)\s*\(\s*${Q}${EVIDENCE_PATH}${Q}`, 'gi'), method: 1, path: 2 },
+  // cy.request('POST', '/x')
+  { re: new RegExp(String.raw`\brequest\s*\(\s*${Q}(GET|HEAD|POST|PUT|PATCH|DELETE)${Q}\s*,\s*${Q}${EVIDENCE_PATH}${Q}`, 'gi'), method: 1, path: 2 },
+  // fetch('/x', { method: 'DELETE' })
+  { re: new RegExp(String.raw`\bfetch\s*\(\s*${Q}${EVIDENCE_PATH}${Q}\s*,\s*\{[^}]*?\bmethod\s*:\s*${Q}(GET|HEAD|POST|PUT|PATCH|DELETE)${Q}`, 'gi'), method: 2, path: 1 },
+  // { method: 'PATCH', url: '/x' }
+  { re: new RegExp(String.raw`\{[^}]*?\bmethod\s*:\s*${Q}(GET|HEAD|POST|PUT|PATCH|DELETE)${Q}[^}]*?\burl\s*:\s*${Q}${EVIDENCE_PATH}${Q}`, 'gi'), method: 1, path: 2 },
+  // { url: '/x', method: 'PATCH' }
+  { re: new RegExp(String.raw`\{[^}]*?\burl\s*:\s*${Q}${EVIDENCE_PATH}${Q}[^}]*?\bmethod\s*:\s*${Q}(GET|HEAD|POST|PUT|PATCH|DELETE)${Q}`, 'gi'), method: 2, path: 1 },
+];
+
+type TestMethodEvidence = NonNullable<RepoAnalysis['testFiles'][number]['methodEvidence']>[number];
+
+/** Extract visible HTTP method + path evidence from a test source (see TestFileSchema.methodEvidence). */
+function extractMethodEvidence(content: string): TestMethodEvidence[] {
+  const seen = new Set<string>();
+  const out: TestMethodEvidence[] = [];
+  for (const { re, method, path } of METHOD_EVIDENCE_PATTERNS) {
+    for (const m of content.matchAll(re)) {
+      const verb = (m[method] ?? '').toUpperCase() as TestMethodEvidence['method'];
+      const p = m[path];
+      if (!p || !verb) continue;
+      const key = `${verb} ${p}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ method: verb, path: p });
+      if (out.length >= MAX_METHOD_EVIDENCE_PER_TEST) return out;
+    }
+  }
+  return out;
+}
+
 export async function scanRepo(repoPath: string, budgetOverrides?: RepoScanBudgetOptions): Promise<RepoAnalysis> {
   const tracker = new RepoScanBudgetTracker(repoPath, budgetOverrides);
   const routes: RepoAnalysis['routes'] = [];
@@ -368,10 +405,12 @@ export async function scanRepo(repoPath: string, budgetOverrides?: RepoScanBudge
     const content = await tracker.readBoundedTextFile(file);
     if (content === null) continue;
     const rel = toPosix(relative(repoPath, file));
+    const methodEvidence = extractMethodEvidence(content);
     testFiles.push({
       file: rel,
       type: detectTestType(rel, content),
       coveredPaths: extractCoveredPaths(content),
+      ...(methodEvidence.length > 0 ? { methodEvidence } : {}),
     });
   }
 
