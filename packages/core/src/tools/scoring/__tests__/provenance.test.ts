@@ -188,3 +188,31 @@ test('WITNESS_TAXONOMY is pinned and non-empty', () => {
   assert.ok(WITNESS_TAXONOMY.length >= 5);
   assert.ok(WITNESS_TAXONOMY.every((w) => w.requiredWitness.length > 0));
 });
+
+test('computeProvenanceScore: zero WSR threshold with receiptless evidence is still NO-SHIP', () => {
+  const input = {
+    subject: { kind: 'release' as const, ref: 'v1.0.0', tenantId: 'default' },
+    evidence: [
+      makeItem({ source: 'live-app-quality', collector: { tool: 'qulib.analyze' } }),
+      makeItem({ source: 'ci-results', collector: { tool: 'self-report' } }),
+    ],
+    policy: { wsrShipThreshold: 0 },
+  };
+  // requireReceipts mirrors the MCP provenance tools: no receipts → everything is claimed.
+  const ps = computeProvenanceScore(input, REF_TIME, { requireReceipts: true });
+  assert.equal(ps.witnessedMass, 0);
+  assert.equal(ps.wsr, 0);
+  assert.equal(ps.shipGate, 'no-ship', 'ship requires positive witnessed mass regardless of threshold');
+  assert.ok(ps.honestyNotes.some((n) => /NO-SHIP/i.test(n)));
+});
+
+test('computeProvenanceScore: zero threshold with some witnessed mass may ship', () => {
+  const input = {
+    subject: { kind: 'release' as const, ref: 'v1.0.0', tenantId: 'default' },
+    evidence: [makeItem({ source: 'live-app-quality', collector: { tool: 'qulib.analyze' } })],
+    policy: { wsrShipThreshold: 0 },
+  };
+  const ps = computeProvenanceScore(input, REF_TIME);
+  assert.ok(ps.witnessedMass > 0);
+  assert.equal(ps.shipGate, 'ship');
+});

@@ -8,7 +8,7 @@
  *
  * where W = witnessed mass, C = claimed mass, S = stale mass.
  *
- * Ship gate: shipGate='no-ship' when WSR < policy.wsrShipThreshold.
+ * Ship gate: shipGate='no-ship' when WSR < policy.wsrShipThreshold or witnessed mass is zero.
  */
 
 import type { EvidenceItem } from '../../schemas/confidence.schema.js';
@@ -362,8 +362,11 @@ function buildHonestyNotes(
 
   if (shipGate === 'no-ship') {
     const thresholdPct = Math.round(policy.wsrShipThreshold * 100);
+    const noWitness = !graded.some((g) => g.stateClass === 'witnessed');
     notes.push(
-      `Ship gate NO-SHIP: WSR below threshold (${thresholdPct}%). Release green is CLAIMED, not WITNESSED.`
+      noWitness
+        ? `Ship gate NO-SHIP: no witnessed evidence (threshold ${thresholdPct}%). Release green is CLAIMED, not WITNESSED.`
+        : `Ship gate NO-SHIP: WSR below threshold (${thresholdPct}%). Release green is CLAIMED, not WITNESSED.`
     );
   }
 
@@ -416,8 +419,12 @@ export function computeProvenanceScore(
   );
   const { wsr, witnessedMass, claimedMass, staleMass } = computeWsrTotals(gradedEvidence);
 
+  // Fail closed: ship needs positive witnessed mass. A caller-lowered threshold (e.g. 0) must
+  // never turn an all-claimed bundle (WSR=0) into a green gate.
   const shipGate =
-    wsr !== null && wsr >= policy.wsrShipThreshold ? ('ship' as const) : ('no-ship' as const);
+    wsr !== null && witnessedMass > 0 && wsr >= policy.wsrShipThreshold
+      ? ('ship' as const)
+      : ('no-ship' as const);
 
   const witnessCoverage = buildWitnessCoverage(input.changeTypes, gradedEvidence);
   const honestyNotes = buildHonestyNotes(
