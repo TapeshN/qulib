@@ -44,6 +44,7 @@ import {
   assertCredentialFreeCliUrl,
   isLoopbackUrl,
   sanitizeUrlForOutput,
+  sanitizeUrlPathname,
   defaultMcpStorageStateRoot,
   defaultMcpCredentialsRoot,
   resolveMcpCredentialsHandle,
@@ -1538,6 +1539,35 @@ const DetectPromptLeakageInputSchema = z.object({
     .describe('Response headers from the page request, as a flat string→string map.'),
 });
 
+/**
+ * The path is only a label, but a caller can pass a credential-bearing one (`/reset/<token>`).
+ * The text redactor templates credential segments only inside full URLs, so template a bare path
+ * here before it is logged, handed to the detector (gap paths) or echoed in the result.
+ */
+function safePromptLeakagePathLabel(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (/^https?:\/\//i.test(trimmed)) return sanitizeUrlForOutput(trimmed);
+  const withoutQuery = trimmed.split('?')[0]!.split('#')[0]!;
+  return sanitizeUrlPathname(withoutQuery);
+}
+
+export async function handleDetectPromptLeakage(input: z.infer<typeof DetectPromptLeakageInputSchema>) {
+  const { bodySnippet, headers } = input;
+  const path = safePromptLeakagePathLabel(input.path);
+  try {
+    log.info(`qulib_detect_prompt_leakage path=${path}`);
+    const gaps = detectPromptLeakage({ path, bodySnippet, headers });
+    log.info(`qulib_detect_prompt_leakage done gapsFound=${gaps.length}`);
+    return {
+      content: [{ type: 'text' as const, text: JSON.stringify({ path, gapsFound: gaps.length, gaps }, null, 2) }],
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    log.error(`qulib_detect_prompt_leakage failed: ${msg}`);
+    return toolError('QULIB_PROMPT_LEAKAGE_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
 mcpServer.registerTool(
   'qulib_detect_prompt_leakage',
   {
@@ -1545,20 +1575,7 @@ mcpServer.registerTool(
       'Scan a captured page surface (HTML body, inline scripts, HTML comments, meta tags, response headers) for signals that an AI system prompt or agent instructions are inadvertently exposed to the public. Conservative — requires corroborating signals to minimise false positives. Returns an array of prompt-leakage Gaps (may be empty when nothing is detected). Each Gap includes severity (critical/high/medium), evidence, and a remediation recommendation.',
     inputSchema: DetectPromptLeakageInputSchema,
   },
-  async ({ path, bodySnippet, headers }) => {
-    try {
-      log.info(`qulib_detect_prompt_leakage path=${path}`);
-      const gaps = detectPromptLeakage({ path, bodySnippet, headers });
-      log.info(`qulib_detect_prompt_leakage done gapsFound=${gaps.length}`);
-      return {
-        content: [{ type: 'text', text: JSON.stringify({ path, gapsFound: gaps.length, gaps }, null, 2) }],
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      log.error(`qulib_detect_prompt_leakage failed: ${msg}`);
-      return toolError('QULIB_PROMPT_LEAKAGE_FAILED', msg, safeErrorDetail(err));
-    }
-  }
+  async (input) => handleDetectPromptLeakage(input)
 );
 
 const BugReportSeverityMcpSchema = z.enum(['critical', 'high', 'medium', 'low']);
