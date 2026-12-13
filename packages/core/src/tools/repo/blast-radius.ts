@@ -4,6 +4,13 @@ import { lstat, realpath } from 'node:fs/promises';
 import { posix, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { parseAllowedFilesystemRootsEnv, readBoundedRegularFile } from '../../security/bounded-read.js';
+import {
+  filterNamesFromAttributes,
+  findUnsafeGitConfigDirective,
+  hardenedGitConfigArgs,
+  hardenedGitEnv,
+  parseGitConfig,
+} from '../../security/git-hardening.js';
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_GIT_DIFF_TIMEOUT_MS = 10_000;
@@ -47,11 +54,12 @@ export interface ResolveGitChangedFilesOptions {
   allowedRoots?: string[];
 }
 
-const UNSAFE_GIT_CONFIG_DIRECTIVE_RE =
-  /(?:^|\])\s*(?:fsmonitor|clean|smudge|process|textconv|external|sshCommand|askPass)\s*=/im;
-const UNSAFE_GIT_CONFIG_INCLUDE_RE = /\[\s*include(?:if\b|\s*\])/i;
-
-async function inspectGitConfigFile(configPath: string): Promise<void> {
+/**
+ * Inspects one git config file without running git. Missing files are fine; a symlink, a
+ * non-regular file, a file owned by someone else, a file that does not parse, or any executable
+ * directive or include is refused. Filter names the file defines are added to filterNames.
+ */
+async function inspectGitConfigFile(configPath: string, label: string, filterNames: Set<string>): Promise<void> {
   let cfgStat;
   try {
     cfgStat = await lstat(configPath);
@@ -60,21 +68,56 @@ async function inspectGitConfigFile(configPath: string): Promise<void> {
     throw err;
   }
   if (cfgStat.isSymbolicLink() || !cfgStat.isFile()) {
-    throw new Error('Security violation: refusing to run git with symlinked or non-regular .git/config.');
+    throw new Error(`Security violation: refusing to run git with symlinked or non-regular ${label}.`);
   }
   if (process.platform !== 'win32' && typeof process.getuid === 'function' && cfgStat.uid !== process.getuid()) {
-    throw new Error('Security violation: refusing to run git on .git/config owned by a different user.');
+    throw new Error(`Security violation: refusing to run git on ${label} owned by a different user.`);
   }
   const rawCfg = await readBoundedRegularFile(configPath, {
     maxBytes: 256 * 1024,
-    label: '.git/config',
+    label,
   });
-  const foldedCfg = rawCfg.replace(/\\\r?\n/g, '');
-  if (UNSAFE_GIT_CONFIG_DIRECTIVE_RE.test(foldedCfg) || UNSAFE_GIT_CONFIG_INCLUDE_RE.test(foldedCfg)) {
+  let entries;
+  try {
+    entries = parseGitConfig(rawCfg);
+  } catch (err) {
     throw new Error(
-      'Security violation: refusing to run git diff on repository with executable filter/fsmonitor/diff or include directives in .git/config.'
+      `Security violation: refusing to run git on a repository whose ${label} could not be parsed safely (${
+        err instanceof Error ? err.message : String(err)
+      }).`
     );
   }
+  const unsafe = findUnsafeGitConfigDirective(entries);
+  if (unsafe) {
+    throw new Error(
+      `Security violation: refusing to run git diff on a repository whose ${label} sets "${unsafe}" (executable filter/fsmonitor/diff/hook/helper settings and include directives are refused).`
+    );
+  }
+  for (const e of entries) {
+    if (e.section === 'filter' && e.subsection) filterNames.add(e.subsection);
+  }
+}
+
+/**
+ * Every config file git reads from one git directory: `config` and, with
+ * extensions.worktreeConfig, `config.worktree` (for a linked worktree the git directory is
+ * `<common>/worktrees/<name>`, so this is its own config.worktree). Both are inspected whether
+ * or not the extension is on.
+ */
+async function inspectGitDirConfigs(gitDir: string, filterNames: Set<string>): Promise<void> {
+  await inspectGitConfigFile(resolve(gitDir, 'config'), '.git/config', filterNames);
+  await inspectGitConfigFile(resolve(gitDir, 'config.worktree'), '.git config.worktree', filterNames);
+}
+
+async function collectAttributeFilterNames(path: string, filterNames: Set<string>): Promise<void> {
+  try {
+    const st = await lstat(path);
+    if (!st.isFile()) return;
+  } catch {
+    return;
+  }
+  const raw = await readBoundedRegularFile(path, { maxBytes: 256 * 1024, label: 'git attributes' }).catch(() => '');
+  for (const name of filterNamesFromAttributes(raw)) filterNames.add(name);
 }
 
 async function assertPathInsideAllowedRoots(
@@ -101,7 +144,11 @@ async function assertPathInsideAllowedRoots(
   return canonicalCandidate;
 }
 
-async function assertSafeGitMetadata(repoPath: string, allowedRoots?: string[]): Promise<void> {
+async function assertSafeGitMetadata(
+  repoPath: string,
+  allowedRoots: string[] | undefined,
+  filterNames: Set<string>
+): Promise<void> {
   const dotGitPath = resolve(repoPath, '.git');
   let gitStat;
   try {
@@ -117,7 +164,7 @@ async function assertSafeGitMetadata(repoPath: string, allowedRoots?: string[]):
     throw new Error('Security violation: refusing to run git on repository .git owned by a different user.');
   }
   if (gitStat.isDirectory()) {
-    await inspectGitConfigFile(resolve(dotGitPath, 'config'));
+    await inspectGitDirConfigs(dotGitPath, filterNames);
   } else if (gitStat.isFile()) {
     const pointer = await readBoundedRegularFile(dotGitPath, {
       maxBytes: 4096,
@@ -130,7 +177,7 @@ async function assertSafeGitMetadata(repoPath: string, allowedRoots?: string[]):
         allowedRoots,
         'discovered .git gitdir pointer'
       );
-      await inspectGitConfigFile(resolve(resolvedGitDir, 'config'));
+      await inspectGitDirConfigs(resolvedGitDir, filterNames);
       const commonDirFile = resolve(resolvedGitDir, 'commondir');
       if (existsSync(commonDirFile)) {
         const commonRel = (
@@ -142,7 +189,7 @@ async function assertSafeGitMetadata(repoPath: string, allowedRoots?: string[]):
             allowedRoots,
             'discovered .git commondir'
           );
-          await inspectGitConfigFile(resolve(resolvedCommonDir, 'config'));
+          await inspectGitDirConfigs(resolvedCommonDir, filterNames);
         }
       }
     }
@@ -158,20 +205,14 @@ export async function resolveGitChangedFiles(
   const absRepoPath = resolve(repoPath);
   const canonicalRepoPath = await realpath(absRepoPath).catch(() => absRepoPath);
   const effectiveAllowedRoots = options.allowedRoots ?? parseAllowedFilesystemRootsEnv();
-  await assertSafeGitMetadata(canonicalRepoPath, effectiveAllowedRoots);
+  // Filter names seen in config and attributes; each gets an empty command on the git command
+  // line, so even a filter the static guard could not see is a no-op.
+  const filterNames = new Set<string>();
+  await assertSafeGitMetadata(canonicalRepoPath, effectiveAllowedRoots, filterNames);
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_DIFF_TIMEOUT_MS;
   const gitBinary = options.gitBinary ?? 'git';
-  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
-  const safeGitFlags = [
-    '-c',
-    'core.fsmonitor=false',
-    '-c',
-    'diff.external=',
-    '-c',
-    'diff.relative=false',
-    '-c',
-    'core.hooksPath=/dev/null',
-  ];
+  const gitEnv = hardenedGitEnv();
+  const safeGitFlags = hardenedGitConfigArgs();
 
   // Discover canonical Git top-level, git-dir, and git-common-dir FIRST so a nested allowed
   // subdirectory or `.git` gitfile pointer cannot escape into an unauthorized parent/external
@@ -223,19 +264,23 @@ export async function resolveGitChangedFiles(
   );
 
   if (discoveredToplevel !== canonicalRepoPath) {
-    await assertSafeGitMetadata(discoveredToplevel, effectiveAllowedRoots);
+    await assertSafeGitMetadata(discoveredToplevel, effectiveAllowedRoots, filterNames);
   }
-  await inspectGitConfigFile(resolve(discoveredGitDir, 'config'));
+  await inspectGitDirConfigs(discoveredGitDir, filterNames);
   if (discoveredGitCommonDir !== discoveredGitDir) {
-    await inspectGitConfigFile(resolve(discoveredGitCommonDir, 'config'));
+    await inspectGitDirConfigs(discoveredGitCommonDir, filterNames);
   }
+  await collectAttributeFilterNames(resolve(discoveredToplevel, '.gitattributes'), filterNames);
+  await collectAttributeFilterNames(resolve(discoveredGitDir, 'info', 'attributes'), filterNames);
+  await collectAttributeFilterNames(resolve(discoveredGitCommonDir, 'info', 'attributes'), filterNames);
+  const diffGitFlags = hardenedGitConfigArgs(filterNames);
 
   let stdout: string;
   try {
     ({ stdout } = await execFileAsync(
       gitBinary,
       [
-        ...safeGitFlags,
+        ...diffGitFlags,
         '-C',
         canonicalRepoPath,
         'diff',
