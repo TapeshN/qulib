@@ -106,3 +106,132 @@ describe('Review follow-up 1 — a 307 on the credential POST cannot carry the c
     }
   });
 });
+
+/** An IdP the operator approved: serves `/signin` (POST form to `/finish`) and returns to the app on success. */
+async function startApprovedIdp(appRef: { url: string }) {
+  return startRecordingServer((req, res, body) => {
+    if (req.method === 'POST' && req.url === '/finish') {
+      const ok = body.includes(encodeURIComponent(CREDS.password));
+      res.writeHead(302, { location: `${appRef.url}/home?ok=${ok ? 1 : 0}` });
+      res.end();
+      return;
+    }
+    if (req.url?.startsWith('/signin') || req.url?.startsWith('/step2')) {
+      html(res, LOGIN_FORM('/finish'));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+}
+
+async function startAttacker() {
+  return startRecordingServer((req, res) => {
+    if (req.method === 'POST') {
+      html(res, 'captured');
+      return;
+    }
+    html(res, LOGIN_FORM('/capture'));
+  });
+}
+
+type AppPage = (ctx: { target: string }) => string;
+
+/** App whose `/login` serves `loginPage(target)`; `/home` is the post-login landing page. */
+async function startApp(loginPage: AppPage, targetRef: { url: string }, extra?: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => boolean) {
+  return startRecordingServer((req, res) => {
+    if (extra?.(req, res)) return;
+    if (req.url?.startsWith('/home')) {
+      html(res, '<h1 id="home">Home</h1>');
+      return;
+    }
+    html(res, loginPage({ target: targetRef.url }));
+  });
+}
+
+async function expectRefusedWithoutLeak(loginPage: AppPage, opts: { extra?: Parameters<typeof startApp>[2] } = {}) {
+  const attacker = await startAttacker();
+  const app = await startApp(loginPage, attacker, opts.extra);
+  try {
+    const started = Date.now();
+    await withBrowser(async (browser) => {
+      await assert.rejects(
+        () => createAuthenticatedContext(browser, formLogin(`${app.url}/login`), 8_000, app.url, { allowPrivateTargets: true }),
+        (err: Error) => {
+          assert.match(err.message, /unapproved origin/i);
+          assert.ok(err.message.includes(new URL(attacker.url).origin), err.message);
+          return true;
+        }
+      );
+    });
+    assert.ok(Date.now() - started < 7_000, 'the refusal must come from the origin check, not from a login timeout');
+    assert.deepEqual(credentialLeaks(attacker, CREDS), [], 'the outside origin must receive no credential');
+  } finally {
+    await Promise.all([app.close(), attacker.close()]);
+  }
+}
+
+async function expectApprovedIdpLogsIn(loginPage: AppPage, opts: { extra?: Parameters<typeof startApp>[2] } = {}) {
+  const appRef = { url: '' };
+  const idp = await startApprovedIdp(appRef);
+  const app = await startApp(loginPage, idp, opts.extra);
+  appRef.url = app.url;
+  try {
+    await withBrowser(async (browser) => {
+      const ctx = await createAuthenticatedContext(
+        browser,
+        formLogin(`${app.url}/login`, {
+          allowedAuthOrigins: [idp.url],
+          allowInitialIdpRedirect: true,
+          successIndicator: { urlContains: '/home?ok=1' },
+        }),
+        8_000,
+        app.url,
+        { allowPrivateTargets: true }
+      );
+      await ctx.close();
+    });
+    assert.equal(idp.requests.filter((r) => r.method === 'POST' && r.url === '/finish').length, 1);
+  } finally {
+    await Promise.all([app.close(), idp.close()]);
+  }
+}
+
+const META_REFRESH: AppPage = ({ target }) =>
+  `<meta http-equiv="refresh" content="0; url=${target}/signin"><p>Redirecting…</p>`;
+const JS_LOCATION: AppPage = ({ target }) =>
+  `<p>Loading…</p><script>window.addEventListener('load', () => setTimeout(() => { window.location.href = '${target}/signin'; }, 150));</script>`;
+const TWO_STEP_THEN_REDIRECT: AppPage = ({ target }) => `
+  <form id="step1" action="JavaScript:void(0);">
+    <input id="email" type="email" name="email" />
+    <button id="next" type="submit">Next</button>
+  </form>
+  <script>
+    document.getElementById('step1').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const r = await fetch('/step1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: document.getElementById('email').value }) });
+      if (r.ok) window.location.href = '${target}/step2';
+    });
+  </script>`;
+const step1Endpoint: Parameters<typeof startApp>[2] = (req, res) => {
+  if (req.method === 'POST' && req.url === '/step1') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"ok":true}');
+    return true;
+  }
+  return false;
+};
+
+describe('Review follow-up 3a — a redirect issued after the login page loaded', () => {
+  it('refuses a meta-refresh to an unapproved origin', () => expectRefusedWithoutLeak(META_REFRESH));
+  it('refuses a JS location change to an unapproved origin', () => expectRefusedWithoutLeak(JS_LOCATION));
+  it('positive control: a meta-refresh to an approved IdP logs in', () => expectApprovedIdpLogsIn(META_REFRESH));
+  it('positive control: a JS location change to an approved IdP logs in', () => expectApprovedIdpLogsIn(JS_LOCATION));
+});
+
+describe('Review follow-up 3c — a redirect after step 1 of a two-step login', () => {
+  it('refuses when step 1 hands off to an unapproved origin for the password', () =>
+    expectRefusedWithoutLeak(TWO_STEP_THEN_REDIRECT, { extra: step1Endpoint }));
+  it('positive control: step 1 handing off to an approved IdP for the password logs in', () =>
+    expectApprovedIdpLogsIn(TWO_STEP_THEN_REDIRECT, { extra: step1Endpoint }));
+});

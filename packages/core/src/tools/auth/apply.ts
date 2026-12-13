@@ -289,6 +289,25 @@ async function createAuthenticatedContextInternal(
     return new Error(`${prefix} unapproved origin "${origin}".${hint}`);
   };
 
+  // The firewall records every blocked hop here and wakes any wait that is in progress, so a
+  // blocked redirect (meta-refresh, JS location, step-1 hand-off, post-submit 3xx) is reported as
+  // the refusal it is, immediately, instead of surfacing later as a login timeout.
+  let signalEgressBlocked: (origin: string) => void = () => {};
+  const egressBlocked = new Promise<string>((resolve) => {
+    signalEgressBlocked = resolve;
+  });
+  const markEgressBlocked = (origin: string): void => {
+    abortedCrossOriginEgress = origin;
+    signalEgressBlocked(origin);
+  };
+  const raceEgressBlocked = <T>(wait: Promise<T>, prefix: string): Promise<T> =>
+    Promise.race([
+      wait,
+      egressBlocked.then((origin): never => {
+        throw unapprovedOriginRefusal(origin, prefix);
+      }),
+    ]);
+
   // Block all WebSockets during login flow unconditionally
   if (typeof context.routeWebSocket === 'function') {
     await context.routeWebSocket(/.*/, async (ws) => {
@@ -327,7 +346,7 @@ async function createAuthenticatedContextInternal(
     // whose origin is outside approvedOrigins so hostile login JS cannot exfiltrate
     // typed secrets via cross-origin GET beacons or subresources.
     if (credentialLockdownActive && !approvedOrigins.has(parsed.origin)) {
-      abortedCrossOriginEgress = parsed.origin;
+      markEgressBlocked(parsed.origin);
       await route.abort('accessdenied');
       return;
     }
@@ -344,7 +363,7 @@ async function createAuthenticatedContextInternal(
 
     // Every document (main frame, iframe, popup) must stay on approvedOrigins, before and after lockdown.
     if (resourceType === 'document' && !approvedOrigins.has(parsed.origin)) {
-      abortedCrossOriginEgress = parsed.origin;
+      markEgressBlocked(parsed.origin);
       await route.abort('accessdenied');
       return;
     }
@@ -353,7 +372,7 @@ async function createAuthenticatedContextInternal(
     // allow ONLY POST to approvedOrigins during submission (capped at MAX_LOGIN_POST_REQUESTS), never PUT/DELETE/PATCH.
     if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
       if (!approvedOrigins.has(parsed.origin)) {
-        abortedCrossOriginEgress = parsed.origin;
+        markEgressBlocked(parsed.origin);
         await route.abort('accessdenied');
         return;
       }
@@ -388,7 +407,7 @@ async function createAuthenticatedContextInternal(
         readOnlyMode: false,
         assertRedirectAllowed: (nextUrl, nextMethod) => {
           if (!approvedOrigins.has(nextUrl.origin)) {
-            abortedCrossOriginEgress = nextUrl.origin;
+            markEgressBlocked(nextUrl.origin);
             throw new Error(
               `Network policy violation: unapproved login redirect origin "${nextUrl.origin}".`
             );
@@ -485,7 +504,10 @@ async function createAuthenticatedContextInternal(
     const visibleLocator = (sel: string) => page.locator(sel).filter({ visible: true }).first();
 
     // Deterministically wait for the username/email input to mount (supports async SPA & Azure B2C <div id="api"> injection)
-    await visibleLocator(usernameSelector).waitFor({ state: 'visible', timeout: timeoutMs });
+    await raceEgressBlocked(
+      visibleLocator(usernameSelector).waitFor({ state: 'visible', timeout: timeoutMs }),
+      'Refusing credential interaction: login redirected or attempted egress to'
+    );
 
     if (abortedCrossOriginEgress) {
       throw unapprovedOriginRefusal(
@@ -551,7 +573,10 @@ async function createAuthenticatedContextInternal(
         );
       }
 
-      await visibleLocator(passwordSelector).waitFor({ state: 'visible', timeout: timeoutMs });
+      await raceEgressBlocked(
+        visibleLocator(passwordSelector).waitFor({ state: 'visible', timeout: timeoutMs }),
+        'Refusing credential submission: step-1 login attempted egress or redirect to'
+      );
       loginSubmitAllowed = false;
 
       if (abortedCrossOriginEgress) {
@@ -602,14 +627,16 @@ async function createAuthenticatedContextInternal(
     const visibleSelector = auth.successIndicator?.selectorVisible;
 
     if (urlFragment) {
-      await page.waitForURL((url) => url.toString().includes(urlFragment), {
-        timeout: timeoutMs,
-      });
+      await raceEgressBlocked(
+        page.waitForURL((url) => url.toString().includes(urlFragment), { timeout: timeoutMs }),
+        'Refusing credential submission: post-submit traffic targeted'
+      );
     } else if (expectedAppOrigin && preSubmitOrigin !== expectedAppOrigin) {
       // Cross-origin IdP / OIDC / Azure B2C form_post flow: deterministically wait until callback returns to app origin
-      await page.waitForURL((url) => url.origin === expectedAppOrigin, {
-        timeout: timeoutMs,
-      });
+      await raceEgressBlocked(
+        page.waitForURL((url) => url.origin === expectedAppOrigin, { timeout: timeoutMs }),
+        'Refusing credential submission: post-submit traffic targeted'
+      );
     } else if (!visibleSelector) {
       // Same-origin login without explicit successIndicator: let XHR / redirect Set-Cookie settle deterministically
       await page
@@ -618,10 +645,10 @@ async function createAuthenticatedContextInternal(
     }
 
     if (visibleSelector) {
-      await page.waitForSelector(visibleSelector, {
-        timeout: timeoutMs,
-        state: 'visible',
-      });
+      await raceEgressBlocked(
+        page.waitForSelector(visibleSelector, { timeout: timeoutMs, state: 'visible' }),
+        'Refusing credential submission: post-submit traffic targeted'
+      );
     }
 
     if (abortedUnsafeGetCredential) {
