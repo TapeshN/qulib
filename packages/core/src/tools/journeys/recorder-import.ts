@@ -132,6 +132,7 @@ import { RecorderFlowSchema, type RecorderFlow, type RecorderStep } from '../../
 import { isCypressTypeableKey, isSingleTypeableCharacter } from '../../adapters/cypress-special-keys.js';
 import {
   SCENARIO_REDACTED_CREDENTIAL_PLACEHOLDER,
+  isVerifiedBenignInputTarget,
   sanitizeScenarioCredentials,
 } from '../../security/scenario-sanitizer.js';
 import { sanitizeUrlPathname } from '../../security/url-safety.js';
@@ -445,10 +446,18 @@ export function importRecorderFlow(raw: unknown): RecorderImportResult {
         lastTarget = pick.selector;
         const rawValue = step.value ?? '';
         const sensitiveField = isSensitiveRecorderField(step.selectors, pick.selector, rawValue);
-        const value = sensitiveField ? RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER : rawValue;
+        // A recorded value is kept only when the field is verifiably non-secret; an opaque field
+        // (`#f2`) may hold a password that no selector or value pattern would ever flag.
+        const unverifiedField =
+          !sensitiveField && !isVerifiedBenignInputTarget([pick.selector, ...(step.selectors ?? []).flat()], rawValue);
+        const value = sensitiveField || unverifiedField ? RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER : rawValue;
         if (sensitiveField && rawValue.length > 0) {
           warnings.push(
             `change step at index ${index}: redacted sensitive input value for ${describeSelector(pick)} — replace ${RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER} with an environment-variable fixture`
+          );
+        } else if (unverifiedField) {
+          warnings.push(
+            `change step at index ${index}: redacted input value for ${describeSelector(pick)} because the field is not recognised as non-secret — replace ${RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER} with a fixture value`
           );
         }
         steps.push({

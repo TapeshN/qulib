@@ -105,6 +105,29 @@ function looksLikeHighEntropySecretValue(raw: string): boolean {
   return classes >= 3;
 }
 
+/**
+ * True only when a typed value is verifiably non-secret: no selector names a sensitive field, the
+ * value does not look like a secret, and some selector names an explicitly benign field (search,
+ * quantity, country, ...) or an identifier field receiving an email address. Anything else is
+ * treated as potential credential input by callers that cannot see the field itself (Recorder
+ * imports), so an opaque `#f2` holding a low-entropy password never reaches generated source.
+ */
+export function isVerifiedBenignInputTarget(selectors: readonly string[], value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  const isBenignEmailField = EMAIL_VALUE_RE.test(trimmed) && selectors.some((s) => IDENTIFIER_FIELD_RE.test(s));
+  if (isBenignEmailField) return true;
+  if (selectors.some((s) => SENSITIVE_FIELD_RE.test(s))) return false;
+  if (
+    SECRET_LIKE_VALUE_RE.test(trimmed) ||
+    looksLikeHighEntropySecretValue(trimmed) ||
+    redactSecretsInText(value) !== value
+  ) {
+    return false;
+  }
+  return selectors.some((s) => BENIGN_SEMANTIC_FIELD_RE.test(s));
+}
+
 function addTaintCandidate(tainted: Set<string>, raw: string, registerGlobally = true): void {
   const trimmed = raw.trim();
   if (trimmed.length < 4) return;
