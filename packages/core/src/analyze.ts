@@ -117,6 +117,9 @@ async function analyzeAppWithinTaintContext(options: AnalyzeOptions): Promise<An
         requireOwnerOnly: effectiveConfig.auth.requireOwnerOnly,
         allowedOrigins: effectiveConfig.auth.allowedOrigins,
         strictAllEntriesApproved: effectiveConfig.auth.strictAllEntriesApproved ?? true,
+        ...(effectiveConfig.auth.requireExactCookieHosts !== undefined && {
+          requireExactCookieHosts: effectiveConfig.auth.requireExactCookieHosts,
+        }),
         networkPolicy: effectiveConfig.networkPolicy,
         readOnlyMode: effectiveConfig.readOnlyMode,
       }

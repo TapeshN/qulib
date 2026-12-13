@@ -683,6 +683,8 @@ export async function handleAnalyzeApp(
               allowedRootDir: defaultMcpStorageStateRoot(),
               requireOwnerOnly: true,
               strictAllEntriesApproved: true,
+              // A caller-named handle must never send a parent-domain cookie to a caller-chosen sibling.
+              requireExactCookieHosts: true,
               ...(verifiedAuthOrigins && { allowedOrigins: verifiedAuthOrigins }),
             }
           : undefined;
@@ -3007,6 +3009,7 @@ export async function handleDiscoverSuite(
         allowedRootDir: defaultMcpStorageStateRoot(),
         requireOwnerOnly: true,
         strictAllEntriesApproved: true,
+        requireExactCookieHosts: true,
         ...(verifiedAuthOrigins ? { allowedOrigins: verifiedAuthOrigins } : {}),
       };
     }

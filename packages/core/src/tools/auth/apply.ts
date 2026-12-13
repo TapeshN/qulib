@@ -232,6 +232,9 @@ async function createAuthenticatedContextInternal(
       targetUrl: targetBaseUrl,
       allowedOrigins: auth.allowedOrigins,
       strictAllEntriesApproved: auth.strictAllEntriesApproved ?? true,
+      ...(auth.requireExactCookieHosts !== undefined && {
+        requireExactCookieHosts: auth.requireExactCookieHosts,
+      }),
     });
     if (loaded.state) {
       for (const c of loaded.state.cookies) {

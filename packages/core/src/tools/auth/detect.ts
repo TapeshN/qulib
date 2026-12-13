@@ -513,6 +513,10 @@ export async function validateStorageState(
       targetUrl: url,
       allowedOrigins: securityOptions.allowedOrigins,
       strictAllEntriesApproved: securityOptions.strictAllEntriesApproved ?? true,
+      // The handle root was dropped above (storageAbs is already confined), so carry its
+      // exact-host cookie binding forward explicitly.
+      requireExactCookieHosts:
+        securityOptions.requireExactCookieHosts ?? Boolean(securityOptions.allowedRootDir),
     });
     filteredState = loaded.state;
   } catch (err) {
