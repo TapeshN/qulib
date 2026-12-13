@@ -12,9 +12,18 @@ export interface RepoScanBudgetOptions {
   maxAggregateBytes?: number;
   maxScanDurationMs?: number;
   signal?: AbortSignal;
+  /**
+   * The caller asserts `repoPath` is the canonical directory it already authorised (for example
+   * against `QULIB_MCP_ALLOWED_ROOTS`). The scan is pinned to that exact path: it refuses to run
+   * if the path no longer resolves to itself (a component was swapped for a symlink), and file
+   * reads must resolve inside it.
+   */
+  requireCanonicalRoot?: boolean;
 }
 
-export const DEFAULT_REPO_SCAN_BUDGETS: Required<Omit<RepoScanBudgetOptions, 'signal'>> = {
+type RepoScanNumericBudgets = Required<Omit<RepoScanBudgetOptions, 'signal' | 'requireCanonicalRoot'>>;
+
+export const DEFAULT_REPO_SCAN_BUDGETS: RepoScanNumericBudgets = {
   maxDepth: 12,
   maxFilesPerGlob: 2000,
   maxEntriesVisited: 15_000,
@@ -30,9 +39,10 @@ export const DEFAULT_REPO_SCAN_BUDGETS: Required<Omit<RepoScanBudgetOptions, 'si
  * `discoverApiSurface`, `computeBlastRadius`).
  */
 export class RepoScanBudgetTracker {
-  readonly budgets: Required<Omit<RepoScanBudgetOptions, 'signal'>>;
+  readonly budgets: RepoScanNumericBudgets;
   readonly signal?: AbortSignal;
   readonly repoRootAbs: string;
+  readonly requireCanonicalRoot: boolean;
   private canonicalRepoRoot: string | null = null;
   private readonly startedAt: number;
   filesRead = 0;
@@ -46,8 +56,9 @@ export class RepoScanBudgetTracker {
 
   constructor(repoPath: string, overrides?: RepoScanBudgetOptions) {
     this.repoRootAbs = resolve(repoPath);
-    const { signal, ...numericOverrides } = overrides ?? {};
+    const { signal, requireCanonicalRoot, ...numericOverrides } = overrides ?? {};
     this.signal = signal;
+    this.requireCanonicalRoot = requireCanonicalRoot === true;
     this.budgets = { ...DEFAULT_REPO_SCAN_BUDGETS, ...numericOverrides };
     this.startedAt = Date.now();
   }
@@ -91,9 +102,37 @@ export class RepoScanBudgetTracker {
 
   private async ensureCanonicalRoot(): Promise<string> {
     if (this.canonicalRepoRoot === null) {
-      this.canonicalRepoRoot = await realpath(this.repoRootAbs);
+      if (this.requireCanonicalRoot) {
+        await this.assertRootUnchanged();
+        this.canonicalRepoRoot = this.repoRootAbs;
+      } else {
+        this.canonicalRepoRoot = await realpath(this.repoRootAbs);
+      }
     }
     return this.canonicalRepoRoot;
+  }
+
+  /** Canonical repository root every read is contained in (pinned on first use). */
+  async getCanonicalRoot(): Promise<string> {
+    return this.ensureCanonicalRoot();
+  }
+
+  /**
+   * With `requireCanonicalRoot`, throws unless the pinned root still resolves to itself, so a
+   * root or ancestor swapped for a symlink after the caller's authorisation stops the scan.
+   * A no-op otherwise.
+   */
+  async assertRootUnchanged(): Promise<void> {
+    if (!this.requireCanonicalRoot) return;
+    let real: string;
+    try {
+      real = await realpath(this.repoRootAbs);
+    } catch {
+      throw new Error('Security violation: repository root is no longer accessible after validation.');
+    }
+    if (real !== this.repoRootAbs) {
+      throw new Error('Security violation: repository root changed after validation; refusing to scan.');
+    }
   }
 
   /**
@@ -109,6 +148,7 @@ export class RepoScanBudgetTracker {
       this.omittedCount += 1;
       return [];
     }
+    await this.assertRootUnchanged();
 
     const stream = glob.stream(patterns, {
       cwd: this.repoRootAbs,
@@ -179,6 +219,8 @@ export class RepoScanBudgetTracker {
       clearTimeout(deadlineTimer);
       this.signal?.removeEventListener('abort', onAbort);
     }
+    // Entries listed while the root pointed elsewhere must not reach the caller.
+    await this.assertRootUnchanged();
 
     matches.sort();
     return matches;
@@ -256,6 +298,7 @@ export class RepoScanBudgetTracker {
       content = await readBoundedRegularFile(absFilePath, {
         maxBytes: this.budgets.maxFileBytes,
         allowedRoots: [rootReal],
+        allowedRootsAreCanonical: true,
         label: 'repository file',
       });
     } catch {

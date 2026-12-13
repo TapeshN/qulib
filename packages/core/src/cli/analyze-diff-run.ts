@@ -47,6 +47,7 @@ import type {
   BaselineSnapshot,
   SemanticDriftSummary,
 } from '../baseline/baseline.schema.js';
+import { escapeMarkdownText as md, markdownInlineCode as code } from '../reporters/markdown-escape.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -282,14 +283,14 @@ const SEVERITY_EMOJI: Record<string, string> = {
 };
 
 function severityTag(severity: string): string {
-  return `${SEVERITY_EMOJI[severity] ?? ''} **${severity}**`.trim();
+  return `${SEVERITY_EMOJI[severity] ?? ''} **${md(severity)}**`.trim();
 }
 
 function renderDeltaTable(items: BaselineDeltaItem[]): string {
   if (items.length === 0) return '_none_';
   const rows = items.map(
     (i) =>
-      `| ${i.path} | ${i.category} | ${severityTag(i.severity)} | ${i.reason} |`
+      `| ${md(i.path)} | ${md(i.category)} | ${severityTag(i.severity)} | ${md(i.reason)} |`
   );
   return [
     '| Path | Category | Severity | Reason |',
@@ -315,8 +316,8 @@ export function formatAnalyzeDiffMarkdown(result: AnalyzeDiffResult): string {
   lines.push('');
   lines.push(`| | Report |`);
   lines.push(`|---|---|`);
-  lines.push(`| **From** | ${result.fromLabel} (${result.fromAnalyzedAt}) |`);
-  lines.push(`| **To** | ${result.toLabel} (${result.toAnalyzedAt}) |`);
+  lines.push(`| **From** | ${md(result.fromLabel)} (${md(result.fromAnalyzedAt)}) |`);
+  lines.push(`| **To** | ${md(result.toLabel)} (${md(result.toAnalyzedAt)}) |`);
   lines.push('');
 
   // Confidence delta
@@ -357,17 +358,18 @@ export function formatAnalyzeDiffMarkdown(result: AnalyzeDiffResult): string {
       `### Semantic & Selector Drift Attribution (${result.semanticDrift.items.length})`
     );
     lines.push('');
+    // Summaries and selectors carry target-page attributes: render them as escaped data.
     for (const item of result.semanticDrift.items) {
       const patchHint = item.suggestedSelectorPatch
-        ? ` — self-heal: \`${item.suggestedSelectorPatch.fromSelector}\` → \`${item.suggestedSelectorPatch.toSelector}\` (or \`${item.suggestedSelectorPatch.fallbackRoleSelector}\`)`
+        ? ` — self-heal: ${code(item.suggestedSelectorPatch.fromSelector)} → ${code(item.suggestedSelectorPatch.toSelector)} (or ${code(item.suggestedSelectorPatch.fallbackRoleSelector)})`
         : '';
-      lines.push(`- **[${item.kind}]** ${item.summary}${patchHint}`);
+      lines.push(`- **[${md(item.kind)}]** ${md(item.summary)}${patchHint}`);
     }
     lines.push('');
   }
 
   lines.push(`---`);
-  lines.push(`_${result.summary}_`);
+  lines.push(`_${md(result.summary)}_`);
 
   return lines.join('\n');
 }
