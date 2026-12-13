@@ -821,6 +821,36 @@ async function executePinnedAcrossRecords(params: {
   throw lastErr ?? new Error('Pinned request failed across all validated addresses.');
 }
 
+/**
+ * One DNS-pinned HTTP(S) request outside the browser (e.g. a remote LLM endpoint): the URL is
+ * validated against `policy` and the connection is bound to the validated addresses with
+ * socket-peer verification, so the host cannot re-resolve between check and connect. Redirects
+ * are never followed; certificates are always verified.
+ */
+export async function pinnedHttpRequest(
+  rawUrl: string,
+  init: {
+    method: string;
+    headers: Record<string, string>;
+    body?: Buffer | null;
+    policy?: BrowserNetworkPolicy;
+    deadlineAt?: number;
+    label?: string;
+  }
+): Promise<{ status: number; headers: Record<string, string>; body: Buffer }> {
+  const validated = await resolveAndValidateBrowserTarget(rawUrl, init.policy, init.label ?? 'pinned request');
+  if (validated.pinnedAddresses.length === 0) {
+    throw new Error(`Network policy violation: ${init.label ?? 'pinned request'} destination did not resolve.`);
+  }
+  return executePinnedAcrossRecords({
+    validated,
+    method: init.method,
+    headers: init.headers,
+    body: init.body ?? null,
+    deadlineAt: init.deadlineAt,
+  });
+}
+
 /** Default absolute deadline for one link probe request. */
 export const LINK_PROBE_DEADLINE_MS = 10_000;
 

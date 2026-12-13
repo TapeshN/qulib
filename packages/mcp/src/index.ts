@@ -43,6 +43,7 @@ import {
   CredentialFreeHttpUrlSchema,
   assertCredentialFreeCliUrl,
   isLoopbackUrl,
+  isHostConfiguredOllamaBaseUrl,
   sanitizeUrlForOutput,
   sanitizeUrlPathname,
   defaultMcpStorageStateRoot,
@@ -196,8 +197,11 @@ export const StorageStateMcpAuthSchema = z.object({
     ),
 });
 
-const LoopbackHttpUrlSchema = HttpUrlSchema.refine((u) => isLoopbackUrl(u), {
-  message: 'llmBaseUrl must be a loopback HTTP(S) URL (127.0.0.1, localhost, or ::1)',
+// The Ollama endpoint is host configuration: an MCP caller may only restate the host-configured
+// origin (QULIB_OLLAMA_BASE_URL or the loopback default), never pick another port, path or query.
+const LoopbackHttpUrlSchema = HttpUrlSchema.refine((u) => isLoopbackUrl(u) && isHostConfiguredOllamaBaseUrl(u), {
+  message:
+    'llmBaseUrl must be the host-configured loopback Ollama origin (QULIB_OLLAMA_BASE_URL, default http://127.0.0.1:11434) with no path, query or userinfo',
 });
 
 export const DEFAULT_HOST_ALLOWED_ANTHROPIC_MODELS = [
