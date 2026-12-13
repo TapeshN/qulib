@@ -711,6 +711,16 @@ async function createAuthenticatedContextInternal(
     landedUrl = page.url();
   } finally {
     await page.close();
+    // A script on the login origin can open a same-origin popup that keeps the typed password and
+    // waits for the lockdown to lift. Close every page the login created (repeating until none is
+    // left, since a closing page may still open another) before the firewall comes off.
+    for (let round = 0; round < 10 && context.pages().length > 0; round++) {
+      await Promise.all(context.pages().map((p) => p.close().catch(() => {})));
+    }
+    if (context.pages().length > 0) {
+      await context.close().catch(() => {});
+      throw new Error('Security violation: login-created pages could not be closed before lifting the credential lockdown.');
+    }
     await context.unroute('**/*', loginFirewall);
   }
 
