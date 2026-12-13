@@ -13,6 +13,29 @@
 
 const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
+/**
+ * The empty tree. Passed as `--attr-source` (and GIT_ATTR_SOURCE) so git reads no
+ * `.gitattributes` from the working tree or the index at any depth: no attribute can assign a
+ * filter, whatever its name. git still reads `$GIT_DIR/info/attributes` and
+ * `core.attributesFile`; the first is refused by the caller, the second is overridden here.
+ */
+export const EMPTY_TREE_OID = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+
+/** `--attr-source` / GIT_ATTR_SOURCE arrived in git 2.40 (GIT_CONFIG_GLOBAL in 2.32). */
+export const MIN_GIT_VERSION: readonly [number, number] = [2, 40];
+
+/** `[major, minor, patch]` from `git --version` output, or null when it does not parse. */
+export function parseGitVersion(output: string): [number, number, number] | null {
+  const m = output.match(/git version (\d+)\.(\d+)(?:\.(\d+))?/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)];
+}
+
+export function gitVersionSupportsHardening(version: readonly number[]): boolean {
+  const [major, minor] = version;
+  return major! > MIN_GIT_VERSION[0] || (major === MIN_GIT_VERSION[0] && minor! >= MIN_GIT_VERSION[1]);
+}
+
 export interface GitConfigEntry {
   /** Lower-cased section name, e.g. `filter`. */
   section: string;
@@ -213,6 +236,22 @@ export function findUnsafeGitConfigDirective(entries: GitConfigEntry[]): string 
 const SAFE_FILTER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const MAX_NEUTRALISED_FILTERS = 64;
 
+/**
+ * Whether a `.gitattributes`-format file sets the `filter` attribute anywhere, including inside
+ * a macro (`[attr]name filter=x`). Unsetting (`-filter`, `!filter`) is fine. Every token is
+ * checked, so a pattern that happens to read `filter=…` is also treated as an assignment.
+ */
+export function attributesAssignFilter(text: string): boolean {
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    for (const token of trimmed.split(/\s+/)) {
+      if (token === 'filter' || token.startsWith('filter=')) return true;
+    }
+  }
+  return false;
+}
+
 /** Filter names a `.gitattributes`-format file assigns (`pattern filter=<name>`). */
 export function filterNamesFromAttributes(text: string): string[] {
   const names = new Set<string>();
@@ -239,6 +278,7 @@ export function hardenedGitEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.Pr
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: NULL_DEVICE,
     GIT_ATTR_NOSYSTEM: '1',
+    GIT_ATTR_SOURCE: EMPTY_TREE_OID,
     GIT_TERMINAL_PROMPT: '0',
     GIT_OPTIONAL_LOCKS: '0',
     GIT_PROTOCOL_FROM_USER: '0',
@@ -246,7 +286,8 @@ export function hardenedGitEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.Pr
 }
 
 /**
- * Global options that go before the git subcommand: no pager, and `-c` overrides that switch off
+ * Global options that go before the git subcommand: no pager, attributes from the empty tree
+ * only (`--attr-source`, git >= 2.40; see EMPTY_TREE_OID), and `-c` overrides that switch off
  * fsmonitor, hooks, ssh, external diff, credential helpers and all transports, plus an empty
  * clean/smudge/process command (and `required=false`) for every named filter, so a filter that
  * a working-tree comparison would otherwise run is a no-op.
@@ -254,6 +295,7 @@ export function hardenedGitEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.Pr
 export function hardenedGitConfigArgs(filterNames: Iterable<string> = []): string[] {
   const pairs = [
     'core.fsmonitor=false',
+    `core.attributesFile=${NULL_DEVICE}`,
     `core.hooksPath=${NULL_DEVICE}`,
     'core.sshCommand=',
     'core.askPass=',
@@ -267,12 +309,21 @@ export function hardenedGitConfigArgs(filterNames: Iterable<string> = []): strin
     'submodule.recurse=false',
     'status.submoduleSummary=false',
   ];
-  let count = 0;
-  for (const name of new Set(filterNames)) {
-    if (!SAFE_FILTER_NAME_RE.test(name)) continue;
-    if (count >= MAX_NEUTRALISED_FILTERS) break;
-    count += 1;
+  // This per-name layer is extra: --attr-source already stops every worktree attribute. A name
+  // it cannot express, or one past the cap, is refused rather than skipped (fail closed).
+  const names = [...new Set(filterNames)];
+  if (names.length > MAX_NEUTRALISED_FILTERS) {
+    throw new Error(
+      `Security violation: refusing to run git on a repository that names ${names.length} filters (qulib neutralises at most ${MAX_NEUTRALISED_FILTERS}).`
+    );
+  }
+  for (const name of names) {
+    if (!SAFE_FILTER_NAME_RE.test(name)) {
+      throw new Error(
+        `Security violation: refusing to run git on a repository that names a filter qulib cannot neutralise (${JSON.stringify(name.slice(0, 80))}).`
+      );
+    }
     pairs.push(`filter.${name}.clean=`, `filter.${name}.smudge=`, `filter.${name}.process=`, `filter.${name}.required=false`);
   }
-  return ['--no-pager', ...pairs.flatMap((p) => ['-c', p])];
+  return ['--no-pager', `--attr-source=${EMPTY_TREE_OID}`, ...pairs.flatMap((p) => ['-c', p])];
 }

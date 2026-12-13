@@ -5,11 +5,15 @@ import { posix, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { parseAllowedFilesystemRootsEnv, readBoundedRegularFile } from '../../security/bounded-read.js';
 import {
+  attributesAssignFilter,
   filterNamesFromAttributes,
   findUnsafeGitConfigDirective,
+  gitVersionSupportsHardening,
   hardenedGitConfigArgs,
   hardenedGitEnv,
+  MIN_GIT_VERSION,
   parseGitConfig,
+  parseGitVersion,
 } from '../../security/git-hardening.js';
 
 const execFileAsync = promisify(execFile);
@@ -107,6 +111,67 @@ async function inspectGitConfigFile(configPath: string, label: string, filterNam
 async function inspectGitDirConfigs(gitDir: string, filterNames: Set<string>): Promise<void> {
   await inspectGitConfigFile(resolve(gitDir, 'config'), '.git/config', filterNames);
   await inspectGitConfigFile(resolve(gitDir, 'config.worktree'), '.git config.worktree', filterNames);
+}
+
+/**
+ * `$GIT_DIR/info/attributes` is read even with `--attr-source`, so a repository whose
+ * info/attributes assigns any filter (directly or through a macro) is refused.
+ */
+async function assertInfoAttributesAssignNoFilter(path: string): Promise<void> {
+  let st;
+  try {
+    st = await lstat(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw err;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error('Security violation: refusing to run git with a symlinked or non-regular .git/info/attributes.');
+  }
+  const raw = await readBoundedRegularFile(path, { maxBytes: 256 * 1024, label: '.git/info/attributes' });
+  if (attributesAssignFilter(raw)) {
+    throw new Error(
+      'Security violation: refusing to run git on a repository whose .git/info/attributes assigns a filter (git reads it even with --attr-source).'
+    );
+  }
+}
+
+const verifiedGitBinaries = new Set<string>();
+
+/** Refuses a git binary older than MIN_GIT_VERSION (no --attr-source). Checked once per binary. */
+async function assertGitSupportsHardening(
+  gitBinary: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  signal: AbortSignal | undefined
+): Promise<void> {
+  if (verifiedGitBinaries.has(gitBinary)) return;
+  let out: string;
+  try {
+    ({ stdout: out } = await execFileAsync(gitBinary, ['--version'], {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+      maxBuffer: 4096,
+      signal,
+      env,
+    }));
+  } catch (err) {
+    const procErr = err as { killed?: boolean; signal?: string; code?: string };
+    if (procErr.killed || procErr.signal === 'SIGKILL' || procErr.code === 'ABORT_ERR') {
+      throw new Error(`git --version timed out or was cancelled after ${timeoutMs}ms`);
+    }
+    throw err;
+  }
+  const version = parseGitVersion(out);
+  if (!version || !gitVersionSupportsHardening(version)) {
+    throw new Error(
+      `git ${MIN_GIT_VERSION.join('.')} or newer is required for safe blast-radius analysis (it needs --attr-source); found ${
+        version ? version.join('.') : JSON.stringify(out.trim().slice(0, 80))
+      }.`
+    );
+  }
+  verifiedGitBinaries.add(gitBinary);
 }
 
 async function collectAttributeFilterNames(path: string, filterNames: Set<string>): Promise<void> {
@@ -212,6 +277,7 @@ export async function resolveGitChangedFiles(
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_DIFF_TIMEOUT_MS;
   const gitBinary = options.gitBinary ?? 'git';
   const gitEnv = hardenedGitEnv();
+  await assertGitSupportsHardening(gitBinary, gitEnv, timeoutMs, options.signal);
   const safeGitFlags = hardenedGitConfigArgs();
 
   // Discover canonical Git top-level, git-dir, and git-common-dir FIRST so a nested allowed
@@ -271,8 +337,8 @@ export async function resolveGitChangedFiles(
     await inspectGitDirConfigs(discoveredGitCommonDir, filterNames);
   }
   await collectAttributeFilterNames(resolve(discoveredToplevel, '.gitattributes'), filterNames);
-  await collectAttributeFilterNames(resolve(discoveredGitDir, 'info', 'attributes'), filterNames);
-  await collectAttributeFilterNames(resolve(discoveredGitCommonDir, 'info', 'attributes'), filterNames);
+  await assertInfoAttributesAssignNoFilter(resolve(discoveredGitDir, 'info', 'attributes'));
+  await assertInfoAttributesAssignNoFilter(resolve(discoveredGitCommonDir, 'info', 'attributes'));
   const diffGitFlags = hardenedGitConfigArgs(filterNames);
 
   let stdout: string;

@@ -238,17 +238,23 @@ describe('Daybreak 590cbb27 — positive controls: ordinary repositories still g
     git(fx.repo, 'config', 'core.hooksPath', join(fx.root, 'hooks'));
     const files = await resolveGitChangedFiles(fx.repo, 'HEAD', { allowedRoots: [fx.root], gitBinary: wrapper });
     assert.deepEqual(files, ['a.txt']);
-    const calls = readFileSync(log, 'utf8').split('--END--\n').filter((c) => c.trim()).map((c) => c.trim().split('\n'));
+    const calls = readFileSync(log, 'utf8')
+      .split('--END--\n')
+      .filter((c) => c.trim())
+      .map((c) => c.trim().split('\n'))
+      .filter((argv) => !(argv.length === 1 && argv[0] === '--version'));
     assert.equal(calls.length, 2, `expected rev-parse and diff, got ${JSON.stringify(calls)}`);
     const required = [
       'core.hooksPath=/dev/null', 'core.fsmonitor=false', 'core.sshCommand=', 'diff.external=', 'protocol.allow=never',
       'diff.ignoreSubmodules=all', 'submodule.recurse=false', 'status.submoduleSummary=false',
+      'core.attributesFile=/dev/null',
     ];
     for (const argv of calls) {
       for (const pair of required) {
         const i = argv.indexOf(pair);
         assert.ok(i > 0 && argv[i - 1] === '-c', `${pair} missing from git ${argv.join(' ')}`);
       }
+      assert.ok(argv.includes('--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904'), `--attr-source missing from git ${argv.join(' ')}`);
       const sub = argv.find((a) => a === 'rev-parse' || a === 'diff');
       assert.ok(sub && argv.indexOf(sub) > argv.indexOf('core.hooksPath=/dev/null'), 'overrides must precede the subcommand');
     }
@@ -296,13 +302,16 @@ describe('Daybreak 590cbb27 — the hardened git invocation neutralises filters 
     assert.ok(env.GIT_CONFIG_GLOBAL === '/dev/null' || env.GIT_CONFIG_GLOBAL === 'NUL');
   });
 
-  it('hardenedGitConfigArgs carries the required overrides and skips unsafe filter names', () => {
-    const args = hardenedGitConfigArgs(['lfs', 'a=b', 'x y']);
+  it('hardenedGitConfigArgs carries the required overrides and refuses filter names it cannot express', () => {
+    assert.throws(() => hardenedGitConfigArgs(['lfs', 'a=b']), /Security violation.*cannot neutralise/);
+    assert.throws(() => hardenedGitConfigArgs(['x y']), /Security violation.*cannot neutralise/);
+    const args = hardenedGitConfigArgs(['lfs']);
+    assert.ok(args.includes('--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904'));
+    assert.ok(args.some((a) => /^core\.attributesFile=(\/dev\/null|NUL)$/.test(a)));
     for (const p of ['core.fsmonitor=false', 'core.sshCommand=', 'diff.external=', 'protocol.allow=never', 'filter.lfs.clean=', 'filter.lfs.process=', 'filter.lfs.required=false']) {
       assert.ok(args.includes(p), p);
     }
     assert.ok(args.some((a) => /^core\.hooksPath=(\/dev\/null|NUL)$/.test(a)));
-    assert.ok(!args.some((a) => a.includes('a=b') || a.includes('x y')));
   });
 
   it('parseGitConfig reads sections, subsections, header-line variables, quotes and comments', () => {
@@ -377,5 +386,102 @@ describe('Review of #198 — git never recurses into submodules', () => {
     }
     assert.equal(existsSync(fx.marker), false, `the submodule filter ran (outcome: ${JSON.stringify(outcome)})`);
     assert.deepEqual(outcome, ['f.txt']);
+  });
+});
+
+/**
+ * Review of #198 (MEDIUM): the filter defence was per name. A filter assigned where the name
+ * collection does not look (nested .gitattributes, core.attributesFile, a macro, info/attributes)
+ * or a name the per-name layer dropped (unsafe characters, over the cap) ran as long as a driver
+ * existed. The driver here comes from a config source the static guard cannot see: a wrapper git
+ * binary that prepends `-c filter.<name>.clean=<evil>` to every call, standing in for any config
+ * the guard misses.
+ */
+function driverInjectingGit(fx: Fixture, filterName: string): string {
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const wrapper = join(fx.root, `git-with-${filterName.replace(/[^a-z]/gi, '')}-driver.sh`);
+  writeFileSync(wrapper, `#!/bin/sh\nexec '${realGit}' -c 'filter.${filterName}.clean=${fx.evil}' "$@"\n`);
+  chmodSync(wrapper, 0o755);
+  return wrapper;
+}
+
+async function outcomeOf(fx: Fixture, gitBinary?: string): Promise<string> {
+  try {
+    return JSON.stringify(await resolveGitChangedFiles(fx.repo, 'HEAD', { allowedRoots: [fx.root], gitBinary }));
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
+describe('Review of #198 — filters are disabled wholesale, not by name', () => {
+  it('a filter assigned in a nested subdir/.gitattributes never runs', async () => {
+    const fx = makeFixture();
+    rmSync(join(fx.repo, '.gitattributes'));
+    mkdirSync(join(fx.repo, 'subdir'));
+    writeFileSync(join(fx.repo, 'subdir', 'b.txt'), 'one\n');
+    git(fx.repo, 'add', '-A');
+    git(fx.repo, 'commit', '-q', '-m', 'subdir');
+    writeFileSync(join(fx.repo, 'subdir', '.gitattributes'), '*.txt filter=zzz\n');
+    writeFileSync(join(fx.repo, 'subdir', 'b.txt'), 'two\n');
+    const outcome = await outcomeOf(fx, driverInjectingGit(fx, 'zzz'));
+    assert.equal(existsSync(fx.marker), false, `the nested-attribute filter ran (outcome: ${outcome})`);
+    assert.match(outcome, /subdir\/b\.txt/);
+  });
+
+  it('a macro attribute that assigns a filter the per-name layer cannot express never runs', async () => {
+    const fx = makeFixture();
+    writeFileSync(join(fx.repo, '.gitattributes'), '[attr]mm filter=pw+n\n*.txt mm\n');
+    const outcome = await outcomeOf(fx, driverInjectingGit(fx, 'pw+n'));
+    assert.equal(existsSync(fx.marker), false, `the macro-assigned filter ran (outcome: ${outcome})`);
+  });
+
+  it('core.attributesFile in the repository config never makes a filter run', async () => {
+    const fx = makeFixture();
+    // Empty rather than delete: with the worktree file missing, git reads the index copy instead.
+    writeFileSync(join(fx.repo, '.gitattributes'), '# no attributes\n');
+    const attrs = join(fx.root, 'attrs');
+    writeFileSync(attrs, '*.txt filter=zzz\n');
+    git(fx.repo, 'config', 'core.attributesFile', attrs);
+    const outcome = await outcomeOf(fx, driverInjectingGit(fx, 'zzz'));
+    assert.equal(existsSync(fx.marker), false, `the attributesFile filter ran (outcome: ${outcome})`);
+    assert.equal(outcome, '[".gitattributes","a.txt"]');
+  });
+
+  for (const [name, body] of [
+    ['a filter', '*.txt filter=zzz\n'],
+    ['a macro that sets a filter', '[attr]mm filter=zzz\n*.txt mm\n'],
+  ] as const) {
+    it(`.git/info/attributes assigning ${name} is refused (git reads it even with --attr-source)`, async () => {
+      const fx = makeFixture();
+      writeFileSync(join(fx.repo, '.gitattributes'), '# no attributes\n');
+      mkdirSync(join(fx.repo, '.git', 'info'), { recursive: true });
+      writeFileSync(join(fx.repo, '.git', 'info', 'attributes'), body);
+      const outcome = await outcomeOf(fx, driverInjectingGit(fx, 'zzz'));
+      assert.equal(existsSync(fx.marker), false, `the info/attributes filter ran (outcome: ${outcome})`);
+      assert.match(outcome, /Security violation.*info\/attributes/);
+    });
+  }
+
+  it('control: info/attributes that only unsets filters or sets other attributes is fine', async () => {
+    const fx = makeFixture();
+    mkdirSync(join(fx.repo, '.git', 'info'), { recursive: true });
+    writeFileSync(join(fx.repo, '.git', 'info', 'attributes'), '# filter=zzz\n*.txt -filter\n*.bin binary\n*.md !filter text\n');
+    assert.equal(await outcomeOf(fx), '["a.txt"]');
+  });
+
+  it('more filter names than the per-name layer neutralises refuses the repository instead of skipping names', async () => {
+    const fx = makeFixture();
+    const lines = Array.from({ length: 65 }, (_, i) => `*.f${i} filter=f${i}`).join('\n');
+    writeFileSync(join(fx.repo, '.gitattributes'), `${lines}\n`);
+    assert.match(await outcomeOf(fx), /Security violation.*filter/);
+  });
+
+  it('git older than 2.40 (no --attr-source) is refused with a clear message', async () => {
+    const fx = makeFixture();
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    const oldGit = join(fx.root, 'old-git.sh');
+    writeFileSync(oldGit, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "git version 2.39.5"; exit 0; fi\nexec '${realGit}' "$@"\n`);
+    chmodSync(oldGit, 0o755);
+    assert.match(await outcomeOf(fx, oldGit), /git 2\.40 or newer is required.*2\.39\.5/);
   });
 });
