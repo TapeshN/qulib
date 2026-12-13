@@ -182,9 +182,13 @@ export function findUnsafeGitConfigDirective(entries: GitConfigEntry[]): string 
       case 'core':
         if (e.key === 'fsmonitor' || e.key === 'usebuiltinfsmonitor') {
           if (e.value === null || !FALSE_VALUES.has(value.toLowerCase())) return name;
-        } else if (['hookspath', 'sshcommand', 'askpass', 'gitproxy'].includes(e.key)) {
+        } else if (['sshcommand', 'askpass', 'gitproxy'].includes(e.key)) {
           return name;
         }
+        // core.hooksPath is allowed (husky and similar tools set it): qulib only runs
+        // rev-parse and diff, which run no hooks, and every call overrides it with
+        // -c core.hooksPath=/dev/null (hardenedGitConfigArgs).
+
         break;
       case 'diff':
         if (e.subsection !== null && (e.key === 'textconv' || e.key === 'command')) return name;

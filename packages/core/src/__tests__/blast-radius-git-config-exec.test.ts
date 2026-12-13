@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -146,7 +146,6 @@ describe('Daybreak 590cbb27 — every executable directive in a worktree config 
     ['filter process', '[filter "pwn"]\n\tprocess = EVIL\n'],
     ['filter clean on the header line', '[filter "pwn"] clean = EVIL\n'],
     ['legacy dotted section, upper case', '[FILTER.pwn]\n\tCLEAN = EVIL\n'],
-    ['core.hooksPath', '[core]\n\thooksPath = /tmp/hooks\n'],
     ['core.sshCommand', '[core]\n\tsshCommand = EVIL\n'],
     ['diff textconv', '[diff "bin"]\n\ttextconv = EVIL\n'],
     ['diff command', '[diff "bin"]\n\tcommand = EVIL\n'],
@@ -204,6 +203,53 @@ describe('Daybreak 590cbb27 — positive controls: ordinary repositories still g
     const files = await resolveGitChangedFiles(fx.repo, 'HEAD', { allowedRoots: [fx.root] });
     assert.deepEqual(files, ['a.txt']);
     assert.equal(existsSync(fx.marker), false);
+  });
+
+  it('a repository whose config sets core.hooksPath to malicious hooks (as husky does) still gets its blast radius and no hook runs', async () => {
+    const fx = makeFixture();
+    const hooks = join(fx.root, 'hooks');
+    mkdirSync(hooks);
+    const hookNames = [
+      'post-index-change', 'reference-transaction', 'pre-commit', 'post-commit', 'post-checkout',
+      'pre-auto-gc', 'post-rewrite', 'fsmonitor-watchman', 'push-to-checkout', 'post-merge',
+    ];
+    for (const h of hookNames) {
+      writeFileSync(join(hooks, h), `#!/bin/sh\ntouch '${fx.marker}'\n`);
+      chmodSync(join(hooks, h), 0o755);
+    }
+    git(fx.repo, 'config', 'core.hooksPath', hooks);
+    enableWorktreeConfig(fx.repo);
+    writeFileSync(join(fx.repo, '.git', 'config.worktree'), `[core]\n\thooksPath = ${hooks}\n`);
+    const files = await resolveGitChangedFiles(fx.repo, 'HEAD', { allowedRoots: [fx.root] });
+    assert.deepEqual(files, ['a.txt']);
+    assert.equal(existsSync(fx.marker), false, 'a hook ran during blast-radius analysis');
+    // Control: the hooks are live; a hook-running command (commit) does run them.
+    git(fx.repo, 'commit', '-q', '-am', 'control');
+    assert.equal(existsSync(fx.marker), true, 'control: the fixture hooks must run under git commit');
+  });
+
+  it('every git call qulib makes carries the hardened -c overrides', async () => {
+    const fx = makeFixture();
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    const log = join(fx.root, 'git-calls.log');
+    const wrapper = join(fx.root, 'git-wrapper.sh');
+    writeFileSync(wrapper, `#!/bin/sh\nfor a in "$@"; do printf '%s\\n' "$a" >> '${log}'; done\nprintf '%s\\n' '--END--' >> '${log}'\nexec '${realGit}' "$@"\n`);
+    chmodSync(wrapper, 0o755);
+    git(fx.repo, 'config', 'core.hooksPath', join(fx.root, 'hooks'));
+    const files = await resolveGitChangedFiles(fx.repo, 'HEAD', { allowedRoots: [fx.root], gitBinary: wrapper });
+    assert.deepEqual(files, ['a.txt']);
+    const calls = readFileSync(log, 'utf8').split('--END--\n').filter((c) => c.trim()).map((c) => c.trim().split('\n'));
+    assert.equal(calls.length, 2, `expected rev-parse and diff, got ${JSON.stringify(calls)}`);
+    const required = ['core.hooksPath=/dev/null', 'core.fsmonitor=false', 'core.sshCommand=', 'diff.external=', 'protocol.allow=never'];
+    for (const argv of calls) {
+      for (const pair of required) {
+        const i = argv.indexOf(pair);
+        assert.ok(i > 0 && argv[i - 1] === '-c', `${pair} missing from git ${argv.join(' ')}`);
+      }
+      const sub = argv.find((a) => a === 'rev-parse' || a === 'diff');
+      assert.ok(sub && argv.indexOf(sub) > argv.indexOf('core.hooksPath=/dev/null'), 'overrides must precede the subcommand');
+    }
+    assert.ok(calls.some((a) => a.includes('filter.pwn.clean=')), 'the diff call must neutralise the pwn filter');
   });
 
   it('a linked worktree with no worktree config still works', async () => {
