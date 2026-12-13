@@ -47,6 +47,19 @@ export interface BrowserNetworkPolicy {
    * Defaults to `node:dns/promises` `lookup`.
    */
   lookupFn?: DnsLookupFn;
+  /**
+   * Injectable private/reserved-address classifier for deterministic policy testing (for
+   * example to treat a loopback literal as a public address). Defaults to
+   * `isPrivateOrReservedIp`. Applied to IP literals, DNS answers and the connected socket peer.
+   * Cloud metadata addresses stay unconditionally blocked whatever it returns.
+   */
+  isPrivateIp?: (ip: string) => boolean;
+  /**
+   * Never relax certificate verification in the pinned transport, even when the browser context
+   * was created with `ignoreHTTPSErrors`. `buildMcpBrowserNetworkPolicy` always sets it, so MCP
+   * mode never honours `ignoreHTTPSErrors`; CLI / local callers leave it unset.
+   */
+  strictTls?: boolean;
 }
 
 export interface ValidatedBrowserTarget {
@@ -54,6 +67,8 @@ export interface ValidatedBrowserTarget {
   pinnedAddresses: DnsLookupRecord[];
   allowPrivate: boolean;
   isExplicitlyAllowlistedOrigin: boolean;
+  /** Classifier the pinned transport applies to the connected peer; defaults to `isPrivateOrReservedIp`. */
+  isPrivateIp?: (ip: string) => boolean;
 }
 
 const MAX_PINNED_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -198,6 +213,7 @@ export function buildMcpBrowserNetworkPolicy(env: NodeJS.ProcessEnv = process.en
     allowedWebSocketOrigins: parseAllowedWebSocketOriginsEnv(env.QULIB_MCP_ALLOWED_WS_ORIGINS),
     requireExplicitWebSocketOptIn: true,
     pinResolvedDns: true,
+    strictTls: true,
   };
 }
 
@@ -209,17 +225,35 @@ function parseIpv4Octets(ip: string): [number, number, number, number] | null {
   return nums as [number, number, number, number];
 }
 
+function isCloudMetadataIpv4(a: number, b: number, c: number, d: number): boolean {
+  if (a === 169 && b === 254 && c === 169 && d === 254) return true;
+  if (a === 169 && b === 254 && c === 170 && d === 2) return true;
+  if (a === 168 && b === 63 && c === 129 && d === 16) return true;
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  return false;
+}
+
+/**
+ * The IPv4 address an IPv6 address carries inside it, for the forms that route to that IPv4
+ * host: IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96, deprecated), NAT64 well-known
+ * prefix (64:ff9b::/96, RFC 6052) and 6to4 (2002::/16, RFC 3056). Null for any other address.
+ */
+function embeddedIpv4FromIpv6(v6: number[]): [number, number, number, number] | null {
+  const split = (hi: number, lo: number): [number, number, number, number] => [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff];
+  const zeroTo = (n: number) => v6.slice(0, n).every((g) => g === 0);
+  if (zeroTo(5) && (v6[5] === 0xffff || v6[5] === 0)) return split(v6[6]!, v6[7]!);
+  if (v6[0] === 0x0064 && v6[1] === 0xff9b && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0) {
+    return split(v6[6]!, v6[7]!);
+  }
+  if (v6[0] === 0x2002) return split(v6[1]!, v6[2]!);
+  return null;
+}
+
 export function isCloudMetadataIpOrHost(hostOrIp: string): boolean {
   const clean = hostOrIp.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (CLOUD_METADATA_HOSTS.has(clean)) return true;
   const v4 = parseIpv4Octets(clean);
-  if (v4) {
-    const [a, b, c, d] = v4;
-    if (a === 169 && b === 254 && c === 169 && d === 254) return true;
-    if (a === 169 && b === 254 && c === 170 && d === 2) return true;
-    if (a === 168 && b === 63 && c === 129 && d === 16) return true;
-    if (a === 100 && b === 100 && c === 100 && d === 200) return true;
-  }
+  if (v4) return isCloudMetadataIpv4(...v4);
   const v6 = expandIpv6Groups(clean);
   if (v6) {
     // fd00:ec2::254
@@ -235,13 +269,9 @@ export function isCloudMetadataIpOrHost(hostOrIp: string): boolean {
     ) {
       return true;
     }
-    // IPv4-mapped ::ffff:169.254.169.254, ::ffff:169.254.170.2, ::ffff:168.63.129.16, ::ffff:100.100.100.200
-    if (v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0xffff) {
-      if (v6[6] === 0xa9fe && v6[7] === 0xa9fe) return true;
-      if (v6[6] === 0xa9fe && v6[7] === 0xaa02) return true;
-      if (v6[6] === 0xa83f && v6[7] === 0x8110) return true;
-      if (v6[6] === 0x6464 && v6[7] === 0x64c8) return true;
-    }
+    // A metadata IPv4 wrapped in IPv4-mapped, IPv4-compatible, NAT64 or 6to4 form.
+    const embedded = embeddedIpv4FromIpv6(v6);
+    if (embedded && isCloudMetadataIpv4(...embedded)) return true;
   }
   return false;
 }
@@ -362,9 +392,10 @@ export async function resolveAndValidateBrowserTarget(
       ? policy.allowPrivateTargets
       : process.env.QULIB_BLOCK_PRIVATE_TARGETS !== '1';
 
+  const isPrivateIp = policy?.isPrivateIp ?? isPrivateOrReservedIp;
   const ipFamily = isIP(host);
   if (ipFamily !== 0) {
-    if (!allowPrivate && isPrivateOrReservedIp(host)) {
+    if (!allowPrivate && isPrivateIp(host)) {
       throw new Error(
         `Network policy violation: private or reserved IP "${host}" is blocked by browser network policy.`
       );
@@ -374,6 +405,7 @@ export async function resolveAndValidateBrowserTarget(
       pinnedAddresses: [{ address: host, family: ipFamily }],
       allowPrivate,
       isExplicitlyAllowlistedOrigin,
+      isPrivateIp,
     };
   }
 
@@ -409,7 +441,7 @@ export async function resolveAndValidateBrowserTarget(
         `Network policy violation: "${host}" resolved to unconditionally blocked cloud metadata address "${rec.address}".`
       );
     }
-    if (!allowPrivate && isPrivateOrReservedIp(rec.address)) {
+    if (!allowPrivate && isPrivateIp(rec.address)) {
       throw new Error(
         `Network policy violation: "${host}" resolved to private or reserved address "${rec.address}".`
       );
@@ -421,6 +453,7 @@ export async function resolveAndValidateBrowserTarget(
     pinnedAddresses: records,
     allowPrivate,
     isExplicitlyAllowlistedOrigin,
+    isPrivateIp,
   };
 }
 
@@ -450,6 +483,14 @@ const HOP_BY_HOP_HEADERS = new Set([
   'content-length',
 ]);
 
+/**
+ * The only request headers carried across a cross-origin redirect hop followed in Node. Everything
+ * else the first origin received (cookies, Authorization, API keys set through extraHTTPHeaders,
+ * Origin/Referer, custom headers) stays with that origin. Content-Length is recomputed from the
+ * body, which only 307/308 hops keep; content-type is dropped whenever the hop becomes a GET.
+ */
+const CROSS_ORIGIN_REDIRECT_HEADER_ALLOWLIST = new Set(['accept', 'accept-language', 'user-agent', 'content-type']);
+
 async function executePinnedHttpRequest(params: {
   parsedUrl: URL;
   method: string;
@@ -457,9 +498,13 @@ async function executePinnedHttpRequest(params: {
   body: Buffer | null;
   pinnedRecord: DnsLookupRecord;
   allowPrivate: boolean;
+  isPrivateIp?: (ip: string) => boolean;
   proxyBudget?: PinnedProxyBudget;
+  /** Skip certificate verification (CLI / local contexts with ignoreHTTPSErrors only). */
+  ignoreHttpsErrors?: boolean;
 }): Promise<{ status: number; headers: Record<string, string>; body: Buffer }> {
   const { parsedUrl, method, headers, body, pinnedRecord, allowPrivate, proxyBudget } = params;
+  const isPrivateIp = params.isPrivateIp ?? isPrivateOrReservedIp;
   const isHttps = parsedUrl.protocol === 'https:';
   const transport = isHttps ? https : http;
   const port = parsedUrl.port ? Number(parsedUrl.port) : isHttps ? 443 : 80;
@@ -496,8 +541,13 @@ async function executePinnedHttpRequest(params: {
 
     const needsContentLength =
       (body && body.length > 0) || method === 'POST' || method === 'PUT' || method === 'PATCH';
+    // URL.hostname keeps the brackets of an IPv6 literal ("[::1]"). Use the bare address for the
+    // connection and the certificate check, and send no SNI for an IP literal (RFC 6066 allows
+    // only DNS names there); an empty servername tells Node not to derive one.
+    const bareHost = parsedUrl.hostname.replace(/^\[|\]$/g, '');
+    const serverName = isIP(bareHost) === 0 ? bareHost : '';
     const reqOptions: https.RequestOptions = {
-      hostname: parsedUrl.hostname,
+      hostname: bareHost,
       port,
       path: `${parsedUrl.pathname}${parsedUrl.search}`,
       method,
@@ -509,7 +559,7 @@ async function executePinnedHttpRequest(params: {
       },
       timeout: PINNED_REQUEST_TIMEOUT_MS,
       lookup: pinnedLookup as unknown as http.RequestOptions['lookup'],
-      ...(isHttps ? { servername: parsedUrl.hostname, rejectUnauthorized: true } : {}),
+      ...(isHttps ? { servername: serverName, rejectUnauthorized: params.ignoreHttpsErrors !== true } : {}),
     };
 
     try {
@@ -574,7 +624,7 @@ async function executePinnedHttpRequest(params: {
         const verifyPeer = () => {
           const remote = socket.remoteAddress;
           if (!remote) return;
-          if (isCloudMetadataIpOrHost(remote) || (!allowPrivate && isPrivateOrReservedIp(remote))) {
+          if (isCloudMetadataIpOrHost(remote) || (!allowPrivate && isPrivateIp(remote))) {
             socket.destroy(
               new Error(`Network policy violation: connected peer "${remote}" violates browser network policy.`)
             );
@@ -666,6 +716,7 @@ async function executePinnedAcrossRecords(params: {
   headers: Record<string, string>;
   body: Buffer | null;
   proxyBudget?: PinnedProxyBudget;
+  ignoreHttpsErrors?: boolean;
 }): Promise<{ status: number; headers: Record<string, string>; body: Buffer }> {
   let lastErr: Error | null = null;
   for (const rec of params.validated.pinnedAddresses) {
@@ -677,7 +728,9 @@ async function executePinnedAcrossRecords(params: {
         body: params.body,
         pinnedRecord: rec,
         allowPrivate: params.validated.allowPrivate,
+        isPrivateIp: params.validated.isPrivateIp,
         proxyBudget: params.proxyBudget,
+        ignoreHttpsErrors: params.ignoreHttpsErrors,
       });
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
@@ -721,6 +774,15 @@ export async function probePinnedHttpUrl(
  * Never hands raw `3xx` redirects back to Chromium `Fetch.fulfillRequest` (which
  * would follow `Location` unintercepted via OS DNS, bypassing `context.route`!).
  */
+/**
+ * Whether the context was created with `ignoreHTTPSErrors: true`. Playwright keeps the creation
+ * options on the client-side context object; anything unexpected reads as false (verify).
+ */
+function contextIgnoresHttpsErrors(context: BrowserContext): boolean {
+  const opts = (context as unknown as { _options?: { ignoreHTTPSErrors?: unknown } })._options;
+  return opts?.ignoreHTTPSErrors === true;
+}
+
 export async function fulfillViaPinnedAddress(
   route: Route,
   context: BrowserContext,
@@ -754,6 +816,9 @@ export async function fulfillViaPinnedAddress(
 
   let currentBody = currentMethod !== 'GET' && currentMethod !== 'HEAD' ? req.postDataBuffer() : null;
   let currentValidated = validated;
+  // Chromium used to apply the context's ignoreHTTPSErrors itself; the pinned transport now does,
+  // for CLI / local callers only. A strictTls policy (MCP mode) always verifies certificates.
+  const ignoreHttpsErrors = options?.networkPolicy?.strictTls !== true && contextIgnoresHttpsErrors(context);
 
   for (let hop = 0; hop <= MAX_PINNED_REDIRECTS; hop += 1) {
     const response = await executePinnedAcrossRecords({
@@ -762,6 +827,7 @@ export async function fulfillViaPinnedAddress(
       headers: currentHeaders,
       body: currentBody,
       proxyBudget: options?.proxyBudget,
+      ignoreHttpsErrors,
     });
 
     if (REDIRECT_STATUSES.has(response.status) && response.headers.location) {
@@ -823,8 +889,8 @@ export async function fulfillViaPinnedAddress(
       const sameOriginHop = nextValidated.parsed.origin === currentValidated.parsed.origin;
       const nextHeaders: Record<string, string> = {};
       for (const [k, v] of Object.entries(currentHeaders)) {
-        if (!sameOriginHop && (k === 'cookie' || k === 'authorization')) continue;
-        if (nextMethod === 'GET' && (k === 'content-type' || k === 'content-length')) continue;
+        if (!sameOriginHop && !CROSS_ORIGIN_REDIRECT_HEADER_ALLOWLIST.has(k)) continue;
+        if (nextBody === null && (k === 'content-type' || k === 'content-length')) continue;
         nextHeaders[k] = v;
       }
       currentValidated = nextValidated;
@@ -984,30 +1050,30 @@ export async function installContextSecurityFirewall(
       return;
     }
 
-    const hostNoBrackets = validated.parsed.hostname.replace(/^\[|\]$/g, '');
-    const shouldPinDns =
-      validated.pinnedAddresses.length > 0 &&
-      isIP(hostNoBrackets) === 0 &&
-      (!validated.allowPrivate || options.networkPolicy?.pinResolvedDns === true);
-
-    if (shouldPinDns) {
-      try {
-        await fulfillViaPinnedAddress(route, context, validated, {
-          networkPolicy: options.networkPolicy,
-          readOnlyMode: readOnly,
-          proxyBudget,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '';
-        if (/Network policy violation|Read-only redirect violation/i.test(msg)) {
-          await route.abort('accessdenied');
-        } else {
-          await route.abort('failed');
-        }
-      }
+    // Every http(s) request is fulfilled through the pinned transport, whatever the host kind or
+    // private-target policy: IP literals are pinned to the literal itself, hostnames to the
+    // addresses validated above. The pinned transport follows redirects itself and re-validates
+    // every hop (private targets, cloud metadata, allowedTargetOrigins, read-only methods). On
+    // route.continue() Chromium followed a 3xx natively and the hop never met this policy, so an
+    // IP-literal page could redirect the browser to loopback, RFC1918 or metadata addresses.
+    if (validated.pinnedAddresses.length === 0) {
+      await route.abort('namenotresolved');
       return;
     }
 
-    await route.continue();
+    try {
+      await fulfillViaPinnedAddress(route, context, validated, {
+        networkPolicy: options.networkPolicy,
+        readOnlyMode: readOnly,
+        proxyBudget,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/Network policy violation|Read-only redirect violation/i.test(msg)) {
+        await route.abort('accessdenied');
+      } else {
+        await route.abort('failed');
+      }
+    }
   });
 }
