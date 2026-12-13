@@ -240,7 +240,10 @@ describe('Daybreak 590cbb27 — positive controls: ordinary repositories still g
     assert.deepEqual(files, ['a.txt']);
     const calls = readFileSync(log, 'utf8').split('--END--\n').filter((c) => c.trim()).map((c) => c.trim().split('\n'));
     assert.equal(calls.length, 2, `expected rev-parse and diff, got ${JSON.stringify(calls)}`);
-    const required = ['core.hooksPath=/dev/null', 'core.fsmonitor=false', 'core.sshCommand=', 'diff.external=', 'protocol.allow=never'];
+    const required = [
+      'core.hooksPath=/dev/null', 'core.fsmonitor=false', 'core.sshCommand=', 'diff.external=', 'protocol.allow=never',
+      'diff.ignoreSubmodules=all', 'submodule.recurse=false', 'status.submoduleSummary=false',
+    ];
     for (const argv of calls) {
       for (const pair of required) {
         const i = argv.indexOf(pair);
@@ -250,6 +253,8 @@ describe('Daybreak 590cbb27 — positive controls: ordinary repositories still g
       assert.ok(sub && argv.indexOf(sub) > argv.indexOf('core.hooksPath=/dev/null'), 'overrides must precede the subcommand');
     }
     assert.ok(calls.some((a) => a.includes('filter.pwn.clean=')), 'the diff call must neutralise the pwn filter');
+    const diffCall = calls.find((a) => a.includes('diff'));
+    assert.ok(diffCall?.includes('--ignore-submodules=all'), 'the diff call must ignore submodules');
   });
 
   it('a linked worktree with no worktree config still works', async () => {
@@ -307,5 +312,70 @@ describe('Daybreak 590cbb27 — the hardened git invocation neutralises filters 
       { section: 'filter', subsection: 'a b', key: 'clean', value: 'x ; y' },
       { section: 'remote', subsection: 'origin', key: 'url', value: 'u' },
     ]);
+  });
+});
+
+/**
+ * Review of #198 (HIGH): `git diff <ref>` in a superproject spawns a child git in each populated
+ * submodule to see whether it is dirty. That child reads the submodule's own config and
+ * attributes, which the superproject guard never inspected, and ran its clean filter.
+ */
+function makeSuperprojectWithSubmodule(absorbed: boolean): Fixture & { sub: string } {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'qulib-gitsm-')));
+  dirs.push(root);
+  const marker = join(root, 'MARKER');
+  const evil = join(root, 'evil.sh');
+  writeFileSync(evil, `#!/bin/sh\ntouch '${marker}'\ncat\n`);
+  chmodSync(evil, 0o755);
+  const sub = join(root, 'sub');
+  mkdirSync(sub);
+  git(sub, 'init', '-q', '.');
+  git(sub, 'config', 'user.email', 'fixture@example.test');
+  git(sub, 'config', 'user.name', 'Fixture');
+  writeFileSync(join(sub, 'a.txt'), 'one\n');
+  writeFileSync(join(sub, '.gitattributes'), '*.txt filter=pwn\n');
+  git(sub, 'add', '.');
+  git(sub, 'commit', '-q', '-m', 'sub');
+  const repo = join(root, 'sup');
+  mkdirSync(repo);
+  git(repo, 'init', '-q', '.');
+  git(repo, 'config', 'user.email', 'fixture@example.test');
+  git(repo, 'config', 'user.name', 'Fixture');
+  writeFileSync(join(repo, 'f.txt'), 'f1\n');
+  git(repo, 'add', 'f.txt');
+  if (absorbed) {
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'sm');
+  } else {
+    execFileSync('git', ['clone', '-q', sub, join(repo, 'sm')], { env: FIXTURE_ENV });
+    git(repo, 'add', 'sm');
+  }
+  git(repo, 'commit', '-q', '-m', 'sup');
+  const subConfig = absorbed ? join(repo, '.git', 'modules', 'sm', 'config') : join(repo, 'sm', '.git', 'config');
+  writeFileSync(subConfig, `${readFileSync(subConfig, 'utf8')}[filter "pwn"]\n\tclean = ${evil}\n`);
+  // Same size as the committed content, so git must hash the file (running the clean filter)
+  // to know whether it changed.
+  writeFileSync(join(repo, 'sm', 'a.txt'), 'two\n');
+  writeFileSync(join(repo, 'f.txt'), 'f2\n');
+  return { root, repo, evil, marker, sub };
+}
+
+describe('Review of #198 — git never recurses into submodules', () => {
+  it('a non-absorbed submodule (sm/.git) with a clean filter: the filter never runs and the superproject change is reported', async () => {
+    const fx = makeSuperprojectWithSubmodule(false);
+    const files = await resolveGitChangedFiles(fx.repo, 'HEAD', { allowedRoots: [fx.root] });
+    assert.equal(existsSync(fx.marker), false, 'the submodule filter ran');
+    assert.deepEqual(files, ['f.txt']);
+  });
+
+  it('an absorbed submodule (.git/modules/sm/config) with a clean filter: the filter never runs', async () => {
+    const fx = makeSuperprojectWithSubmodule(true);
+    let outcome: unknown;
+    try {
+      outcome = await resolveGitChangedFiles(fx.repo, 'HEAD', { allowedRoots: [fx.root] });
+    } catch (err) {
+      outcome = err instanceof Error ? err.message : String(err);
+    }
+    assert.equal(existsSync(fx.marker), false, `the submodule filter ran (outcome: ${JSON.stringify(outcome)})`);
+    assert.deepEqual(outcome, ['f.txt']);
   });
 });

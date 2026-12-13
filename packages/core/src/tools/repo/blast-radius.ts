@@ -284,6 +284,7 @@ export async function resolveGitChangedFiles(
         '-C',
         canonicalRepoPath,
         'diff',
+        '--ignore-submodules=all',
         '--no-relative',
         '--no-ext-diff',
         '--no-textconv',

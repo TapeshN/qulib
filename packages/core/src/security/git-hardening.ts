@@ -261,6 +261,11 @@ export function hardenedGitConfigArgs(filterNames: Iterable<string> = []): strin
     'diff.external=',
     'diff.relative=false',
     'protocol.allow=never',
+    // Never recurse into submodules: a child git in a submodule reads that submodule's own
+    // config and attributes, which no guard here inspects.
+    'diff.ignoreSubmodules=all',
+    'submodule.recurse=false',
+    'status.submoduleSummary=false',
   ];
   let count = 0;
   for (const name of new Set(filterNames)) {
