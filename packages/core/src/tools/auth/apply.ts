@@ -277,23 +277,17 @@ async function createAuthenticatedContextInternal(
   let credentialLockdownActive = false;
   let loginSubmitAllowed = false;
   let loginPostCount = 0;
-  let dynamicallyApprovedIdpOrigin: string | null = null;
   const loginSecrets = [auth.credentials.password].filter(Boolean);
 
-  const canAdoptInitialIdpOrigin = (candidateUrl: URL): boolean => {
-    if (auth.allowInitialIdpRedirect !== true) return false;
-    if (credentialLockdownActive || loginSubmitAllowed || loginPostCount > 0) return false;
-    if (urlCarriesCredentialInQuery(candidateUrl, loginSecrets)) return false;
-    if (candidateUrl.protocol !== 'https:' && networkPolicy?.allowPrivateTargets !== true) {
-      return false;
-    }
-    if (
-      dynamicallyApprovedIdpOrigin !== null &&
-      dynamicallyApprovedIdpOrigin !== candidateUrl.origin
-    ) {
-      return false;
-    }
-    return true;
+  // approvedOrigins is fixed for the whole login: the target (or login) origin plus the explicit
+  // allowedAuthOrigins. No navigation, redirect, frame, or popup can add to it — in particular
+  // allowInitialIdpRedirect never approves an origin by itself (Daybreak ab1842c0).
+  const unapprovedOriginRefusal = (origin: string, prefix: string): Error => {
+    const hint =
+      auth.allowInitialIdpRedirect === true
+        ? ' allowInitialIdpRedirect never approves an origin by itself; an identity-provider origin must be listed in allowedAuthOrigins (and, over MCP, bound in the credential handle and host QULIB_MCP_ALLOWED_AUTH_ORIGINS).'
+        : ' List the identity-provider origin in allowedAuthOrigins if your login uses a separate identity domain.';
+    return new Error(`${prefix} unapproved origin "${origin}".${hint}`);
   };
 
   // Block all WebSockets during login flow unconditionally
@@ -349,24 +343,11 @@ async function createAuthenticatedContextInternal(
       return;
     }
 
-    // Before lockdown, top-level documents must remain on approvedOrigins unless
-    // allowInitialIdpRedirect permits adopting ONE DNS-validated HTTPS IdP origin prior to credential entry.
+    // Every document (main frame, iframe, popup) must stay on approvedOrigins, before and after lockdown.
     if (resourceType === 'document' && !approvedOrigins.has(parsed.origin)) {
-      if ((method === 'GET' || method === 'HEAD') && canAdoptInitialIdpOrigin(parsed)) {
-        try {
-          await resolveAndValidateBrowserTarget(reqUrl, networkPolicy, 'initial IdP redirect');
-          dynamicallyApprovedIdpOrigin = parsed.origin;
-          approvedOrigins.add(parsed.origin);
-        } catch {
-          abortedCrossOriginEgress = parsed.origin;
-          await route.abort('accessdenied');
-          return;
-        }
-      } else {
-        abortedCrossOriginEgress = parsed.origin;
-        await route.abort('accessdenied');
-        return;
-      }
+      abortedCrossOriginEgress = parsed.origin;
+      await route.abort('accessdenied');
+      return;
     }
 
     // Strict method control: block ALL unsafe requests before explicit submit click,
@@ -405,19 +386,10 @@ async function createAuthenticatedContextInternal(
           readOnlyMode: false,
           assertRedirectAllowed: (nextUrl, nextMethod) => {
             if (!approvedOrigins.has(nextUrl.origin)) {
-              if (
-                resourceType === 'document' &&
-                nextMethod === 'GET' &&
-                canAdoptInitialIdpOrigin(nextUrl)
-              ) {
-                // Allow fulfillViaPinnedAddress to run resolveAndValidateBrowserTarget(nextUrl) next;
-                // the follow-up meta-refresh document navigation will formally pin nextUrl.origin into approvedOrigins.
-              } else {
-                abortedCrossOriginEgress = nextUrl.origin;
-                throw new Error(
-                  `Network policy violation: unapproved login redirect origin "${nextUrl.origin}".`
-                );
-              }
+              abortedCrossOriginEgress = nextUrl.origin;
+              throw new Error(
+                `Network policy violation: unapproved login redirect origin "${nextUrl.origin}".`
+              );
             }
             if (
               (nextMethod === 'GET' || nextMethod === 'HEAD') &&
@@ -464,10 +436,22 @@ async function createAuthenticatedContextInternal(
   let landedUrl: string | undefined;
 
   try {
-    const navRes = await page.goto(auth.loginUrl, {
-      timeout: timeoutMs,
-      waitUntil: 'domcontentloaded',
-    });
+    let navRes: PlaywrightResponse | null;
+    try {
+      navRes = await page.goto(auth.loginUrl, {
+        timeout: timeoutMs,
+        waitUntil: 'domcontentloaded',
+      });
+    } catch (err) {
+      // A redirect hop the firewall refused aborts the navigation itself; report the policy reason.
+      if (abortedCrossOriginEgress) {
+        throw unapprovedOriginRefusal(
+          abortedCrossOriginEgress,
+          'Refusing credential interaction: login redirected or attempted egress to'
+        );
+      }
+      throw err;
+    }
     if (navRes?.headers()['x-qulib-pinned-redirect'] === '1' && !latestDocResponse) {
       await page
         .waitForResponse(
@@ -484,24 +468,20 @@ async function createAuthenticatedContextInternal(
     }
 
     if (abortedCrossOriginEgress) {
-      throw new Error(
-        `Refusing credential interaction: login redirected or attempted egress to unapproved origin "${abortedCrossOriginEgress}".`
+      throw unapprovedOriginRefusal(
+        abortedCrossOriginEgress,
+        'Refusing credential interaction: login redirected or attempted egress to'
       );
     }
 
-    // If Chromium followed a native 3xx redirect inside route.continue() to an IdP origin
-    // prior to any credential entry, validate HTTPS + DNS/SSRF + zero credentials now.
+    // A native 3xx followed inside route.continue() can land the main frame on an origin the
+    // firewall never saw as a document request; refuse it here, before any credential entry.
     const postGotoUrl = new URL(page.url());
     if (!approvedOrigins.has(postGotoUrl.origin)) {
-      if (canAdoptInitialIdpOrigin(postGotoUrl)) {
-        await resolveAndValidateBrowserTarget(page.url(), networkPolicy, 'initial IdP redirect');
-        dynamicallyApprovedIdpOrigin = postGotoUrl.origin;
-        approvedOrigins.add(postGotoUrl.origin);
-      } else {
-        throw new Error(
-          `Refusing credential interaction: login redirected to unapproved origin "${postGotoUrl.origin}".`
-        );
-      }
+      throw unapprovedOriginRefusal(
+        postGotoUrl.origin,
+        'Refusing credential interaction: login redirected to'
+      );
     }
 
     const visibleLocator = (sel: string) => page.locator(sel).filter({ visible: true }).first();
@@ -510,8 +490,9 @@ async function createAuthenticatedContextInternal(
     await visibleLocator(usernameSelector).waitFor({ state: 'visible', timeout: timeoutMs });
 
     if (abortedCrossOriginEgress) {
-      throw new Error(
-        `Refusing credential interaction: login redirected or attempted egress to unapproved origin "${abortedCrossOriginEgress}".`
+      throw unapprovedOriginRefusal(
+        abortedCrossOriginEgress,
+        'Refusing credential interaction: login redirected or attempted egress to'
       );
     }
 

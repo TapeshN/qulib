@@ -171,7 +171,7 @@ export const FormLoginMcpAuthSchema = z.object({
     .boolean()
     .optional()
     .describe(
-      'Optional opt-in for initial SSO/OIDC/B2C redirect to a host-approved IdP origin (still bounded by host QULIB_MCP_ALLOWED_AUTH_ORIGINS).'
+      'Optional opt-in for an initial SSO/OIDC/B2C redirect to an IdP origin that is both in host QULIB_MCP_ALLOWED_AUTH_ORIGINS and bound in the credential handle. It never approves any other origin: a redirect, frame, or popup elsewhere is refused before credentials are entered.'
     ),
   successUrlContains: z.string().max(512).optional(),
 });
@@ -3059,7 +3059,11 @@ export async function handleDiscoverSuite(
     ) {
       return toolError('QULIB_INPUT_INVALID', msg, undefined);
     }
-    if (msg.includes('Network policy violation') || msg.includes('Security violation:')) {
+    if (
+      msg.includes('Network policy violation') ||
+      msg.includes('Security violation:') ||
+      msg.includes('Refusing credential')
+    ) {
       return toolError('QULIB_POLICY_VIOLATION', msg, undefined);
     }
     log.error(`qulib_discover_suite failed: ${msg}`);

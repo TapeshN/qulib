@@ -232,12 +232,40 @@ describe('0.16 Authenticated SSO/B2C Crawler, UI Signals & Executable Spec Compi
         await browser.close();
       }
 
-      // 2. With allowInitialIdpRedirect: true and omitted selectors, 2-step JS/XHR B2C + OIDC form_post succeeds
+      // 1b. allowInitialIdpRedirect alone never approves the IdP origin (Daybreak ab1842c0)
+      const flagOnlyBrowser = await launchBrowser();
+      try {
+        await assert.rejects(
+          () =>
+            createAuthenticatedContext(
+              flagOnlyBrowser,
+              {
+                type: 'form-login',
+                loginUrl: `${appServer.url}/login`,
+                allowInitialIdpRedirect: true,
+                credentials: {
+                  username: 'reviewer@example.test',
+                  password: ['Synthetic', 'Pass', '!42'].join(''),
+                },
+              },
+              10_000,
+              appServer.url,
+              { allowPrivateTargets: true }
+            ),
+          /unapproved origin[\s\S]*allowInitialIdpRedirect never approves/i
+        );
+      } finally {
+        await flagOnlyBrowser.close();
+      }
+      assert.deepEqual(postLog, [], 'no credential POST may reach an IdP the operator did not approve');
+
+      // 2. With the IdP listed in allowedAuthOrigins and omitted selectors, 2-step JS/XHR B2C + OIDC form_post succeeds
       const stateFile = join(tmpDir, 'session.json');
       const bootstrapped = await bootstrapAuthenticatedStorageState({
         auth: {
           type: 'form-login',
           loginUrl: `${appServer.url}/login`,
+          allowedAuthOrigins: [idpServer.url],
           allowInitialIdpRedirect: true,
           credentials: {
             username: 'reviewer@example.test',

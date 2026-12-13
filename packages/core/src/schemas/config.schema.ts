@@ -19,7 +19,7 @@ export const FormLoginAuthSchema = z.object({
     .boolean()
     .optional()
     .describe(
-      'When true, allows the initial unauthenticated GET navigation to redirect once to an HTTPS DNS-validated identity-provider origin before any credentials are entered, adding that IdP origin to approvedOrigins.'
+      'Declares that the initial unauthenticated navigation is expected to redirect to a separate identity-provider origin. It never approves an origin on its own: the IdP origin must be listed in allowedAuthOrigins, and a redirect, frame, or popup to any other origin is refused before credentials are entered.'
     ),
   credentials: z.object({
     username: z.string(),
