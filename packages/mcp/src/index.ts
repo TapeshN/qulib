@@ -30,6 +30,7 @@ import {
   computeReleaseConfidence,
   buildConfidenceInputFromQulib,
   computeProvenanceScore,
+  restrictCallerProvenancePolicy,
   analyzeRunDiff,
   loadGapAnalysisFile,
   detectPromptLeakage,
@@ -1251,16 +1252,18 @@ mcpServer.registerTool(
       }
 
       if (includeViews?.provenance) {
+        const restricted = restrictCallerProvenancePolicy(provenancePolicy);
         payload['provenance'] = computeProvenanceScore(
           {
             subject: confidenceSubject,
             evidence: confidenceInput.evidence,
-            policy: provenancePolicy as Parameters<typeof computeProvenanceScore>[0]['policy'],
+            policy: restricted.policy,
             changeTypes,
           },
           rc.computedAt,
           { requireReceipts: true }
         );
+        if (restricted.warnings.length > 0) payload['provenancePolicyWarnings'] = restricted.warnings;
       }
 
       log.info(
@@ -1384,6 +1387,7 @@ export async function handleScoreProvenance({
       recommendations: item.recommendations ?? [],
     }));
     const uniqueChangeTypes = changeTypes ? [...new Set(changeTypes)] : undefined;
+    const restricted = restrictCallerProvenancePolicy(policy);
 
     const ps = computeProvenanceScore(
       {
@@ -1394,7 +1398,7 @@ export async function handleScoreProvenance({
         },
         evidence: normalizedEvidence,
         changeTypes: uniqueChangeTypes,
-        policy: policy as Parameters<typeof computeProvenanceScore>[0]['policy'],
+        policy: restricted.policy,
       },
       undefined,
       { requireReceipts: true }
@@ -1406,7 +1410,19 @@ export async function handleScoreProvenance({
     );
 
     return {
-      content: [{ type: 'text', text: JSON.stringify({ provenance: ps }, null, 2) }],
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(
+            {
+              provenance: ps,
+              ...(restricted.warnings.length > 0 ? { policyWarnings: restricted.warnings } : {}),
+            },
+            null,
+            2
+          ),
+        },
+      ],
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

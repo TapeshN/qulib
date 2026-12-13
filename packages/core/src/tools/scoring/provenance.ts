@@ -95,6 +95,29 @@ function resolvePolicy(p: ProvenancePolicy | undefined): ProvenancePolicy {
   return ProvenancePolicySchema.parse(p ?? {});
 }
 
+/**
+ * Untrusted callers (e.g. an MCP client) may only make the provenance ship gate STRICTER.
+ * A `wsrShipThreshold` below the host default is clamped up to the default and reported in
+ * `warnings` — the same fail-closed pattern as the implicit-config gate policy. Other policy
+ * fields pass through schema validation unchanged.
+ */
+export function restrictCallerProvenancePolicy(
+  callerPolicy: Partial<ProvenancePolicy> | undefined
+): { policy: ProvenancePolicy; warnings: string[] } {
+  const hostDefault = ProvenancePolicySchema.parse({});
+  const policy = ProvenancePolicySchema.parse(callerPolicy ?? {});
+  const warnings: string[] = [];
+  if (policy.wsrShipThreshold < hostDefault.wsrShipThreshold) {
+    warnings.push(
+      `Caller wsrShipThreshold ${policy.wsrShipThreshold} is below the host default ` +
+        `${hostDefault.wsrShipThreshold}; callers may only make the ship gate stricter, so ` +
+        `${hostDefault.wsrShipThreshold} was used.`
+    );
+    policy.wsrShipThreshold = hostDefault.wsrShipThreshold;
+  }
+  return { policy, warnings };
+}
+
 function isQulibExecutionTool(tool: string): boolean {
   return QULIB_EXECUTION_PREFIXES.some((prefix) => tool.startsWith(prefix));
 }

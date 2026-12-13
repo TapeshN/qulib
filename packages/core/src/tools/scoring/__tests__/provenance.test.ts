@@ -216,3 +216,40 @@ test('computeProvenanceScore: zero threshold with some witnessed mass may ship',
   assert.ok(ps.witnessedMass > 0);
   assert.equal(ps.shipGate, 'ship');
 });
+
+test('restrictCallerProvenancePolicy: a caller threshold below the host default is clamped up with a warning', async () => {
+  const { restrictCallerProvenancePolicy } = await import('../provenance.js');
+  const { policy, warnings } = restrictCallerProvenancePolicy({ wsrShipThreshold: 0.1 });
+  assert.equal(policy.wsrShipThreshold, 0.6);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /wsrShipThreshold/);
+});
+
+test('restrictCallerProvenancePolicy: a stricter caller threshold is kept without warning', async () => {
+  const { restrictCallerProvenancePolicy } = await import('../provenance.js');
+  const { policy, warnings } = restrictCallerProvenancePolicy({ wsrShipThreshold: 0.9, staleAfterSeconds: 3600 });
+  assert.equal(policy.wsrShipThreshold, 0.9);
+  assert.equal(policy.staleAfterSeconds, 3600);
+  assert.deepEqual(warnings, []);
+});
+
+test('restrictCallerProvenancePolicy: no caller policy → host defaults, no warning', async () => {
+  const { restrictCallerProvenancePolicy } = await import('../provenance.js');
+  const { policy, warnings } = restrictCallerProvenancePolicy(undefined);
+  assert.equal(policy.wsrShipThreshold, 0.6);
+  assert.deepEqual(warnings, []);
+});
+
+test('caller threshold 0.4 cannot ship a bundle at WSR 0.5 once restricted', async () => {
+  const { restrictCallerProvenancePolicy } = await import('../provenance.js');
+  const input = {
+    subject: { kind: 'release' as const, ref: 'v1.0.0', tenantId: 'default' },
+    evidence: [
+      makeItem({ source: 'live-app-quality', weight: 0.5, collector: { tool: 'qulib.analyze' } }),
+      makeItem({ source: 'deploy-metadata', weight: 0.5, collector: { tool: 'human-claim' } }),
+    ],
+  };
+  const { policy } = restrictCallerProvenancePolicy({ wsrShipThreshold: 0.4 });
+  const ps = computeProvenanceScore({ ...input, policy }, REF_TIME);
+  assert.equal(ps.shipGate, 'no-ship');
+});
