@@ -25,6 +25,10 @@ const AUTH_FLOW_CONTEXT_RE =
 const SENSITIVE_QUERY_PARAM_RE =
   /^(?:token|access[_-]?token|id[_-]?token|refresh[_-]?token|api[_-]?key|apikey|key|secret|password|passwd|pwd|passphrase|sig|signature|auth|auth[_-]?token|code|magic[_-]?token|reset[_-]?token|invite[_-]?token|jwt|session|session[_-]?id|session[_-]?token|sid|bearer|cookie|xsrf[_-]?token|csrf[_-]?token|client[_-]?secret)$/i;
 
+/** Credential words anywhere in a query name (`apiToken`, `accessKey`, `x-session-id`), beyond the exact names above. */
+const CREDENTIAL_QUERY_NAME_PART_RE =
+  /(?:token|secret|passw|pwd|passphrase|api[-_]?key|apikey|access[-_]?key|private[-_]?key|signature|auth|session|jwt|credential|bearer|cookie|csrf|xsrf|otp|nonce)/i;
+
 const SECRET_LIKE_VALUE_RE =
   /^(?:Bearer\s+\S+|Basic\s+[A-Za-z0-9+/=]{8,}|Token\s+\S+|-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|sk-[A-Za-z0-9_-]{16,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|whsec_[A-Za-z0-9_-]{16,}|sq0[a-z]{3}-[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|sbp_[A-Za-z0-9]{20,}|dop_v1_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9._-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})$/i;
 
@@ -146,7 +150,11 @@ function sanitizeScenarioPathOrUrl(rawTarget: string | undefined, taintedOut: Se
   const sanitizeQuery = (params: URLSearchParams): string => {
     const next = new URLSearchParams();
     for (const [k, v] of params.entries()) {
-      if (SENSITIVE_QUERY_PARAM_RE.test(k) || SECRET_LIKE_VALUE_RE.test(v.trim())) {
+      if (
+        SENSITIVE_QUERY_PARAM_RE.test(k) ||
+        CREDENTIAL_QUERY_NAME_PART_RE.test(k) ||
+        SECRET_LIKE_VALUE_RE.test(v.trim())
+      ) {
         addTaintCandidate(taintedOut, v.trim());
         continue;
       }
