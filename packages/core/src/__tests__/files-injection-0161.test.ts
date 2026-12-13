@@ -12,6 +12,9 @@ import { __testHooks as boundedReadHooks, readBoundedRegularFile } from '../secu
 import { __testHooks as forkHooks, loadDecisionForks } from '../tools/scoring/score-decisions.js';
 import { RepoScanBudgetTracker } from '../tools/repo/bounded-fs.js';
 import { scanRepo } from '../tools/repo/scan.js';
+import { existsSync } from 'node:fs';
+import { createDefaultProductManifest } from '../schemas/product-manifest.schema.js';
+import { runSuiteCompile } from '../cli/suite-run.js';
 
 const tempDirs: string[] = [];
 async function tempDir(prefix: string): Promise<string> {
@@ -170,5 +173,58 @@ describe('A swapped repository path lets an MCP caller scan outside allowed root
       result.routes.map((r) => r.path),
       ['/inside-route']
     );
+  });
+});
+
+const UPLOAD_FEATURE = [
+  '@fe',
+  'Feature: Document upload',
+  '',
+  '  @p0 @smoke @regression @ac-DOC-001',
+  '  Scenario: Member uploads a document',
+  '    When the member uploads fixture "scan-page.png"',
+  '    Then the document list shows the uploaded document',
+  '',
+].join('\n');
+
+function cypressManifest() {
+  const base = createDefaultProductManifest();
+  return createDefaultProductManifest({
+    standards: { ...base.standards, fe: { ...base.standards.fe, runner: 'cypress-cucumber' } },
+  });
+}
+
+async function writeSuiteInputs(dir: string): Promise<{ suite: string; manifest: string }> {
+  const suite = join(dir, 'features');
+  await mkdir(join(suite, 'FE', 'documents'), { recursive: true });
+  await writeFile(join(suite, 'FE', 'documents', 'upload.feature'), UPLOAD_FEATURE);
+  const manifest = join(dir, 'qulib.manifest.json');
+  await writeFile(manifest, JSON.stringify(cypressManifest(), null, 2));
+  return { suite, manifest };
+}
+
+describe('A planted suite output symlink can create a directory outside the chosen output tree', () => {
+  it('suite compile --out through a planted symlink creates nothing at the symlink target', async () => {
+    const work = await tempDir('qulib-ld-suite-');
+    const target = await tempDir('qulib-ld-suite-target-');
+    const inputs = await writeSuiteInputs(work);
+    await symlink(target, join(work, 'planted'), 'dir');
+
+    await assert.rejects(
+      runSuiteCompile(
+        { suite: inputs.suite, manifest: inputs.manifest, outDir: join(work, 'planted', 'made-by-qulib'), cwd: work },
+        () => {}
+      ),
+      /symlink/
+    );
+    assert.equal(existsSync(join(target, 'made-by-qulib')), false);
+  });
+
+  it('suite compile --out under a regular directory still writes the bundle', async () => {
+    const work = await tempDir('qulib-ld-suite-');
+    const inputs = await writeSuiteInputs(work);
+    const outDir = join(work, '.qulib', 'compiled');
+    await runSuiteCompile({ suite: inputs.suite, manifest: inputs.manifest, outDir, cwd: work }, () => {});
+    assert.ok(existsSync(join(outDir, 'cypress')));
   });
 });
