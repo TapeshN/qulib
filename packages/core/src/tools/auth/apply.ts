@@ -1,4 +1,3 @@
-import { isIP } from 'node:net';
 import type { Browser, BrowserContext, Page, Response as PlaywrightResponse, Route } from '@playwright/test';
 import {
   DEFAULT_AUTH_PASSWORD_SELECTOR,
@@ -27,6 +26,7 @@ import {
 import {
   assertApprovedAuthOrigin,
   assertHttpUrl,
+  redactSecretsInText,
   resolveApprovedAuthOrigins,
 } from '../../security/url-safety.js';
 import { launchBrowser } from '../explorers/browser.js';
@@ -39,8 +39,17 @@ export {
 
 export const MAX_LOGIN_POST_REQUESTS = 5;
 
-const DISABLE_WEBRTC_INIT_SCRIPT = `(() => {
-  const blocked = ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection', 'RTCDataChannel'];
+// WebRTC and WebTransport open UDP/QUIC channels that bypass context.route, so the login firewall
+// could not see or block them; remove both from every page of the login context.
+const DISABLE_UNROUTED_TRANSPORTS_INIT_SCRIPT = `(() => {
+  const blocked = [
+    'RTCPeerConnection',
+    'webkitRTCPeerConnection',
+    'mozRTCPeerConnection',
+    'RTCDataChannel',
+    'WebTransport',
+    'WebTransportError',
+  ];
   for (const name of blocked) {
     try {
       Object.defineProperty(globalThis, name, {
@@ -271,30 +280,55 @@ async function createAuthenticatedContextInternal(
   const nextSelector = auth.selectors?.next?.trim() || submitSelector;
 
   const context = await browser.newContext({ serviceWorkers: 'block' });
-  await context.addInitScript(DISABLE_WEBRTC_INIT_SCRIPT);
+  await context.addInitScript(DISABLE_UNROUTED_TRANSPORTS_INIT_SCRIPT);
   let abortedCrossOriginEgress: string | null = null;
   let abortedUnsafeGetCredential = false;
   let credentialLockdownActive = false;
   let loginSubmitAllowed = false;
   let loginPostCount = 0;
-  let dynamicallyApprovedIdpOrigin: string | null = null;
   const loginSecrets = [auth.credentials.password].filter(Boolean);
 
-  const canAdoptInitialIdpOrigin = (candidateUrl: URL): boolean => {
-    if (auth.allowInitialIdpRedirect !== true) return false;
-    if (credentialLockdownActive || loginSubmitAllowed || loginPostCount > 0) return false;
-    if (urlCarriesCredentialInQuery(candidateUrl, loginSecrets)) return false;
-    if (candidateUrl.protocol !== 'https:' && networkPolicy?.allowPrivateTargets !== true) {
-      return false;
-    }
-    if (
-      dynamicallyApprovedIdpOrigin !== null &&
-      dynamicallyApprovedIdpOrigin !== candidateUrl.origin
-    ) {
-      return false;
-    }
-    return true;
+  // approvedOrigins is fixed for the whole login: the target (or login) origin plus the explicit
+  // allowedAuthOrigins. No navigation, redirect, frame, or popup can add to it — in particular
+  // allowInitialIdpRedirect never approves an origin by itself (Daybreak ab1842c0).
+  const unapprovedOriginRefusal = (origin: string, prefix: string): Error => {
+    const hint =
+      auth.allowInitialIdpRedirect === true
+        ? ' allowInitialIdpRedirect never approves an origin by itself; an identity-provider origin must be listed in allowedAuthOrigins (and, over MCP, bound in the credential handle and host QULIB_MCP_ALLOWED_AUTH_ORIGINS).'
+        : ' List the identity-provider origin in allowedAuthOrigins if your login uses a separate identity domain.';
+    return new Error(`${prefix} unapproved origin "${origin}".${hint}`);
   };
+
+  const postCapRefusal = (): Error =>
+    new Error(
+      `Security violation: refusing credential submission — login made more than ${MAX_LOGIN_POST_REQUESTS} POST requests (307/308 redirect replays included).`
+    );
+
+  // The firewall records every block that ends the login here and wakes any wait that is in
+  // progress, so a blocked redirect (meta-refresh, JS location, step-1 hand-off, post-submit 3xx)
+  // or a POST over the cap is reported as the refusal it is, immediately, instead of surfacing
+  // later as a login timeout.
+  type LoginBlock = { kind: 'origin'; origin: string } | { kind: 'post-cap' };
+  let postCapExceeded = false;
+  let signalLoginBlocked: (block: LoginBlock) => void = () => {};
+  const loginBlocked = new Promise<LoginBlock>((resolve) => {
+    signalLoginBlocked = resolve;
+  });
+  const markEgressBlocked = (origin: string): void => {
+    abortedCrossOriginEgress = origin;
+    signalLoginBlocked({ kind: 'origin', origin });
+  };
+  const markPostCapExceeded = (): void => {
+    postCapExceeded = true;
+    signalLoginBlocked({ kind: 'post-cap' });
+  };
+  const raceLoginBlocked = <T>(wait: Promise<T>, prefix: string): Promise<T> =>
+    Promise.race([
+      wait,
+      loginBlocked.then((block): never => {
+        throw block.kind === 'origin' ? unapprovedOriginRefusal(block.origin, prefix) : postCapRefusal();
+      }),
+    ]);
 
   // Block all WebSockets during login flow unconditionally
   if (typeof context.routeWebSocket === 'function') {
@@ -334,7 +368,7 @@ async function createAuthenticatedContextInternal(
     // whose origin is outside approvedOrigins so hostile login JS cannot exfiltrate
     // typed secrets via cross-origin GET beacons or subresources.
     if (credentialLockdownActive && !approvedOrigins.has(parsed.origin)) {
-      abortedCrossOriginEgress = parsed.origin;
+      markEgressBlocked(parsed.origin);
       await route.abort('accessdenied');
       return;
     }
@@ -349,35 +383,27 @@ async function createAuthenticatedContextInternal(
       return;
     }
 
-    // Before lockdown, top-level documents must remain on approvedOrigins unless
-    // allowInitialIdpRedirect permits adopting ONE DNS-validated HTTPS IdP origin prior to credential entry.
+    // Every document (main frame, iframe, popup) must stay on approvedOrigins, before and after lockdown.
     if (resourceType === 'document' && !approvedOrigins.has(parsed.origin)) {
-      if ((method === 'GET' || method === 'HEAD') && canAdoptInitialIdpOrigin(parsed)) {
-        try {
-          await resolveAndValidateBrowserTarget(reqUrl, networkPolicy, 'initial IdP redirect');
-          dynamicallyApprovedIdpOrigin = parsed.origin;
-          approvedOrigins.add(parsed.origin);
-        } catch {
-          abortedCrossOriginEgress = parsed.origin;
-          await route.abort('accessdenied');
-          return;
-        }
-      } else {
-        abortedCrossOriginEgress = parsed.origin;
-        await route.abort('accessdenied');
-        return;
-      }
+      markEgressBlocked(parsed.origin);
+      await route.abort('accessdenied');
+      return;
     }
 
     // Strict method control: block ALL unsafe requests before explicit submit click,
     // allow ONLY POST to approvedOrigins during submission (capped at MAX_LOGIN_POST_REQUESTS), never PUT/DELETE/PATCH.
     if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
       if (!approvedOrigins.has(parsed.origin)) {
-        abortedCrossOriginEgress = parsed.origin;
+        markEgressBlocked(parsed.origin);
         await route.abort('accessdenied');
         return;
       }
-      if (!loginSubmitAllowed || method !== 'POST' || loginPostCount >= MAX_LOGIN_POST_REQUESTS) {
+      if (!loginSubmitAllowed || method !== 'POST') {
+        await route.abort('blockedbyclient');
+        return;
+      }
+      if (loginPostCount >= MAX_LOGIN_POST_REQUESTS) {
+        markPostCapExceeded();
         await route.abort('blockedbyclient');
         return;
       }
@@ -392,60 +418,60 @@ async function createAuthenticatedContextInternal(
       return;
     }
 
-    const hostNoBrackets = validated.parsed.hostname.replace(/^\[|\]$/g, '');
-    const shouldPinDns =
-      validated.pinnedAddresses.length > 0 &&
-      isIP(hostNoBrackets) === 0 &&
-      (!validated.allowPrivate || networkPolicy?.pinResolvedDns === true);
-
-    if (shouldPinDns) {
-      try {
-        await fulfillViaPinnedAddress(route, context, validated, {
-          networkPolicy,
-          readOnlyMode: false,
-          assertRedirectAllowed: (nextUrl, nextMethod) => {
-            if (!approvedOrigins.has(nextUrl.origin)) {
-              if (
-                resourceType === 'document' &&
-                nextMethod === 'GET' &&
-                canAdoptInitialIdpOrigin(nextUrl)
-              ) {
-                // Allow fulfillViaPinnedAddress to run resolveAndValidateBrowserTarget(nextUrl) next;
-                // the follow-up meta-refresh document navigation will formally pin nextUrl.origin into approvedOrigins.
-              } else {
-                abortedCrossOriginEgress = nextUrl.origin;
-                throw new Error(
-                  `Network policy violation: unapproved login redirect origin "${nextUrl.origin}".`
-                );
-              }
-            }
-            if (
-              (nextMethod === 'GET' || nextMethod === 'HEAD') &&
-              urlCarriesCredentialInQuery(nextUrl, loginSecrets)
-            ) {
-              abortedUnsafeGetCredential = true;
-              throw new Error(
-                'Network policy violation: login redirect places credential material in query string.'
-              );
-            }
-            if (
-              nextMethod !== 'GET' &&
-              nextMethod !== 'HEAD' &&
-              nextMethod !== 'OPTIONS' &&
-              (!loginSubmitAllowed || nextMethod !== 'POST')
-            ) {
-              throw new Error(`Network policy violation: disallowed ${nextMethod} login redirect.`);
-            }
-          },
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '';
-        await route.abort(/Network policy violation/i.test(msg) ? 'accessdenied' : 'failed');
-      }
+    // Every login request is fulfilled through the pinned path, whatever the host or private-target
+    // policy: it connects to the address validated above (no DNS rebinding between check and
+    // connect) and it follows redirects itself, so each hop passes assertRedirectAllowed. On
+    // route.continue() Chromium follows a 307 natively and the hop never reaches this firewall,
+    // which let an approved origin bounce the credential POST to an outside origin.
+    if (validated.pinnedAddresses.length === 0) {
+      await route.abort('namenotresolved');
       return;
     }
 
-    await route.continue();
+    try {
+      await fulfillViaPinnedAddress(route, context, validated, {
+        networkPolicy,
+        readOnlyMode: false,
+        assertRedirectAllowed: (nextUrl, nextMethod) => {
+          if (!approvedOrigins.has(nextUrl.origin)) {
+            markEgressBlocked(nextUrl.origin);
+            throw new Error(
+              `Network policy violation: unapproved login redirect origin "${nextUrl.origin}".`
+            );
+          }
+          if (
+            (nextMethod === 'GET' || nextMethod === 'HEAD') &&
+            urlCarriesCredentialInQuery(nextUrl, loginSecrets)
+          ) {
+            abortedUnsafeGetCredential = true;
+            throw new Error(
+              'Network policy violation: login redirect places credential material in query string.'
+            );
+          }
+          if (
+            nextMethod !== 'GET' &&
+            nextMethod !== 'HEAD' &&
+            nextMethod !== 'OPTIONS' &&
+            (!loginSubmitAllowed || nextMethod !== 'POST')
+          ) {
+            throw new Error(`Network policy violation: disallowed ${nextMethod} login redirect.`);
+          }
+          // A 307/308 replays the credential POST to the next hop: it is another POST and counts.
+          if (nextMethod === 'POST') {
+            if (loginPostCount >= MAX_LOGIN_POST_REQUESTS) {
+              markPostCapExceeded();
+              throw new Error(
+                `Network policy violation: login POST redirect replay exceeds MAX_LOGIN_POST_REQUESTS (${MAX_LOGIN_POST_REQUESTS}).`
+              );
+            }
+            loginPostCount += 1;
+          }
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      await route.abort(/Network policy violation/i.test(msg) ? 'accessdenied' : 'failed');
+    }
   };
 
   await context.route('**/*', loginFirewall);
@@ -464,10 +490,25 @@ async function createAuthenticatedContextInternal(
   let landedUrl: string | undefined;
 
   try {
-    const navRes = await page.goto(auth.loginUrl, {
-      timeout: timeoutMs,
-      waitUntil: 'domcontentloaded',
-    });
+    let navRes: PlaywrightResponse | null;
+    try {
+      navRes = await page.goto(auth.loginUrl, {
+        timeout: timeoutMs,
+        waitUntil: 'domcontentloaded',
+      });
+    } catch (err) {
+      // A redirect hop the firewall refused aborts the navigation itself; report the policy reason.
+      if (abortedCrossOriginEgress) {
+        throw unapprovedOriginRefusal(
+          abortedCrossOriginEgress,
+          'Refusing credential interaction: login redirected or attempted egress to'
+        );
+      }
+      // Playwright's message quotes the full login URL; strip its query, fragment and token paths.
+      const safe = new Error(redactSecretsInText(err instanceof Error ? err.message : String(err)));
+      if (err instanceof Error) safe.name = err.name;
+      throw safe;
+    }
     if (navRes?.headers()['x-qulib-pinned-redirect'] === '1' && !latestDocResponse) {
       await page
         .waitForResponse(
@@ -484,34 +525,34 @@ async function createAuthenticatedContextInternal(
     }
 
     if (abortedCrossOriginEgress) {
-      throw new Error(
-        `Refusing credential interaction: login redirected or attempted egress to unapproved origin "${abortedCrossOriginEgress}".`
+      throw unapprovedOriginRefusal(
+        abortedCrossOriginEgress,
+        'Refusing credential interaction: login redirected or attempted egress to'
       );
     }
 
-    // If Chromium followed a native 3xx redirect inside route.continue() to an IdP origin
-    // prior to any credential entry, validate HTTPS + DNS/SSRF + zero credentials now.
+    // A native 3xx followed inside route.continue() can land the main frame on an origin the
+    // firewall never saw as a document request; refuse it here, before any credential entry.
     const postGotoUrl = new URL(page.url());
     if (!approvedOrigins.has(postGotoUrl.origin)) {
-      if (canAdoptInitialIdpOrigin(postGotoUrl)) {
-        await resolveAndValidateBrowserTarget(page.url(), networkPolicy, 'initial IdP redirect');
-        dynamicallyApprovedIdpOrigin = postGotoUrl.origin;
-        approvedOrigins.add(postGotoUrl.origin);
-      } else {
-        throw new Error(
-          `Refusing credential interaction: login redirected to unapproved origin "${postGotoUrl.origin}".`
-        );
-      }
+      throw unapprovedOriginRefusal(
+        postGotoUrl.origin,
+        'Refusing credential interaction: login redirected to'
+      );
     }
 
     const visibleLocator = (sel: string) => page.locator(sel).filter({ visible: true }).first();
 
     // Deterministically wait for the username/email input to mount (supports async SPA & Azure B2C <div id="api"> injection)
-    await visibleLocator(usernameSelector).waitFor({ state: 'visible', timeout: timeoutMs });
+    await raceLoginBlocked(
+      visibleLocator(usernameSelector).waitFor({ state: 'visible', timeout: timeoutMs }),
+      'Refusing credential interaction: login redirected or attempted egress to'
+    );
 
     if (abortedCrossOriginEgress) {
-      throw new Error(
-        `Refusing credential interaction: login redirected or attempted egress to unapproved origin "${abortedCrossOriginEgress}".`
+      throw unapprovedOriginRefusal(
+        abortedCrossOriginEgress,
+        'Refusing credential interaction: login redirected or attempted egress to'
       );
     }
 
@@ -572,7 +613,10 @@ async function createAuthenticatedContextInternal(
         );
       }
 
-      await visibleLocator(passwordSelector).waitFor({ state: 'visible', timeout: timeoutMs });
+      await raceLoginBlocked(
+        visibleLocator(passwordSelector).waitFor({ state: 'visible', timeout: timeoutMs }),
+        'Refusing credential submission: step-1 login attempted egress or redirect to'
+      );
       loginSubmitAllowed = false;
 
       if (abortedCrossOriginEgress) {
@@ -623,14 +667,16 @@ async function createAuthenticatedContextInternal(
     const visibleSelector = auth.successIndicator?.selectorVisible;
 
     if (urlFragment) {
-      await page.waitForURL((url) => url.toString().includes(urlFragment), {
-        timeout: timeoutMs,
-      });
+      await raceLoginBlocked(
+        page.waitForURL((url) => url.toString().includes(urlFragment), { timeout: timeoutMs }),
+        'Refusing credential submission: post-submit traffic targeted'
+      );
     } else if (expectedAppOrigin && preSubmitOrigin !== expectedAppOrigin) {
       // Cross-origin IdP / OIDC / Azure B2C form_post flow: deterministically wait until callback returns to app origin
-      await page.waitForURL((url) => url.origin === expectedAppOrigin, {
-        timeout: timeoutMs,
-      });
+      await raceLoginBlocked(
+        page.waitForURL((url) => url.origin === expectedAppOrigin, { timeout: timeoutMs }),
+        'Refusing credential submission: post-submit traffic targeted'
+      );
     } else if (!visibleSelector) {
       // Same-origin login without explicit successIndicator: let XHR / redirect Set-Cookie settle deterministically
       await page
@@ -639,16 +685,19 @@ async function createAuthenticatedContextInternal(
     }
 
     if (visibleSelector) {
-      await page.waitForSelector(visibleSelector, {
-        timeout: timeoutMs,
-        state: 'visible',
-      });
+      await raceLoginBlocked(
+        page.waitForSelector(visibleSelector, { timeout: timeoutMs, state: 'visible' }),
+        'Refusing credential submission: post-submit traffic targeted'
+      );
     }
 
     if (abortedUnsafeGetCredential) {
       throw new Error(
         'Security violation: refusing credential submission — login attempted a GET/HEAD request carrying credential data in the URL query.'
       );
+    }
+    if (postCapExceeded) {
+      throw postCapRefusal();
     }
     if (abortedCrossOriginEgress) {
       throw new Error(
