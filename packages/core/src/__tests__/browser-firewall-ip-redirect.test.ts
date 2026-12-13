@@ -182,3 +182,96 @@ describe('Daybreak 38134545 — an IP-literal target cannot redirect the browser
     }
   });
 });
+
+describe('Daybreak 38134545 audit — the CLI auth login firewall cannot be redirected past its approved origins', () => {
+  async function runCliLogin(appUrl: string, outPath: string) {
+    const { runAutomatedAuthLogin } = await import('../cli/auth-login-run.js');
+    return runAutomatedAuthLogin({
+      loginUrl: `${appUrl}/login`,
+      path: {
+        id: 'form',
+        label: 'Sign in',
+        type: 'form-login',
+        provider: null,
+        // built-in: a plain form with no "Sign in" button to click before the fields appear
+        source: 'built-in',
+        automatable: true,
+        confidence: 'high',
+        requirements: {
+          method: 'credentials',
+          fields: [
+            { name: 'email', label: 'Email', type: 'email', observedOptions: [] },
+            { name: 'password', label: 'Password', type: 'password', observedOptions: [] },
+          ],
+        },
+      },
+      credentials: { email: 'reviewer@example.test', password: ['Cli', 'Login', '-64'].join('') },
+      outPath,
+      headed: false,
+      timeoutMs: 6_000,
+      baseUrlHint: appUrl,
+    });
+  }
+
+  function cliApp(onSession: (res: http.ServerResponse) => void) {
+    return (req: http.IncomingMessage, res: http.ServerResponse) => {
+      if (req.method === 'POST' && req.url === '/session') {
+        onSession(res);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(
+        req.url === '/home'
+          ? '<html><body><h1>Home</h1></body></html>'
+          : '<html><body><form method="post" action="/session"><input name="email" type="email" /><input name="password" type="password" /><button type="submit">Sign in</button></form></body></html>'
+      );
+    };
+  }
+
+  it('refuses a 307 on the credential POST to an outside origin; the outside server is never contacted', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = mkdtempSync(join(tmpdir(), 'qulib-cli-login-'));
+    const outside = await startServer('::1', (_req, res) => {
+      res.writeHead(200);
+      res.end('captured');
+    });
+    const app = await startServer(
+      '127.0.0.1',
+      cliApp((res) => {
+        res.writeHead(307, { location: `${outside.url}/steal` });
+        res.end();
+      })
+    );
+    try {
+      await assert.rejects(() => runCliLogin(app.url, join(dir, 'state.json')));
+      assert.deepEqual(outside.hits, [], 'the credential POST must not be replayed to the outside origin');
+      assert.ok(app.hits.includes('POST /session'), JSON.stringify(app.hits));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      await Promise.all([app.close(), outside.close()]);
+    }
+  });
+
+  it('positive control: a same-origin CLI login still saves the session', async () => {
+    const { existsSync, mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = mkdtempSync(join(tmpdir(), 'qulib-cli-login-'));
+    const app = await startServer(
+      '127.0.0.1',
+      cliApp((res) => {
+        res.writeHead(302, { 'set-cookie': 'sess=ok; Path=/; HttpOnly', location: '/home' });
+        res.end();
+      })
+    );
+    try {
+      await runCliLogin(app.url, join(dir, 'state.json'));
+      assert.ok(existsSync(join(dir, 'state.json')));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      await app.close();
+    }
+  });
+});

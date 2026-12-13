@@ -1,4 +1,3 @@
-import { isIP } from 'node:net';
 import type { Page } from '@playwright/test';
 import type { AuthPath } from '../schemas/config.schema.js';
 import { BUILT_IN_OAUTH_PROVIDERS } from '../tools/auth/providers.js';
@@ -146,40 +145,50 @@ export async function runAutomatedAuthLogin(params: {
         undefined,
         'auth login browser request'
       );
-      const hostNoBrackets = validated.parsed.hostname.replace(/^\[|\]$/g, '');
-      if (validated.pinnedAddresses.length > 0 && isIP(hostNoBrackets) === 0 && !validated.allowPrivate) {
-        await fulfillViaPinnedAddress(route, context, validated, {
-          readOnlyMode: false,
-          assertRedirectAllowed: (nextUrl, nextMethod) => {
-            if (!approvedOrigins.has(nextUrl.origin)) {
-              abortedCrossOriginSubmit = nextUrl.origin;
-              throw new Error(`Network policy violation: unapproved redirect origin "${nextUrl.origin}".`);
-            }
-            if (
-              credentialLockdownActive &&
-              (nextMethod === 'GET' || nextMethod === 'HEAD') &&
-              urlCarriesCredentialInQuery(nextUrl, credSecrets)
-            ) {
-              abortedUnsafeGetCredential = true;
-              throw new Error('Network policy violation: login redirect places credential material in query string.');
-            }
-            if (
-              nextMethod !== 'GET' &&
-              nextMethod !== 'HEAD' &&
-              nextMethod !== 'OPTIONS' &&
-              (!loginSubmitAllowed || nextMethod !== 'POST')
-            ) {
-              throw new Error(`Network policy violation: disallowed ${nextMethod} login redirect.`);
-            }
-          },
-        });
+      // Every request goes through the pinned transport, IP literals and private targets included,
+      // so each redirect hop meets assertRedirectAllowed. On route.continue() Chromium followed a
+      // 307 natively and replayed the credential POST to whatever origin it named.
+      if (validated.pinnedAddresses.length === 0) {
+        await route.abort('namenotresolved');
         return;
       }
+      await fulfillViaPinnedAddress(route, context, validated, {
+        readOnlyMode: false,
+        assertRedirectAllowed: (nextUrl, nextMethod) => {
+          if (!approvedOrigins.has(nextUrl.origin)) {
+            abortedCrossOriginSubmit = nextUrl.origin;
+            throw new Error(`Network policy violation: unapproved redirect origin "${nextUrl.origin}".`);
+          }
+          if (
+            credentialLockdownActive &&
+            (nextMethod === 'GET' || nextMethod === 'HEAD') &&
+            urlCarriesCredentialInQuery(nextUrl, credSecrets)
+          ) {
+            abortedUnsafeGetCredential = true;
+            throw new Error('Network policy violation: login redirect places credential material in query string.');
+          }
+          if (
+            nextMethod !== 'GET' &&
+            nextMethod !== 'HEAD' &&
+            nextMethod !== 'OPTIONS' &&
+            (!loginSubmitAllowed || nextMethod !== 'POST')
+          ) {
+            throw new Error(`Network policy violation: disallowed ${nextMethod} login redirect.`);
+          }
+          // A 307/308 replays the credential POST: it is another POST and counts against the cap.
+          if (nextMethod === 'POST') {
+            if (loginPostCount >= 2) {
+              throw new Error('Network policy violation: login POST redirect replay exceeds the POST cap.');
+            }
+            loginPostCount += 1;
+          }
+        },
+      });
+      return;
     } catch {
       await route.abort('accessdenied');
       return;
     }
-    await route.continue();
   });
   const page = await context.newPage();
   let confirmed = false;
