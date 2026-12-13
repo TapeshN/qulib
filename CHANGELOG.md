@@ -11,6 +11,57 @@ Entries for **0.3.1 and earlier** were reconstructed from git tags (`v0.1.1` …
 
 ---
 
+## [0.16.1] — 2026-12-13
+
+Security release. A Deep Codex Daybreak scan of 0.16.0 reported 66 findings (4 High, 56 Medium, 6 Low). All 66 were
+confirmed real and fixed, each with a test that fails on 0.16.0 (#201, #202, #203, #204).
+
+### Security
+
+- **Credentials (all 4 Highs):**
+  - Saved session cookies are bound to the exact approved host, and an MCP session handle refuses a parent-domain
+    cookie before any navigation.
+  - A repository config can't send an authenticated crawl to another host.
+  - Every page in the login context closes before the credential firewall lifts, so a login popup can't beacon the
+    password.
+  - Recorded values in fields that aren't clearly non-secret become a placeholder, as do keypress runs and secret-named
+    query parameters.
+  - Layout findings sent to an LLM carry no DOM identifiers.
+  - The client manifest is written 0600, and session capture won't overwrite a file inside a git checkout.
+- **Verdicts fail closed:**
+  - Unknown, pending, invalid, incomplete or zero-evidence inputs never give `ship`.
+  - A failed CI build blocks the release.
+  - API coverage is method-aware.
+  - MCP callers and implicit repo configs can only tighten gate policy, provenance thresholds and freshness windows.
+  - A truncated blast radius caps the verdict at `caution`.
+  - Generated auth, API, access-control and role tests fail rather than pass vacuously.
+- **Network:**
+  - CLI scans of a public URL block private, loopback and reserved addresses on every DNS answer and redirect hop.
+    `localhost` and private `--url` targets are still allowed, as is `--allow-private-targets` /
+    `QULIB_ALLOW_PRIVATE_TARGETS=1`.
+  - Cross-origin redirected subresources need CORS.
+  - The Ollama base URL comes from host config only, is origin-only, and is pinned against rebinding.
+- **Limits:** pinned requests, link probes, the auth tools, the Recorder batch, suite consolidation, recipes, template
+  matching, the viewport canvas read and `score_decisions` all have deadlines or caps. A malformed OpenAPI operation is
+  skipped with a warning instead of aborting the scoring.
+- **Files and injection:**
+  - MCP repository paths are pinned to the real path that was checked, before any metadata is read.
+  - Output paths refuse planted symlinks and an implicit write over the checkout root.
+  - Generated upload steps accept only plain file names.
+  - CI action input reaches steps only through environment variables.
+  - Target text is escaped in `report.md`, the analyze-diff report and the CI job summary.
+  - Repository agent rules are fenced as untrusted data.
+
+### Changed
+
+- **Re-capture old sessions:** MCP refuses a session file saved before 0.16.1 that holds a parent-domain cookie.
+  Re-capture it with `qulib auth init`.
+- **Internal hostnames:** CLI scans of an internal hostname that resolves to a private address need the private-targets
+  opt-in.
+- **Ollama base URL:** an Ollama base URL with a path is refused.
+- **Programmatic API unchanged:** callers with no policy still allow private targets.
+
+
 ## [0.16.0] — 2026-12-11
 
 ### Added
