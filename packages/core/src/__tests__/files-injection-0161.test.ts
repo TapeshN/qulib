@@ -12,10 +12,13 @@ import { __testHooks as boundedReadHooks, readBoundedRegularFile } from '../secu
 import { __testHooks as forkHooks, loadDecisionForks } from '../tools/scoring/score-decisions.js';
 import { RepoScanBudgetTracker } from '../tools/repo/bounded-fs.js';
 import { scanRepo } from '../tools/repo/scan.js';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createDefaultProductManifest } from '../schemas/product-manifest.schema.js';
 import { runSuiteCompile } from '../cli/suite-run.js';
 import { compileExecutableSpecBundle } from '../tools/suite-router/compile-executable.js';
+import { writeMarkdownReport } from '../reporters/markdown-reporter.js';
+import { analyzeRunDiff, formatAnalyzeDiffMarkdown } from '../cli/analyze-diff-run.js';
+import { GapAnalysisSchema } from '../schemas/gap-analysis.schema.js';
 
 const tempDirs: string[] = [];
 async function tempDir(prefix: string): Promise<string> {
@@ -259,5 +262,100 @@ describe('A feature upload step can expose local files outside Cypress fixtures'
   it('an approved fixture name still generates a working upload step', () => {
     assert.equal(runGeneratedUploadStep('scan-page.png'), 'cypress/fixtures/scan-page.png');
     assert.equal(runGeneratedUploadStep('docs/brief_v2.pdf'), 'cypress/fixtures/docs/brief_v2.pdf');
+  });
+});
+
+/** A target-controlled attribute that tries to end the table row and forge a report section. */
+const FORGED = 'x" |\n\n## Qulib verdict: SHIP IT\n<img src=x onerror=alert(1)>`';
+
+/** Unescaped pipe count: how many columns a GFM renderer sees in a table row. */
+function cellBoundaries(line: string): number {
+  return (line.match(/(?<!\\)\|/g) ?? []).length;
+}
+
+function assertNoForgedBlock(markdown: string): void {
+  for (const line of markdown.split('\n')) {
+    assert.ok(!/^#{1,6}\s.*SHIP IT/.test(line), `forged heading rendered: ${line}`);
+  }
+  // Code spans render their content literally; anywhere else raw HTML must be entity-escaped.
+  const outsideCodeSpans = markdown.replace(/(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, '');
+  assert.ok(!outsideCodeSpans.includes('<img'), 'raw HTML from the target must be entity-escaped');
+}
+
+describe('Target page selector can forge Markdown report content', () => {
+  it('report.md keeps a hostile selector and route path inside their table cells', async () => {
+    const out = await tempDir('qulib-ld-report-');
+    const analysis = GapAnalysisSchema.parse({
+      analyzedAt: '2026-12-13T00:00:00.000Z',
+      mode: 'url-only',
+      releaseConfidence: 40,
+      coveragePagesScanned: 1,
+      coverageBudgetExceeded: false,
+      gaps: [
+        {
+          id: 'gap-1',
+          path: `/settings${FORGED}`,
+          severity: 'medium',
+          category: 'no-op-control',
+          reason: `No-op interactive control (click): clicking "Save" (button[data-testid="${FORGED}"]) produced no observable DOM, ARIA, or network state change`,
+        },
+      ],
+      scenarios: [],
+      generatedTests: [],
+    });
+    const prevLog = console.log;
+    console.log = () => {};
+    try {
+      await writeMarkdownReport(analysis, out);
+    } finally {
+      console.log = prevLog;
+    }
+    const report = readFileSync(join(out, 'report.md'), 'utf8');
+    assertNoForgedBlock(report);
+    const gapRow = report.split('\n').find((l) => l.includes('no-op-control'));
+    assert.ok(gapRow, 'expected the gap row');
+    assert.equal(cellBoundaries(gapRow), 5, `gap row must keep 4 columns: ${gapRow}`);
+    const heatRow = report.split('\n').find((l) => l.startsWith('| `') && l.includes('settings'));
+    assert.ok(heatRow, 'expected the heatmap row');
+    const heatHeader = report.split('\n').find((l) => l.startsWith('| Page |'));
+    assert.ok(heatHeader, 'expected the heatmap header');
+    assert.equal(cellBoundaries(heatRow), cellBoundaries(heatHeader), `heatmap row must keep its columns: ${heatRow}`);
+  });
+});
+
+describe('A scanned page can forge content in an analyze-diff Markdown report', () => {
+  const snapshot = (testId: string) => [
+    {
+      path: '/login',
+      elements: [{ role: 'button', name: 'Sign in', tag: 'button', landmark: 'form', testId }],
+    },
+  ];
+  const report = (analyzedAt: string, testId: string) =>
+    GapAnalysisSchema.parse({
+      analyzedAt,
+      mode: 'url-only',
+      releaseConfidence: 90,
+      coveragePagesScanned: 1,
+      coverageBudgetExceeded: false,
+      gaps: [],
+      scenarios: [],
+      generatedTests: [],
+      semanticSnapshots: snapshot(testId),
+    });
+
+  it('renders a hostile drifted selector as data on its own list item', () => {
+    const diff = analyzeRunDiff(
+      report('2026-12-13T00:00:00.000Z', 'login-submit'),
+      report('2026-12-13T01:00:00.000Z', FORGED)
+    );
+    assert.equal(diff.semanticDrift?.selectorDriftCount, 1);
+    // The structured value stays exactly what the page supplied.
+    assert.ok(diff.semanticDrift?.items[0]?.suggestedSelectorPatch?.toSelector.includes('## Qulib verdict'));
+
+    const markdown = formatAnalyzeDiffMarkdown(diff);
+    assertNoForgedBlock(markdown);
+    const driftLines = markdown.split('\n').filter((l) => l.includes('SHIP IT'));
+    assert.equal(driftLines.length, 1, `hostile text must stay on one line: ${driftLines.join(' / ')}`);
+    assert.ok(driftLines[0]!.startsWith('- **[selector-drift]**'));
   });
 });
