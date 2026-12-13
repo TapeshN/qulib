@@ -25,6 +25,10 @@ const AUTH_FLOW_CONTEXT_RE =
 const SENSITIVE_QUERY_PARAM_RE =
   /^(?:token|access[_-]?token|id[_-]?token|refresh[_-]?token|api[_-]?key|apikey|key|secret|password|passwd|pwd|passphrase|sig|signature|auth|auth[_-]?token|code|magic[_-]?token|reset[_-]?token|invite[_-]?token|jwt|session|session[_-]?id|session[_-]?token|sid|bearer|cookie|xsrf[_-]?token|csrf[_-]?token|client[_-]?secret)$/i;
 
+/** Credential words anywhere in a query name (`apiToken`, `accessKey`, `x-session-id`), beyond the exact names above. */
+const CREDENTIAL_QUERY_NAME_PART_RE =
+  /(?:token|secret|passw|pwd|passphrase|api[-_]?key|apikey|access[-_]?key|private[-_]?key|signature|auth|session|jwt|credential|bearer|cookie|csrf|xsrf|otp|nonce)/i;
+
 const SECRET_LIKE_VALUE_RE =
   /^(?:Bearer\s+\S+|Basic\s+[A-Za-z0-9+/=]{8,}|Token\s+\S+|-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|sk-[A-Za-z0-9_-]{16,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|whsec_[A-Za-z0-9_-]{16,}|sq0[a-z]{3}-[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|sbp_[A-Za-z0-9]{20,}|dop_v1_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9._-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})$/i;
 
@@ -105,6 +109,29 @@ function looksLikeHighEntropySecretValue(raw: string): boolean {
   return classes >= 3;
 }
 
+/**
+ * True only when a typed value is verifiably non-secret: no selector names a sensitive field, the
+ * value does not look like a secret, and some selector names an explicitly benign field (search,
+ * quantity, country, ...) or an identifier field receiving an email address. Anything else is
+ * treated as potential credential input by callers that cannot see the field itself (Recorder
+ * imports), so an opaque `#f2` holding a low-entropy password never reaches generated source.
+ */
+export function isVerifiedBenignInputTarget(selectors: readonly string[], value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  const isBenignEmailField = EMAIL_VALUE_RE.test(trimmed) && selectors.some((s) => IDENTIFIER_FIELD_RE.test(s));
+  if (isBenignEmailField) return true;
+  if (selectors.some((s) => SENSITIVE_FIELD_RE.test(s))) return false;
+  if (
+    SECRET_LIKE_VALUE_RE.test(trimmed) ||
+    looksLikeHighEntropySecretValue(trimmed) ||
+    redactSecretsInText(value) !== value
+  ) {
+    return false;
+  }
+  return selectors.some((s) => BENIGN_SEMANTIC_FIELD_RE.test(s));
+}
+
 function addTaintCandidate(tainted: Set<string>, raw: string, registerGlobally = true): void {
   const trimmed = raw.trim();
   if (trimmed.length < 4) return;
@@ -123,7 +150,11 @@ function sanitizeScenarioPathOrUrl(rawTarget: string | undefined, taintedOut: Se
   const sanitizeQuery = (params: URLSearchParams): string => {
     const next = new URLSearchParams();
     for (const [k, v] of params.entries()) {
-      if (SENSITIVE_QUERY_PARAM_RE.test(k) || SECRET_LIKE_VALUE_RE.test(v.trim())) {
+      if (
+        SENSITIVE_QUERY_PARAM_RE.test(k) ||
+        CREDENTIAL_QUERY_NAME_PART_RE.test(k) ||
+        SECRET_LIKE_VALUE_RE.test(v.trim())
+      ) {
         addTaintCandidate(taintedOut, v.trim());
         continue;
       }
@@ -174,6 +205,71 @@ function scrubTaintedLiterals(text: string, tainted: ReadonlySet<string>): strin
     if (out.includes(secret)) {
       out = out.split(secret).join(SCENARIO_REDACTED_CREDENTIAL_PLACEHOLDER);
     }
+  }
+  return out;
+}
+
+/** A key-press value that types one printable character (one code point, not a key name such as "Enter"). */
+function isPrintableKeyValue(key: string | undefined): key is string {
+  if (!key) return false;
+  return [...key].length === 1 && !/[\u0000-\u001f\u007f]/.test(key);
+}
+
+/** Below this many consecutive printable keys, outside a credential context, a run reads as shortcuts. */
+const MIN_TYPED_KEY_RUN = 4;
+
+/**
+ * Consecutive printable key-press steps on one target are typed text, not shortcuts. Each single
+ * character passes every whole-value secret check, so a password recorded key by key would be
+ * written out as an ordered series of `.type("x")` calls. Collapse such a run into one `type` step
+ * carrying the credential placeholder whenever the field is sensitive, the flow is a credential
+ * flow and the field is not explicitly benign, or the run is long enough to be typed text into a
+ * field nothing marks as non-secret. Short shortcut runs (`j`, `k`) outside credential flows stay.
+ */
+function redactTypedKeyRuns(
+  steps: readonly TestStep[],
+  inAuthContext: boolean,
+  tainted: Set<string>,
+  warnings: string[]
+): TestStep[] {
+  const out: TestStep[] = [];
+  let i = 0;
+  while (i < steps.length) {
+    const first = steps[i]!;
+    if (first.action !== 'key-press' || !isPrintableKeyValue(first.value)) {
+      out.push(first);
+      i += 1;
+      continue;
+    }
+    const target = first.target ?? '';
+    let j = i;
+    while (
+      j < steps.length &&
+      steps[j]!.action === 'key-press' &&
+      isPrintableKeyValue(steps[j]!.value) &&
+      (steps[j]!.target ?? '') === target
+    ) {
+      j += 1;
+    }
+    const run = steps.slice(i, j);
+    const benign = BENIGN_SEMANTIC_FIELD_RE.test(target) || IDENTIFIER_FIELD_RE.test(target);
+    const sensitive =
+      SENSITIVE_FIELD_RE.test(target) || run.some((s) => SENSITIVE_FIELD_RE.test(s.description ?? ''));
+    if (sensitive || (!benign && (inAuthContext || run.length >= MIN_TYPED_KEY_RUN))) {
+      addTaintCandidate(tainted, run.map((s) => s.value).join(''));
+      warnings.push(
+        `steps ${i}-${j - 1} (key-press): replaced ${run.length} typed key(s) with ${SCENARIO_REDACTED_CREDENTIAL_PLACEHOLDER}`
+      );
+      out.push({
+        action: 'type',
+        ...(first.target !== undefined ? { target: first.target } : {}),
+        value: SCENARIO_REDACTED_CREDENTIAL_PLACEHOLDER,
+        description: `Type ${SCENARIO_REDACTED_CREDENTIAL_PLACEHOLDER} into ${target || 'the focused element'}`,
+      });
+    } else {
+      out.push(...run);
+    }
+    i = j;
   }
   return out;
 }
@@ -253,7 +349,9 @@ export function sanitizeScenarioCredentials(
   // Applies only to the immediately following `type` step (reset on navigate/click/non-identifier type)
   let previousStepWasIdentifier = false;
 
-  const firstPassSteps: TestStep[] = scenario.steps.map((step, index) => {
+  const inputSteps = redactTypedKeyRuns(scenario.steps, inAuthContext, tainted, warnings);
+
+  const firstPassSteps: TestStep[] = inputSteps.map((step, index) => {
     const targetStr = step.target ?? '';
     const descStr = step.description ?? '';
 

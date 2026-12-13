@@ -383,10 +383,10 @@ export class PlaywrightExplorer implements AppExplorer {
       for (const rawPath of config.priorityPaths) {
         if (!rawPath || rawPath.includes('[') || rawPath.includes(':')) continue;
         try {
-          const seeded = new URL(rawPath.startsWith('/') ? rawPath : `/${rawPath}`, baseUrl)
-            .toString()
-            .split('?')[0]!
-            .split('#')[0]!;
+          const seededUrl = new URL(rawPath.startsWith('/') ? rawPath : `/${rawPath}`, baseUrl);
+          // '//host/x' and '/\\host/x' resolve to another origin; a route path never may.
+          if (!isInternalHref(seededUrl.href, baseUrl)) continue;
+          const seeded = seededUrl.toString().split('?')[0]!.split('#')[0]!;
           const seededSafe = sanitizeUrlForOutput(seeded);
           if (!queue.some((q) => q.safeUrl === seededSafe) && queue.length < MAX_CRAWL_QUEUE_SIZE) {
             queue.push({ rawUrl: seeded, safeUrl: seededSafe });
@@ -417,6 +417,8 @@ export class PlaywrightExplorer implements AppExplorer {
         }
         const url = nextEntry.rawUrl;
         assertHttpUrl(url, 'crawl route url');
+        // The authenticated context only ever navigates the exact target origin.
+        if (!isInternalHref(url, baseUrl)) continue;
 
         const normalized = sanitizeUrlForOutput(url.split('?')[0]!.split('#')[0]!);
         if (visited.has(normalized)) continue;

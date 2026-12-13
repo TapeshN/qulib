@@ -46,6 +46,18 @@ function resolvePathForContainment(targetPath: string): string {
   }
 }
 
+const ROUTE_CHECK_ORIGIN = 'https://route-check.invalid';
+
+/** True when a priority path stays on the target origin (`//host/x` and `/\\host/x` do not). */
+function isSameOriginRoutePath(rawPath: string): boolean {
+  try {
+    const resolved = new URL(rawPath.startsWith('/') ? rawPath : `/${rawPath}`, ROUTE_CHECK_ORIGIN);
+    return resolved.origin === ROUTE_CHECK_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Enforces a safe-subset policy on implicitly auto-discovered `cwd/qulib.config.json`
  * so an untrusted repository checkout cannot silently weaken security posture
@@ -78,6 +90,10 @@ function assertSafeImplicitJsonConfig(config: HarnessConfig, cwd: string): void 
   }
   if (config.llmBaseUrl !== undefined) {
     violations.push('llmBaseUrl');
+  }
+  const offOriginPriorityPaths = (config.priorityPaths ?? []).filter((p) => !isSameOriginRoutePath(p));
+  if (offOriginPriorityPaths.length > 0) {
+    violations.push('priorityPaths (an entry resolves to a different origin than the target)');
   }
   if (config.outputDir !== undefined) {
     const absCwd = resolve(cwd);

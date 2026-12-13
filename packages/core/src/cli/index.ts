@@ -36,6 +36,7 @@ import { registerManifestCommand } from './manifest-run.js';
 import { registerSuiteCommand } from './suite-run.js';
 import { registerJudgeCommand } from './judge-run.js';
 import { registerLearnCommand } from './learn-run.js';
+import { resolveSessionOutputPath } from './session-output.js';
 import { computeBlastRadius } from '../tools/repo/blast-radius.js';
 
 const program = new Command();
@@ -445,13 +446,17 @@ authCmd
   .command('init')
   .description('Open a browser, let the user log in manually, save the storage state to a file for reuse')
   .requiredOption('--base-url <url>', 'The base URL of the app to log into')
-  .option('--out <path>', 'Output file path for the storage state JSON', './qulib-storage-state.json')
+  .option(
+    '--out <path>',
+    'Output file path for the storage state JSON (default ./qulib-storage-state.json, refused if that file already exists inside a git checkout)'
+  )
   .option('--timeout <ms>', 'Maximum time to wait for the user to finish logging in (default 5 min)', '300000')
   .option('--allowed-origins <origins>', 'Optional comma-separated extra origins to retain in storage state')
   .action(async (options) => {
     const { assertHttpUrl, sanitizeUrlForOutput } = await import('../security/url-safety.js');
     const { filterAndSaveStorageState } = await import('../security/storage-state-guard.js');
     const targetParsed = assertCredentialFreeCliUrl(options.baseUrl, '--base-url');
+    const outPath = resolveSessionOutputPath(options.out);
     const extraOrigins =
       typeof options.allowedOrigins === 'string' && options.allowedOrigins.trim().length > 0
         ? options.allowedOrigins
@@ -508,7 +513,7 @@ authCmd
 
       const rawState = await context.storageState();
       const saved = await filterAndSaveStorageState(rawState, {
-        outPath: options.out,
+        outPath,
         targetUrl: options.baseUrl,
         allowedOrigins: extraOrigins,
       });
@@ -534,7 +539,10 @@ authCmd
     '--credentials-file <path>',
     'Path to an owner-only (chmod 600) JSON file with the credentials object (or set QULIB_AUTH_CREDENTIALS_FILE)'
   )
-  .option('--out <path>', 'Output file path for the storage state JSON', './qulib-storage-state.json')
+  .option(
+    '--out <path>',
+    'Output file path for the storage state JSON (default ./qulib-storage-state.json, refused if that file already exists inside a git checkout)'
+  )
   .option(
     '--success-url-contains <substring>',
     'Substring that must appear in the URL after login (stronger success detection). If omitted, success is inferred from navigation or hidden password fields.'
@@ -546,13 +554,14 @@ authCmd
       baseUrl: string;
       authPath?: string;
       credentialsFile?: string;
-      out: string;
+      out?: string;
       successUrlContains?: string;
       timeout: string;
       headed?: boolean;
     }) => {
       const effectiveCredFile = options.credentialsFile ?? process.env.QULIB_AUTH_CREDENTIALS_FILE;
       const safeBaseUrl = assertCredentialFreeCliUrl(options.baseUrl, '--base-url').toString();
+      const outPath = resolveSessionOutputPath(options.out);
       assertExactlyOneCredentialSource(undefined, effectiveCredFile);
       const credentials = await loadOwnerOnlyCredentialsFile(effectiveCredFile!);
 
@@ -570,7 +579,7 @@ authCmd
         loginUrl,
         path,
         credentials,
-        outPath: options.out,
+        outPath,
         headed: Boolean(options.headed),
         timeoutMs,
         successUrlContains: options.successUrlContains,
