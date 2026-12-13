@@ -6,6 +6,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   benchmarkAndRefineSuite,
+  consolidateFeatureSuite,
   createDefaultProductManifest,
 } from '../../../index.js';
 
@@ -130,5 +131,61 @@ describe('benchmark: cross-role RBAC matrix requires a parsed cross-role denial 
       false,
       'a parsed cross-role denial scenario already covers the matrix'
     );
+  });
+});
+
+describe('consolidation: role/status-distinct scenarios are never merged away', () => {
+  const RBAC_FEATURE = {
+    path: 'BE/admin/stats.feature',
+    content: [
+      '@be',
+      'Feature: Admin stats',
+      '',
+      '  @p1 @ac-ADM-001',
+      '  Scenario: Fetch admin stats',
+      '    Given a "Lead Reviewer" persona is signed in',
+      '    When the persona requests "/api/admin/stats"',
+      '    Then the response status is 200',
+      '',
+      '  @p1 @ac-ADM-002',
+      '  Scenario: Fetch admin stats',
+      '    Given a "Session Host" persona is signed in',
+      '    When the persona requests "/api/admin/stats"',
+      '    Then the response status is 403',
+    ].join('\n'),
+  };
+
+  it('keeps both the admin 200 and the guest 403 actor/outcome checks', () => {
+    const res = consolidateFeatureSuite({ features: [RBAC_FEATURE], manifest: buildCypressB2cManifest() });
+    const out = res.consolidatedFeatures.map((f) => f.content).join('\n');
+    assert.match(out, /Session Host/);
+    assert.match(out, /status is 403/);
+    assert.match(out, /status is 200/);
+    assert.equal(res.mergedDuplicates.length, 0);
+    assert.equal(res.allAssertionsPreserved, true);
+  });
+
+  it('a literal-identical duplicate still merges with every assertion preserved', () => {
+    // Identical literals → a legitimate duplicate merge; preservation must still hold.
+    const dup = {
+      path: 'BE/admin/dup.feature',
+      content: [
+        '@be',
+        'Feature: Dup',
+        '',
+        '  Scenario: Fetch admin stats',
+        '    Given a "Lead Reviewer" persona is signed in',
+        '    When the persona requests "/api/admin/stats"',
+        '    Then the response status is 200',
+        '',
+        '  Scenario: Fetch admin stats',
+        '    Given a "Lead Reviewer" persona is signed in',
+        '    When the persona requests "/api/admin/stats"',
+        '    Then the response status is 200',
+      ].join('\n'),
+    };
+    const res = consolidateFeatureSuite({ features: [dup], manifest: buildCypressB2cManifest() });
+    assert.equal(res.mergedDuplicates.length, 1);
+    assert.equal(res.allAssertionsPreserved, true);
   });
 });
