@@ -734,7 +734,11 @@ export async function handleAnalyzeApp(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('Credential handle origin mismatch')) {
+    if (
+      msg.includes('Credential handle origin mismatch') ||
+      msg.includes('Refusing credential') ||
+      msg.includes('Security violation:')
+    ) {
       return toolError('QULIB_POLICY_VIOLATION', msg, undefined);
     }
     if (
