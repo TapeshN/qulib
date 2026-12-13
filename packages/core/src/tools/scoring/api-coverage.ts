@@ -30,7 +30,8 @@
  *   - If 0 API endpoints discovered → applicability = 'not_applicable' (excluded from denominator)
  *   - A test file "covers" an endpoint if:
  *       (a) the endpoint path appears verbatim in the file's coveredPaths, OR
- *       (b) the file name contains a token from the endpoint path (heuristic fallback)
+ *       (b) the file name contains an endpoint-specific token from the endpoint path
+ *           (heuristic fallback; generic segments like `api`, `v1`, `rest` never count)
  *   - Each endpoint that is covered raises the score proportionally.
  *   - POST/PUT/DELETE endpoints are HIGH severity gaps when untested;
  *     GET endpoints are MEDIUM severity gaps when untested.
@@ -126,6 +127,44 @@ function buildTestCoverageIndex(testFiles: RepoAnalysis['testFiles']): TestCover
   return { exactPathToTest, segmentToTest, nonSlashPrefixes };
 }
 
+/**
+ * Path segments shared by many unrelated endpoints (or by test-file naming conventions).
+ * They are not endpoint-specific evidence: a test named `tests/api/ping.test.ts` or one that
+ * only references `/api` must never mark every `/api/*` endpoint covered.
+ */
+const GENERIC_SEGMENTS = new Set([
+  'api',
+  'apis',
+  'rest',
+  'graphql',
+  'internal',
+  'public',
+  'private',
+  'app',
+  'src',
+  'pages',
+  'route',
+  'routes',
+  'index',
+  'test',
+  'tests',
+  'spec',
+  'specs',
+  'e2e',
+  'integration',
+  'unit',
+]);
+
+function isGenericSegment(segment: string): boolean {
+  return GENERIC_SEGMENTS.has(segment) || /^v\d+$/.test(segment);
+}
+
+/** True when every non-empty segment of `prefix` is generic (e.g. `/api`, `/api/v1`). */
+function isGenericPrefix(prefix: string): boolean {
+  const segs = prefix.split('/').filter(Boolean);
+  return segs.length === 0 || segs.every(isGenericSegment);
+}
+
 function findCoveringTestFile(
   endpoint: DiscoveredEndpoint,
   index: TestCoverageIndex,
@@ -138,13 +177,17 @@ function findCoveringTestFile(
   if (exact) return exact;
   if (ep !== '/') {
     for (let idx = ep.indexOf('/', 1); idx !== -1; idx = ep.indexOf('/', idx + 1)) {
-      const prefixHit = index.exactPathToTest.get(ep.slice(0, idx));
+      const prefix = ep.slice(0, idx);
+      if (isGenericPrefix(prefix)) continue;
+      const prefixHit = index.exactPathToTest.get(prefix);
       if (prefixHit) return prefixHit;
     }
   }
 
   // (b) O(segments) test filename token match (falls back to substring match only for small test suites)
-  const segments = ep.split('/').filter((s) => s.length > 2 && !/^\[/.test(s));
+  const segments = ep
+    .split('/')
+    .filter((s) => s.length > 2 && !/^\[/.test(s) && !isGenericSegment(s));
   for (const seg of segments) {
     const tokenHit = index.segmentToTest.get(seg);
     if (tokenHit) return tokenHit;

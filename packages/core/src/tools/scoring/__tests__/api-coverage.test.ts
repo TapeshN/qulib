@@ -224,3 +224,46 @@ test('dimension result carries the required schema fields', () => {
   assert.ok(Array.isArray(result.dimension.evidence));
   assert.ok(Array.isArray(result.dimension.recommendations));
 });
+
+// ---------------------------------------------------------------------------
+// Fail closed — generic path segments are not endpoint-specific evidence
+// ---------------------------------------------------------------------------
+
+test('generic tests/api/ping.test.ts does not cover unrelated /api/orders GET or POST', () => {
+  const repo = baseRepo({
+    testFiles: [{ file: 'tests/api/ping.test.ts', type: 'vitest', coveredPaths: [] }],
+  });
+  const surface = baseSurface([ep('GET', '/api/orders'), ep('POST', '/api/orders')]);
+  const result = computeApiCoverage(repo, surface);
+  assert.equal(result.endpointCoverage.filter((e) => e.covered).length, 0);
+  assert.equal(result.dimension.score, 0);
+  assert.equal(result.untestedHighSeverityCount, 1);
+  assert.equal(result.untestedMediumSeverityCount, 1);
+});
+
+test('versioned generic segments (/api/v1) in a test filename do not cover every /api/v1 endpoint', () => {
+  const repo = baseRepo({
+    testFiles: [{ file: 'tests/api/v1/health.test.ts', type: 'vitest', coveredPaths: [] }],
+  });
+  const surface = baseSurface([ep('DELETE', '/api/v1/accounts')]);
+  const result = computeApiCoverage(repo, surface);
+  assert.equal(result.endpointCoverage[0]?.covered, false);
+});
+
+test('a test that only references the generic /api prefix does not cover /api/orders', () => {
+  const repo = baseRepo({
+    testFiles: [{ file: 'tests/smoke.test.ts', type: 'vitest', coveredPaths: ['/api'] }],
+  });
+  const surface = baseSurface([ep('POST', '/api/orders')]);
+  const result = computeApiCoverage(repo, surface);
+  assert.equal(result.endpointCoverage[0]?.covered, false);
+});
+
+test('an endpoint-specific filename still covers its endpoint under /api', () => {
+  const repo = baseRepo({
+    testFiles: [{ file: 'tests/api/orders.test.ts', type: 'vitest', coveredPaths: [] }],
+  });
+  const surface = baseSurface([ep('POST', '/api/orders')]);
+  const result = computeApiCoverage(repo, surface);
+  assert.equal(result.endpointCoverage[0]?.covered, true);
+});
