@@ -19,6 +19,7 @@ import { compileExecutableSpecBundle } from '../tools/suite-router/compile-execu
 import { writeMarkdownReport } from '../reporters/markdown-reporter.js';
 import { analyzeRunDiff, formatAnalyzeDiffMarkdown } from '../cli/analyze-diff-run.js';
 import { GapAnalysisSchema } from '../schemas/gap-analysis.schema.js';
+import { loadConfigFile } from '../cli/config-loader.js';
 
 const tempDirs: string[] = [];
 async function tempDir(prefix: string): Promise<string> {
@@ -357,5 +358,42 @@ describe('A scanned page can forge content in an analyze-diff Markdown report', 
     const driftLines = markdown.split('\n').filter((l) => l.includes('SHIP IT'));
     assert.equal(driftLines.length, 1, `hostile text must stay on one line: ${driftLines.join(' / ')}`);
     assert.ok(driftLines[0]!.startsWith('- **[selector-drift]**'));
+  });
+});
+
+describe('An implicit repository config can overwrite a user\'s local reports', () => {
+  const baseConfig = {
+    maxPagesToScan: 5,
+    maxDepth: 2,
+    minPagesForConfidence: 1,
+    timeoutMs: 5000,
+    retryCount: 0,
+    llmTokenBudget: 1000,
+    testGenerationLimit: 2,
+    enableLlmScenarios: false,
+    readOnlyMode: true,
+    requireHumanReview: false,
+    failOnConsoleError: false,
+    explorer: 'playwright',
+    defaultAdapter: 'playwright',
+    adapters: ['playwright'],
+  };
+
+  it('an implicit config cannot point outputDir at the checkout root', async () => {
+    const dir = await tempDir('qulib-ld-config-');
+    await writeFile(join(dir, 'report.md'), 'my own notes\n');
+    for (const outputDir of ['.', './', dir]) {
+      await writeFile(join(dir, 'qulib.config.json'), JSON.stringify({ ...baseConfig, outputDir }));
+      await assert.rejects(loadConfigFile(undefined, false, dir, () => {}), /outputDir/, outputDir);
+    }
+  });
+
+  it('an implicit subdirectory and an explicitly trusted root output still load', async () => {
+    const dir = await tempDir('qulib-ld-config-');
+    await writeFile(join(dir, 'qulib.config.json'), JSON.stringify({ ...baseConfig, outputDir: './qa-out' }));
+    assert.equal((await loadConfigFile(undefined, false, dir, () => {})).outputDir, './qa-out');
+
+    await writeFile(join(dir, 'qulib.config.json'), JSON.stringify({ ...baseConfig, outputDir: '.' }));
+    assert.equal((await loadConfigFile('qulib.config.json', true, dir, () => {})).outputDir, '.');
   });
 });
