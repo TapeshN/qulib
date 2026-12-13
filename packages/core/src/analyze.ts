@@ -8,7 +8,12 @@ import { PublicSurfaceSchema, type PublicSurface } from './schemas/public-surfac
 import { observe } from './phases/observe.js';
 import { think } from './phases/think.js';
 import { act } from './phases/act.js';
-import { detectAuth, validateStorageState } from './tools/auth/detect.js';
+import {
+  checkStorageStateBinding,
+  detectAuth,
+  validateStorageState,
+  type StorageStateValidationResult,
+} from './tools/auth/detect.js';
 import { analyzeGaps, computeCoverageScore, computeQualityScoreFromGaps } from './tools/scoring/gaps.js';
 import { analyzeAuthSurfaceGaps } from './tools/auth/surface.js';
 import { buildPublicSurface } from './tools/scoring/public-surface.js';
@@ -65,18 +70,48 @@ function logScanEnd(progress: AnalyzeProgressSink | undefined, result: AnalyzeRe
 
 export async function analyzeApp(options: AnalyzeOptions): Promise<AnalyzeResult> {
   return runWithSecretTaint(async () => {
-    await assertAllowedBrowserTargetUrl(options.url, options.config.networkPolicy, 'url');
     // Register any credential-bearing path token from the entry URL into the scan taint set
     try {
       sanitizeUrlPathname(new URL(options.url).pathname);
     } catch {
       /* handled by assertAllowedBrowserTargetUrl */
     }
+    // A storage-state session is checked against the target from local host files first, so a
+    // handle not bound to a caller-selected target is refused before any DNS lookup or navigation.
+    const storageStateRefusal = await refuseUnboundStorageStateOffline(options);
+    if (storageStateRefusal) {
+      return analyzeAppWithinTaintContext(options, storageStateRefusal);
+    }
+    await assertAllowedBrowserTargetUrl(options.url, options.config.networkPolicy, 'url');
     return analyzeAppWithinTaintContext(options);
   });
 }
 
-async function analyzeAppWithinTaintContext(options: AnalyzeOptions): Promise<AnalyzeResult> {
+function storageStateSecurityOptions(auth: Extract<HarnessConfig['auth'], { type: 'storage-state' }>) {
+  return {
+    allowedRootDir: auth.allowedRootDir,
+    requireOwnerOnly: auth.requireOwnerOnly,
+    allowedOrigins: auth.allowedOrigins,
+    strictAllEntriesApproved: auth.strictAllEntriesApproved ?? true,
+    ...(auth.requireExactCookieHosts !== undefined && {
+      requireExactCookieHosts: auth.requireExactCookieHosts,
+    }),
+  };
+}
+
+async function refuseUnboundStorageStateOffline(
+  options: AnalyzeOptions
+): Promise<StorageStateValidationResult | undefined> {
+  const auth = options.config.auth;
+  if (auth?.type !== 'storage-state') return undefined;
+  const binding = await checkStorageStateBinding(options.url, auth.path, storageStateSecurityOptions(auth));
+  return binding.ok ? undefined : binding.result;
+}
+
+async function analyzeAppWithinTaintContext(
+  options: AnalyzeOptions,
+  storageStateRefusal?: StorageStateValidationResult
+): Promise<AnalyzeResult> {
   const safeTargetUrl = sanitizeUrlForOutput(options.url);
   const writeArtifacts = options.writeArtifacts ?? false;
   const noEgress = isNoEgressActive(options.config.noEgress);
@@ -108,22 +143,13 @@ async function analyzeAppWithinTaintContext(options: AnalyzeOptions): Promise<An
 
   if (effectiveConfig.auth?.type === 'storage-state') {
     progress?.info('Validating provided storage state before crawl…');
-    const validation = await validateStorageState(
-      options.url,
-      effectiveConfig.auth.path,
-      effectiveConfig.timeoutMs,
-      {
-        allowedRootDir: effectiveConfig.auth.allowedRootDir,
-        requireOwnerOnly: effectiveConfig.auth.requireOwnerOnly,
-        allowedOrigins: effectiveConfig.auth.allowedOrigins,
-        strictAllEntriesApproved: effectiveConfig.auth.strictAllEntriesApproved ?? true,
-        ...(effectiveConfig.auth.requireExactCookieHosts !== undefined && {
-          requireExactCookieHosts: effectiveConfig.auth.requireExactCookieHosts,
-        }),
+    const validation =
+      storageStateRefusal ??
+      (await validateStorageState(options.url, effectiveConfig.auth.path, effectiveConfig.timeoutMs, {
+        ...storageStateSecurityOptions(effectiveConfig.auth),
         networkPolicy: effectiveConfig.networkPolicy,
         readOnlyMode: effectiveConfig.readOnlyMode,
-      }
-    );
+      }));
 
     let targetOriginForTelemetry: string;
     try {

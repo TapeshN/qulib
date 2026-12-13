@@ -500,23 +500,35 @@ export async function waitForReturnToOrigin(
   return { returned: false, finalUrl: page.url() };
 }
 
-export async function validateStorageState(
+type StorageStateBindingCheck =
+  | {
+      ok: true;
+      storageAbs: string;
+      filteredState: Awaited<ReturnType<typeof loadAuthorizedStorageState>>['state'];
+    }
+  | { ok: false; result: StorageStateValidationResult };
+
+/**
+ * Every storage-state check that needs only local host files: handle confinement, file shape and
+ * the session's origin binding to the target. It performs no DNS resolution and no navigation, so
+ * a handle that is not bound to a caller-selected target is refused deterministically (as
+ * `wrong-origin`) before anything is sent toward that target, whatever DNS would answer.
+ */
+export async function checkStorageStateBinding(
   url: string,
   storagePath: string,
-  timeoutMs = 10000,
-  securityOptions: ValidateStorageStateFileOptions & {
-    networkPolicy?: BrowserNetworkPolicy;
-    readOnlyMode?: boolean;
-  } = {}
-): Promise<StorageStateValidationResult> {
-  let expectedOrigin: string;
+  securityOptions: ValidateStorageStateFileOptions = {}
+): Promise<StorageStateBindingCheck> {
   try {
-    expectedOrigin = (await assertAllowedBrowserTargetUrl(url, securityOptions.networkPolicy, 'target URL')).origin;
+    assertHttpUrl(url, 'target URL');
   } catch (err) {
     return {
-      valid: false,
-      reasonCode: 'unknown',
-      reason: err instanceof Error ? err.message : 'target URL must be a permitted http:// or https:// URL',
+      ok: false,
+      result: {
+        valid: false,
+        reasonCode: 'unknown',
+        reason: err instanceof Error ? err.message : 'target URL must be a permitted http:// or https:// URL',
+      },
     };
   }
 
@@ -530,15 +542,18 @@ export async function validateStorageState(
     const msg = err instanceof Error ? err.message : String(err);
     const missing = /does not exist/i.test(msg);
     return {
-      valid: false,
-      reasonCode: missing ? 'missing-file' : 'unreadable-file',
-      reason: msg,
+      ok: false,
+      result: {
+        valid: false,
+        reasonCode: missing ? 'missing-file' : 'unreadable-file',
+        reason: msg,
+      },
     };
   }
 
   const preflight = await preflightStorageStateFile(storageAbs);
   if (preflight !== null) {
-    return preflight;
+    return { ok: false, result: preflight };
   }
 
   let filteredState: Awaited<ReturnType<typeof loadAuthorizedStorageState>>['state'];
@@ -557,9 +572,40 @@ export async function validateStorageState(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return {
+      ok: false,
+      result: {
+        valid: false,
+        reasonCode: 'wrong-origin',
+        reason: msg,
+      },
+    };
+  }
+  return { ok: true, storageAbs, filteredState };
+}
+
+export async function validateStorageState(
+  url: string,
+  storagePath: string,
+  timeoutMs = 10000,
+  securityOptions: ValidateStorageStateFileOptions & {
+    networkPolicy?: BrowserNetworkPolicy;
+    readOnlyMode?: boolean;
+  } = {}
+): Promise<StorageStateValidationResult> {
+  // Local binding checks first: nothing about the target is resolved or fetched until the
+  // session is known to belong to it.
+  const binding = await checkStorageStateBinding(url, storagePath, securityOptions);
+  if (!binding.ok) return binding.result;
+  const { storageAbs, filteredState } = binding;
+
+  let expectedOrigin: string;
+  try {
+    expectedOrigin = (await assertAllowedBrowserTargetUrl(url, securityOptions.networkPolicy, 'target URL')).origin;
+  } catch (err) {
+    return {
       valid: false,
-      reasonCode: 'wrong-origin',
-      reason: msg,
+      reasonCode: 'unknown',
+      reason: err instanceof Error ? err.message : 'target URL must be a permitted http:// or https:// URL',
     };
   }
 

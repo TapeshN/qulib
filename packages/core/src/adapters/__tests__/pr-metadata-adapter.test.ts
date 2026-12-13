@@ -223,3 +223,71 @@ test('J: score is clamped to [0, 100]', () => {
   const item = prMetadataToEvidence(base({ mergeable: 'CONFLICTING', reviewDecision: 'CHANGES_REQUESTED' }), NOW_ISO);
   assert.ok(item.score >= 0 && item.score <= 100, `score ${item.score} out of [0, 100]`);
 });
+
+// ---------------------------------------------------------------------------
+// K. Fail closed — mixed/unrecognized check states never earn a green score
+// ---------------------------------------------------------------------------
+
+test('K: mixed SUCCESS + PENDING rollup → unknown, no all-green bonus', () => {
+  const item = prMetadataToEvidence(
+    {
+      number: 7,
+      reviewDecision: 'APPROVED',
+      mergeable: 'MERGEABLE',
+      statusCheckRollup: [
+        { state: 'SUCCESS', name: 'build' },
+        { state: 'PENDING', name: 'e2e' },
+      ],
+    },
+    NOW_ISO
+  );
+  assert.equal(item.applicability, 'unknown', 'any pending check makes PR readiness unknown');
+  assert.notEqual(item.score, 100);
+});
+
+test('K: unrecognized check state (e.g. IN_PROGRESS) → unknown', () => {
+  const item = prMetadataToEvidence(
+    {
+      reviewDecision: 'APPROVED',
+      mergeable: 'MERGEABLE',
+      statusCheckRollup: [
+        { state: 'SUCCESS', name: 'build' },
+        { state: 'IN_PROGRESS', name: 'e2e' },
+      ],
+    },
+    NOW_ISO
+  );
+  assert.equal(item.applicability, 'unknown');
+});
+
+test('K: a failing check beside a pending one stays applicable and penalized (never green)', () => {
+  const item = prMetadataToEvidence(
+    {
+      reviewDecision: 'APPROVED',
+      mergeable: 'MERGEABLE',
+      statusCheckRollup: [
+        { state: 'FAILURE', name: 'build' },
+        { state: 'PENDING', name: 'e2e' },
+      ],
+    },
+    NOW_ISO
+  );
+  assert.equal(item.applicability, 'applicable');
+  assert.ok((item.score ?? 100) < 80, `failing check must not earn the all-green bonus, got ${item.score}`);
+});
+
+test('K: all-success rollup stays applicable and earns the bonus', () => {
+  const item = prMetadataToEvidence(
+    {
+      reviewDecision: 'APPROVED',
+      mergeable: 'MERGEABLE',
+      statusCheckRollup: [
+        { state: 'SUCCESS', name: 'build' },
+        { state: 'SUCCESS', name: 'e2e' },
+      ],
+    },
+    NOW_ISO
+  );
+  assert.equal(item.applicability, 'applicable');
+  assert.equal(item.score, 100);
+});

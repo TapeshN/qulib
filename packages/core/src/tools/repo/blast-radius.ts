@@ -631,6 +631,8 @@ export async function computeBlastRadius(
         timeoutMs: options.gitTimeoutMs,
         signal: options.budgets?.signal,
       });
+  // git ran inside absRepo: with a pinned root, refuse output gathered after a root swap.
+  await tracker.assertRootUnchanged();
 
   const repo = options.repoAnalysis ?? (await scanRepo(absRepo, options.budgets));
   const apiSurface =
@@ -746,6 +748,19 @@ export async function computeBlastRadius(
   const affectedRoutes = [...affectedRouteSet].sort();
   const untestedAffectedRoutes = affectedRoutes.filter((rp) => !coveredPaths.has(rp));
 
+  // Fail closed: propagate every skip/truncation that fed this result so an incomplete
+  // reverse-import graph is never mistaken for "no affected routes".
+  const truncated = Boolean(tracker.truncated || repo.truncated || apiSurface.truncated);
+  const omittedCount = tracker.omittedCount + (repo.omittedCount ?? 0) + (apiSurface.omittedCount ?? 0);
+  const scanWarnings = [
+    ...new Set([...tracker.warnings, ...(repo.scanWarnings ?? []), ...(apiSurface.scanWarnings ?? [])]),
+  ];
+  if (truncated) {
+    scanWarnings.unshift(
+      'Blast-radius analysis is INCOMPLETE: some sources were skipped, so affected routes/APIs may be missing.'
+    );
+  }
+
   return BlastRadiusResultSchema.parse({
     computedAt: new Date().toISOString(),
     repoPath: absRepo,
@@ -757,5 +772,8 @@ export async function computeBlastRadius(
     affectedApis,
     globalImpact,
     globalImpactReasons,
+    truncated,
+    omittedCount,
+    ...(scanWarnings.length > 0 ? { scanWarnings } : {}),
   });
 }

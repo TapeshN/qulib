@@ -53,6 +53,31 @@ export interface ConfidenceGateResult {
 }
 
 /**
+ * Validate CI gate thresholds. Fail closed: an unknown `--fail-on` (including prototype
+ * keys like `constructor`) or a non-finite / negative `--min-score` is an input error, never
+ * a silently disabled gate. Throws with a message naming the flag.
+ */
+export function validateConfidenceGateOptions(failOn?: string, minScore?: number): void {
+  if (failOn !== undefined) {
+    const failOnNorm = failOn.trim().toLowerCase();
+    if (!failOnNorm || !Object.hasOwn(VERDICT_RANK, failOnNorm)) {
+      throw new Error(`--fail-on must be one of: ship, caution, hold, block (got "${failOn}")`);
+    }
+  }
+  if (minScore !== undefined) {
+    if (typeof minScore !== 'number' || !Number.isFinite(minScore) || minScore < 0) {
+      throw new Error(`--min-score must be a finite number from 0 to 100 (got "${String(minScore)}")`);
+    }
+  }
+}
+
+/** Strict numeric parser for `--min-score` (no `parseInt` prefix tolerance; bad input → NaN). */
+function parseMinScore(value: string): number {
+  const trimmed = value.trim();
+  return trimmed === '' ? Number.NaN : Number(trimmed);
+}
+
+/**
  * Evaluate a CI gate against a release-confidence result. Pure + side-effect-free
  * so it is unit-testable; the CLI action turns a failed gate into a non-zero exit.
  *
@@ -66,9 +91,10 @@ export function evaluateConfidenceGate(
   failOn?: string,
   minScore?: number
 ): ConfidenceGateResult {
+  validateConfidenceGateOptions(failOn, minScore);
   const failOnNorm = failOn?.trim().toLowerCase();
   const hasFailOn = Boolean(failOnNorm);
-  const hasMinScore = typeof minScore === 'number' && !Number.isNaN(minScore);
+  const hasMinScore = typeof minScore === 'number';
 
   if (!hasFailOn && !hasMinScore) {
     return { requested: false, passed: true, reason: 'no gate requested' };
@@ -78,10 +104,7 @@ export function evaluateConfidenceGate(
   let passed = true;
 
   if (hasFailOn) {
-    if (!(failOnNorm! in VERDICT_RANK)) {
-      throw new Error(`--fail-on must be one of: ship, caution, hold, block (got "${failOn}")`);
-    }
-    const verdictRank = VERDICT_RANK[rc.verdict] ?? 99;
+    const verdictRank = Object.hasOwn(VERDICT_RANK, rc.verdict) ? VERDICT_RANK[rc.verdict]! : 99;
     if (verdictRank >= VERDICT_RANK[failOnNorm!]) {
       passed = false;
       reasons.push(`verdict '${rc.verdict}' is at or worse than --fail-on '${failOnNorm}'`);
@@ -297,7 +320,7 @@ export function registerConfidenceCommand(program: Command): void {
     .option(
       '--min-score <n>',
       'CI gate: exit non-zero when the confidence score is below this (0–100)',
-      (v) => parseInt(v, 10)
+      parseMinScore
     )
     .action(
       async (options: {
@@ -313,6 +336,14 @@ export function registerConfidenceCommand(program: Command): void {
         failOn?: string;
         minScore?: number;
       }) => {
+        // Validate gate thresholds before any scan so bad input fails fast and never passes.
+        try {
+          validateConfidenceGateOptions(options.failOn, options.minScore);
+        } catch (err) {
+          console.error(`[qulib] ${err instanceof Error ? err.message : String(err)}`);
+          process.exitCode = 1;
+          return;
+        }
         const noEgressFlag = options.egress === false || options.noEgress === true;
         const allowedOrigins = typeof options.allowedOrigins === 'string'
           ? options.allowedOrigins.split(',').map((s) => s.trim()).filter(Boolean)

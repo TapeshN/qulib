@@ -188,3 +188,107 @@ test('WITNESS_TAXONOMY is pinned and non-empty', () => {
   assert.ok(WITNESS_TAXONOMY.length >= 5);
   assert.ok(WITNESS_TAXONOMY.every((w) => w.requiredWitness.length > 0));
 });
+
+test('computeProvenanceScore: zero WSR threshold with receiptless evidence is still NO-SHIP', () => {
+  const input = {
+    subject: { kind: 'release' as const, ref: 'v1.0.0', tenantId: 'default' },
+    evidence: [
+      makeItem({ source: 'live-app-quality', collector: { tool: 'qulib.analyze' } }),
+      makeItem({ source: 'ci-results', collector: { tool: 'self-report' } }),
+    ],
+    policy: { wsrShipThreshold: 0 },
+  };
+  // requireReceipts mirrors the MCP provenance tools: no receipts → everything is claimed.
+  const ps = computeProvenanceScore(input, REF_TIME, { requireReceipts: true });
+  assert.equal(ps.witnessedMass, 0);
+  assert.equal(ps.wsr, 0);
+  assert.equal(ps.shipGate, 'no-ship', 'ship requires positive witnessed mass regardless of threshold');
+  assert.ok(ps.honestyNotes.some((n) => /NO-SHIP/i.test(n)));
+});
+
+test('computeProvenanceScore: zero threshold with some witnessed mass may ship', () => {
+  const input = {
+    subject: { kind: 'release' as const, ref: 'v1.0.0', tenantId: 'default' },
+    evidence: [makeItem({ source: 'live-app-quality', collector: { tool: 'qulib.analyze' } })],
+    policy: { wsrShipThreshold: 0 },
+  };
+  const ps = computeProvenanceScore(input, REF_TIME);
+  assert.ok(ps.witnessedMass > 0);
+  assert.equal(ps.shipGate, 'ship');
+});
+
+test('restrictCallerProvenancePolicy: a caller threshold below the host default is clamped up with a warning', async () => {
+  const { restrictCallerProvenancePolicy } = await import('../provenance.js');
+  const { policy, warnings } = restrictCallerProvenancePolicy({ wsrShipThreshold: 0.1 });
+  assert.equal(policy.wsrShipThreshold, 0.6);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /wsrShipThreshold/);
+});
+
+test('restrictCallerProvenancePolicy: a stricter caller threshold is kept without warning', async () => {
+  const { restrictCallerProvenancePolicy } = await import('../provenance.js');
+  const { policy, warnings } = restrictCallerProvenancePolicy({ wsrShipThreshold: 0.9, staleAfterSeconds: 3600 });
+  assert.equal(policy.wsrShipThreshold, 0.9);
+  assert.equal(policy.staleAfterSeconds, 3600);
+  assert.deepEqual(warnings, []);
+});
+
+test('restrictCallerProvenancePolicy: no caller policy → host defaults, no warning', async () => {
+  const { restrictCallerProvenancePolicy } = await import('../provenance.js');
+  const { policy, warnings } = restrictCallerProvenancePolicy(undefined);
+  assert.equal(policy.wsrShipThreshold, 0.6);
+  assert.deepEqual(warnings, []);
+});
+
+test('caller threshold 0.4 cannot ship a bundle at WSR 0.5 once restricted', async () => {
+  const { restrictCallerProvenancePolicy } = await import('../provenance.js');
+  const input = {
+    subject: { kind: 'release' as const, ref: 'v1.0.0', tenantId: 'default' },
+    evidence: [
+      makeItem({ source: 'live-app-quality', weight: 0.5, collector: { tool: 'qulib.analyze' } }),
+      makeItem({ source: 'deploy-metadata', weight: 0.5, collector: { tool: 'human-claim' } }),
+    ],
+  };
+  const { policy } = restrictCallerProvenancePolicy({ wsrShipThreshold: 0.4 });
+  const ps = computeProvenanceScore({ ...input, policy }, REF_TIME);
+  assert.equal(ps.shipGate, 'no-ship');
+});
+
+test('restrictCallerProvenancePolicy: widened freshness windows cannot make 3-day-old evidence ship', async () => {
+  const { restrictCallerProvenancePolicy } = await import('../provenance.js');
+  const DAY = 24 * 60 * 60;
+  const input = {
+    subject: { kind: 'release' as const, ref: 'v1.0.0', tenantId: 'default' },
+    evidence: [
+      makeItem({
+        source: 'live-app-quality',
+        weight: 1,
+        collectedAt: '2026-06-22T12:00:00.000Z', // 3 days before REF_TIME
+        collector: { tool: 'qulib.analyze' },
+      }),
+    ],
+  };
+  const { policy, warnings } = restrictCallerProvenancePolicy({
+    staleAfterSeconds: 7 * DAY,
+    freshThresholdSeconds: 6 * DAY,
+  });
+  assert.equal(policy.staleAfterSeconds, DAY, 'clamped to the 24h host default');
+  assert.equal(policy.freshThresholdSeconds, 4 * 60 * 60, 'clamped to the 4h host default');
+  assert.equal(warnings.length, 2);
+  assert.ok(warnings.some((w) => /staleAfterSeconds/.test(w)));
+  assert.ok(warnings.some((w) => /freshThresholdSeconds/.test(w)));
+  const ps = computeProvenanceScore({ ...input, policy }, REF_TIME);
+  assert.equal(ps.shipGate, 'no-ship');
+});
+
+test('restrictCallerProvenancePolicy: shorter freshness windows are kept; fresh never exceeds stale', async () => {
+  const { restrictCallerProvenancePolicy } = await import('../provenance.js');
+  const kept = restrictCallerProvenancePolicy({ staleAfterSeconds: 7200, freshThresholdSeconds: 600 });
+  assert.equal(kept.policy.staleAfterSeconds, 7200);
+  assert.equal(kept.policy.freshThresholdSeconds, 600);
+  assert.deepEqual(kept.warnings, []);
+  // A shorter stale window with the default (longer) fresh window: fresh is tightened to stale.
+  const tightened = restrictCallerProvenancePolicy({ staleAfterSeconds: 3600 });
+  assert.equal(tightened.policy.staleAfterSeconds, 3600);
+  assert.ok(tightened.policy.freshThresholdSeconds <= 3600);
+});

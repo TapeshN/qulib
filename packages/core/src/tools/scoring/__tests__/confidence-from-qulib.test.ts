@@ -241,3 +241,199 @@ test('api-coverage applicable passes through score', () => {
   assert.equal(api!.score, 80);
   assert.equal(api!.collector.tool, 'qulib_score_api');
 });
+
+// ---------------------------------------------------------------------------
+// Fail closed — a thin crawl cannot fuse to ship
+// ---------------------------------------------------------------------------
+
+test('thin crawl below the page floor + otherwise clean scan → fused verdict is not ship', async () => {
+  const { computeReleaseConfidence } = await import('../confidence.js');
+  const thin = makeAnalyzeResult({
+    coverageScore: 100,
+    releaseConfidence: 100,
+    gapAnalysis: {
+      analyzedAt: NOW,
+      mode: 'url-only',
+      releaseConfidence: 100,
+      coveragePagesScanned: 1,
+      coverageBudgetExceeded: false,
+      coverageWarning: 'low-coverage',
+      gaps: [],
+      scenarios: [],
+      generatedTests: [],
+    },
+    routeInventory: {
+      scannedAt: NOW,
+      baseUrl: 'https://example.com',
+      routes: [{ path: '/', statusCode: 200 } as AnalyzeResult['routeInventory']['routes'][number]],
+      pagesSkipped: 0,
+      budgetExceeded: false,
+    },
+  });
+  // Mirrors the MCP qulib_score_confidence handler: no caller policy.
+  const input = buildConfidenceInputFromQulib({ analyze: thin, subject: baseSubject });
+  const rc = computeReleaseConfidence(input);
+  assert.notEqual(rc.verdict, 'ship', `thin crawl must not ship, got ${rc.verdict}`);
+});
+
+test('complete crawl with strong scores can still fuse to ship', async () => {
+  const { computeReleaseConfidence } = await import('../confidence.js');
+  const full = makeAnalyzeResult({ coverageScore: 95, releaseConfidence: 95 });
+  const input = buildConfidenceInputFromQulib({ analyze: full, subject: baseSubject });
+  const rc = computeReleaseConfidence(input);
+  assert.equal(rc.verdict, 'ship');
+});
+
+test('analyze-backed input keeps caller requiredSources and adds crawl-coverage', () => {
+  const input = buildConfidenceInputFromQulib({
+    analyze: makeAnalyzeResult(),
+    subject: baseSubject,
+    policy: {
+      passThreshold: 80,
+      failThreshold: 30,
+      maxListLength: 5,
+      requiredSources: ['ci-results'],
+    },
+  });
+  assert.deepEqual([...(input.policy?.requiredSources ?? [])].sort(), ['ci-results', 'crawl-coverage']);
+});
+
+// ---------------------------------------------------------------------------
+// Receipt binding — receipts name the collected target, not a caller label
+// ---------------------------------------------------------------------------
+
+test('receiptSubject: receipts are bound to the collected target, not a differing caller subject', async () => {
+  const { computeProvenanceScore } = await import('../provenance.js');
+  const { verifyEvidenceReceipt } = await import('../../../security/provenance-receipt.js');
+  const collected = { kind: 'app' as const, ref: 'https://example.com', tenantId: 'default' };
+  const callerLabel = { kind: 'release' as const, ref: 'other-release-9', tenantId: 'other-tenant' };
+  const input = buildConfidenceInputFromQulib({
+    analyze: makeAnalyzeResult(),
+    subject: callerLabel,
+    receiptSubject: collected,
+  });
+  assert.equal(input.subject.ref, 'other-release-9', 'caller label is still carried for display');
+  for (const item of input.evidence) {
+    assert.equal(verifyEvidenceReceipt(item, collected), true, `${item.source} must verify for the collected target`);
+    assert.equal(verifyEvidenceReceipt(item, callerLabel), false, `${item.source} must NOT verify for the caller label`);
+  }
+  const ps = computeProvenanceScore(
+    { subject: callerLabel, evidence: input.evidence },
+    undefined,
+    { requireReceipts: true }
+  );
+  assert.equal(ps.witnessedMass, 0, 'nothing is witnessed for an unbound caller subject');
+  assert.equal(ps.shipGate, 'no-ship');
+});
+
+test('receiptSubject: matching target and subject still produce valid witnessed receipts', async () => {
+  const { computeProvenanceScore } = await import('../provenance.js');
+  const collected = { kind: 'app' as const, ref: 'https://example.com', tenantId: 'default' };
+  const input = buildConfidenceInputFromQulib({
+    analyze: makeAnalyzeResult(),
+    subject: collected,
+    receiptSubject: collected,
+  });
+  const ps = computeProvenanceScore({ subject: collected, evidence: input.evidence }, undefined, {
+    requireReceipts: true,
+  });
+  assert.ok(ps.witnessedMass > 0);
+  assert.equal(ps.shipGate, 'ship');
+});
+
+// ---------------------------------------------------------------------------
+// Incomplete blast radius is disclosed, never silently treated as complete
+// ---------------------------------------------------------------------------
+
+test('incomplete blast radius is surfaced in test-automation and crawl evidence + top risks', async () => {
+  const { computeReleaseConfidence } = await import('../confidence.js');
+  const blastRadius = {
+    computedAt: NOW,
+    repoPath: '/tmp/fake-repo',
+    diffRef: 'HEAD~1',
+    changedFiles: ['src/lib/money.ts'],
+    reachedFiles: ['src/lib/money.ts'],
+    affectedRoutes: [],
+    untestedAffectedRoutes: [],
+    affectedApis: [],
+    globalImpact: false,
+    globalImpactReasons: [],
+    truncated: true,
+    omittedCount: 1,
+    scanWarnings: ['Skipped oversized repository file (5000 bytes > 1024 limit).'],
+  };
+  const input = buildConfidenceInputFromQulib({
+    analyze: makeAnalyzeResult(),
+    maturity: makeMaturity(90),
+    blastRadius,
+    subject: baseSubject,
+  });
+  const maturity = input.evidence.find((e) => e.source === 'test-automation')!;
+  const crawl = input.evidence.find((e) => e.source === 'crawl-coverage')!;
+  for (const item of [maturity, crawl]) {
+    assert.ok(
+      item.evidence.some((e) => /blast radius/i.test(e) && /incomplete/i.test(e)),
+      `${item.source} must disclose the incomplete blast radius: ${JSON.stringify(item.evidence)}`
+    );
+  }
+  const rc = computeReleaseConfidence(input);
+  assert.ok(rc.topRisks.some((r) => /blast radius/i.test(r)), JSON.stringify(rc.topRisks));
+});
+
+test('incomplete blast radius forces at least caution — a strong bundle that would ship does not', async () => {
+  const { computeReleaseConfidence } = await import('../confidence.js');
+  const blastRadius = {
+    computedAt: NOW,
+    repoPath: '/tmp/fake-repo',
+    diffRef: 'HEAD~1',
+    changedFiles: ['src/lib/money.ts'],
+    reachedFiles: ['src/lib/money.ts'],
+    affectedRoutes: [],
+    untestedAffectedRoutes: [],
+    affectedApis: [],
+    globalImpact: false,
+    globalImpactReasons: [],
+  };
+  const complete = computeReleaseConfidence(
+    buildConfidenceInputFromQulib({
+      analyze: makeAnalyzeResult(),
+      maturity: makeMaturity(95),
+      blastRadius,
+      subject: baseSubject,
+    })
+  );
+  assert.equal(complete.verdict, 'ship', 'control: the complete bundle ships');
+
+  const truncatedInput = buildConfidenceInputFromQulib({
+    analyze: makeAnalyzeResult(),
+    maturity: makeMaturity(95),
+    blastRadius: { ...blastRadius, truncated: true, omittedCount: 2 },
+    subject: baseSubject,
+  });
+  assert.ok((truncatedInput.incompleteInputs ?? []).some((n) => /blast radius/i.test(n)));
+  const rc = computeReleaseConfidence(truncatedInput);
+  assert.equal(rc.verdict, 'caution');
+  assert.ok(rc.honestyNotes.some((n) => /incomplete/i.test(n) && /ship/i.test(n)), JSON.stringify(rc.honestyNotes));
+});
+
+test('incomplete blast radius caps the verdict even with no analyze or maturity collector', async () => {
+  const { computeReleaseConfidence } = await import('../confidence.js');
+  const input = buildConfidenceInputFromQulib({
+    apiCoverage: makeApiCoverage('applicable'),
+    blastRadius: {
+      computedAt: NOW,
+      repoPath: '/tmp/fake-repo',
+      diffRef: 'HEAD~1',
+      changedFiles: [],
+      reachedFiles: [],
+      affectedRoutes: [],
+      untestedAffectedRoutes: [],
+      affectedApis: [],
+      globalImpact: false,
+      globalImpactReasons: [],
+      truncated: true,
+    },
+    subject: baseSubject,
+  });
+  assert.notEqual(computeReleaseConfidence(input).verdict, 'ship');
+});

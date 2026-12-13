@@ -238,6 +238,30 @@ function scenarioSemanticFingerprint(scenario: {
 
 type ScenarioFingerprint = ReturnType<typeof scenarioSemanticFingerprint>;
 
+/**
+ * Security-significant literal values of a scenario's steps: quoted values (actors, roles,
+ * inputs), numbers (HTTP status codes, amounts), HTTP methods and URL paths. Templates erase
+ * these, so two scenarios that differ here are NOT duplicates — merging them could drop a
+ * role/outcome check (e.g. an admin 200 vs a guest 403).
+ */
+function securityLiteralKey(steps: ReadonlyArray<{ text: string }>): string {
+  const values: string[] = [];
+  for (const step of steps) {
+    const text = step.text;
+    for (const m of text.matchAll(/"([^"]*)"|'([^']*)'/g)) values.push(`q:${(m[1] ?? m[2] ?? '').toLowerCase()}`);
+    const unquoted = text.replace(/"[^"]*"|'[^']*'/g, ' ');
+    for (const m of unquoted.matchAll(/\b\d+(?:\.\d+)?\b/g)) values.push(`n:${m[0]}`);
+    for (const m of unquoted.matchAll(/\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/g)) values.push(`m:${m[1]}`);
+    for (const m of unquoted.matchAll(/(?:^|\s)(\/[\w\-./:{}[\]]*)/g)) values.push(`p:${(m[1] ?? '').toLowerCase()}`);
+  }
+  return values.sort().join('|');
+}
+
+/** Literal (case/whitespace-normalized) form of a Then assertion, for preservation checks. */
+function literalAssertionSignature(text: string): string {
+  return text.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
 function computeScenarioOverlap(
   a: { title: string; steps: Array<{ effectiveKeyword: string; text: string }> },
   b: { title: string; steps: Array<{ effectiveKeyword: string; text: string }> }
@@ -550,6 +574,9 @@ export function consolidateFeatureSuite(input: ConsolidateSuiteInput): Consolida
 
   // Collect all distinct Then assertion templates before consolidation so none are dropped
   const preservedAssertionSet = new Set<string>();
+  // Literal Then assertions of every input scenario (post-canonicalization), checked against
+  // the emitted suite so a merge can never silently drop an assertion.
+  const inputAssertionSignatures = new Set<string>();
   const keptScenariosGlobal: ParsedGherkinScenario[] = [];
   const consolidatedParsed: ParsedFeatureDocument[] = [];
 
@@ -620,23 +647,33 @@ export function consolidateFeatureSuite(input: ConsolidateSuiteInput): Consolida
         });
       }
 
-      // Check near-duplicate scenario merge against already-kept scenarios in same layer
+      for (const s of newSteps) {
+        if (s.effectiveKeyword === 'Then') inputAssertionSignatures.add(literalAssertionSignature(s.text));
+      }
+
+      // Check near-duplicate scenario merge against already-kept scenarios in same layer.
+      // Never merge across differing security-significant literals (actor, status, method, path).
+      const newLiteralKey = securityLiteralKey(newSteps);
       const candidateFingerprint = scenarioSemanticFingerprint({ title: normalizedTitle, steps: newSteps });
       const duplicateOf = keptScenariosGlobal.find(
         (kept) =>
           kept.layer === scen.layer &&
+          securityLiteralKey(kept.steps) === newLiteralKey &&
           computeFingerprintOverlap(candidateFingerprint, fingerprintOfKept(kept)) >= 0.85
       );
 
       if (duplicateOf) {
         // Preserve any unique Then assertions from the duplicate onto the kept scenario before dropping
-        const keptThenTemplates = new Set(
-          duplicateOf.steps.filter((s) => s.effectiveKeyword === 'Then').map((s) => s.template)
+        const keptThenLiterals = new Set(
+          duplicateOf.steps
+            .filter((s) => s.effectiveKeyword === 'Then')
+            .map((s) => literalAssertionSignature(s.text))
         );
         for (const s of newSteps) {
-          if (s.effectiveKeyword === 'Then' && !keptThenTemplates.has(s.template)) {
+          const sig = literalAssertionSignature(s.text);
+          if (s.effectiveKeyword === 'Then' && !keptThenLiterals.has(sig)) {
             duplicateOf.steps.push({ ...s, keyword: 'And' });
-            keptThenTemplates.add(s.template);
+            keptThenLiterals.add(sig);
             keptFingerprints.delete(duplicateOf);
           }
         }
@@ -708,13 +745,26 @@ export function consolidateFeatureSuite(input: ConsolidateSuiteInput): Consolida
     content: serializeFeatureDocument(feat),
   }));
 
+  const emittedAssertionSignatures = new Set(
+    consolidatedParsed.flatMap((feat) =>
+      feat.scenarios.flatMap((scen) =>
+        scen.steps.filter((st) => st.effectiveKeyword === 'Then').map((st) => literalAssertionSignature(st.text))
+      )
+    )
+  );
+  const everyInputAssertionEmitted = [...inputAssertionSignatures].every((sig) =>
+    emittedAssertionSignatures.has(sig)
+  );
+
   return {
     consolidatedFeatures,
     mergedDuplicates,
     collapsedStepVariants,
     trimmedTagsCount,
     preservedAssertionCount: preservedAssertionSet.size,
-    allAssertionsPreserved: preservedAssertionSet.size >= beforeMetrics.distinctAssertionCount || beforeMetrics.distinctAssertionCount === 0,
+    allAssertionsPreserved:
+      everyInputAssertionEmitted &&
+      (preservedAssertionSet.size >= beforeMetrics.distinctAssertionCount || beforeMetrics.distinctAssertionCount === 0),
     beforeMetrics,
     afterMetrics,
   };

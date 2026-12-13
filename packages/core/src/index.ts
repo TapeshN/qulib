@@ -237,6 +237,7 @@ export {
 export { computeReleaseConfidence } from './tools/scoring/confidence.js';
 export {
   computeProvenanceScore,
+  restrictCallerProvenancePolicy,
   gradeEvidenceItem,
   GRADE_WEIGHTS,
   WITNESS_TAXONOMY,
