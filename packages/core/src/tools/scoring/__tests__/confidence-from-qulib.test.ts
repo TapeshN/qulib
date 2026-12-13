@@ -297,3 +297,46 @@ test('analyze-backed input keeps caller requiredSources and adds crawl-coverage'
   });
   assert.deepEqual([...(input.policy?.requiredSources ?? [])].sort(), ['ci-results', 'crawl-coverage']);
 });
+
+// ---------------------------------------------------------------------------
+// Receipt binding — receipts name the collected target, not a caller label
+// ---------------------------------------------------------------------------
+
+test('receiptSubject: receipts are bound to the collected target, not a differing caller subject', async () => {
+  const { computeProvenanceScore } = await import('../provenance.js');
+  const { verifyEvidenceReceipt } = await import('../../../security/provenance-receipt.js');
+  const collected = { kind: 'app' as const, ref: 'https://example.com', tenantId: 'default' };
+  const callerLabel = { kind: 'release' as const, ref: 'other-release-9', tenantId: 'other-tenant' };
+  const input = buildConfidenceInputFromQulib({
+    analyze: makeAnalyzeResult(),
+    subject: callerLabel,
+    receiptSubject: collected,
+  });
+  assert.equal(input.subject.ref, 'other-release-9', 'caller label is still carried for display');
+  for (const item of input.evidence) {
+    assert.equal(verifyEvidenceReceipt(item, collected), true, `${item.source} must verify for the collected target`);
+    assert.equal(verifyEvidenceReceipt(item, callerLabel), false, `${item.source} must NOT verify for the caller label`);
+  }
+  const ps = computeProvenanceScore(
+    { subject: callerLabel, evidence: input.evidence },
+    undefined,
+    { requireReceipts: true }
+  );
+  assert.equal(ps.witnessedMass, 0, 'nothing is witnessed for an unbound caller subject');
+  assert.equal(ps.shipGate, 'no-ship');
+});
+
+test('receiptSubject: matching target and subject still produce valid witnessed receipts', async () => {
+  const { computeProvenanceScore } = await import('../provenance.js');
+  const collected = { kind: 'app' as const, ref: 'https://example.com', tenantId: 'default' };
+  const input = buildConfidenceInputFromQulib({
+    analyze: makeAnalyzeResult(),
+    subject: collected,
+    receiptSubject: collected,
+  });
+  const ps = computeProvenanceScore({ subject: collected, evidence: input.evidence }, undefined, {
+    requireReceipts: true,
+  });
+  assert.ok(ps.witnessedMass > 0);
+  assert.equal(ps.shipGate, 'ship');
+});

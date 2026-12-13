@@ -165,3 +165,34 @@ test('qulib_score_confidence pipeline: contributions array is present and non-em
   assert.ok(Array.isArray(rc.contributions));
   assert.ok(rc.contributions.length > 0, 'should have at least one contribution from analyzeApp');
 });
+
+// ---------------------------------------------------------------------------
+// Subject binding — a caller subject label cannot be witnessed for a different target
+// ---------------------------------------------------------------------------
+
+test('receiptSubject (MCP wiring): differing caller subject is never witnessed; matching subject is', async () => {
+  const { computeProvenanceScore } = await import('@qulib/core');
+  const collected = { kind: 'app' as const, ref: 'https://fixture.example.com', tenantId: 'default' };
+  const caller = { kind: 'release' as const, ref: 'someone-elses-release', tenantId: 'other' };
+
+  const mismatched = buildConfidenceInputFromQulib({
+    analyze: makeCleanAnalyzeResult(95),
+    subject: caller,
+    receiptSubject: collected,
+  });
+  const psMismatch = computeProvenanceScore({ subject: caller, evidence: mismatched.evidence }, undefined, {
+    requireReceipts: true,
+  });
+  assert.equal(psMismatch.witnessedMass, 0);
+  assert.equal(psMismatch.shipGate, 'no-ship');
+
+  const matched = buildConfidenceInputFromQulib({
+    analyze: makeCleanAnalyzeResult(95),
+    subject: collected,
+    receiptSubject: collected,
+  });
+  const psMatch = computeProvenanceScore({ subject: collected, evidence: matched.evidence }, undefined, {
+    requireReceipts: true,
+  });
+  assert.ok(psMatch.witnessedMass > 0);
+});

@@ -51,6 +51,13 @@ export function buildConfidenceInputFromQulib(args: {
   postRunJudge?: PostRunJudgeResult;
   redGreenProof?: RedToGreenProofResult;
   subject: ConfidenceSubject;
+  /**
+   * Server-derived identity of the target the collectors actually observed (e.g. the
+   * scanned URL or repo path). When set, execution receipts are bound to THIS identity
+   * instead of `subject`, so a caller-supplied release/tenant label is never signed as
+   * witnessed. Defaults to `subject` for in-process library callers.
+   */
+  receiptSubject?: ConfidenceSubject;
   policy?: ConfidenceInput['policy'];
 }): ConfidenceInput {
   const items: EvidenceItem[] = [];
@@ -364,7 +371,7 @@ export function buildConfidenceInputFromQulib(args: {
 
   return {
     subject: args.subject,
-    evidence: items.map((item) => attachEvidenceReceipt(item, args.subject)),
+    evidence: items.map((item) => attachEvidenceReceipt(item, args.receiptSubject ?? args.subject)),
     policy,
   };
 }

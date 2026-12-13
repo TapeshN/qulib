@@ -1151,10 +1151,21 @@ mcpServer.registerTool(
         }
       }
       const safeUrlRef = url ? sanitizeUrlForOutput(url) : undefined;
-      const subjectRef = subject?.ref ?? safeUrlRef ?? repoPath ?? 'unknown';
-      const subjectKind = subject?.kind ?? (url && repoPath ? 'release' : url ? 'app' : 'repo');
-      const tenantId = subject?.tenantId ?? 'default';
+      // Server-derived identity of what the collectors actually observe. Execution receipts
+      // are bound to this, never to caller-supplied labels (which stay unverified).
+      const collectedSubject = {
+        kind: (url && repoPath ? 'release' : url ? 'app' : 'repo') as 'release' | 'app' | 'repo',
+        ref: safeUrlRef ?? repoPath ?? 'unknown',
+        tenantId: 'default',
+      };
+      const subjectRef = subject?.ref ?? collectedSubject.ref;
+      const subjectKind = subject?.kind ?? collectedSubject.kind;
+      const tenantId = subject?.tenantId ?? collectedSubject.tenantId;
       const confidenceSubject = { kind: subjectKind, ref: subjectRef, tenantId };
+      const callerSubjectVerified =
+        confidenceSubject.kind === collectedSubject.kind &&
+        confidenceSubject.ref === collectedSubject.ref &&
+        confidenceSubject.tenantId === collectedSubject.tenantId;
 
       // Collect evidence from whichever collectors apply.
       let analyzeResult: Awaited<ReturnType<typeof analyzeApp>> | undefined;
@@ -1216,13 +1227,23 @@ mcpServer.registerTool(
         apiCoverage: apiCoverageResult,
         blastRadius: blastRadiusResult,
         subject: confidenceSubject,
+        receiptSubject: collectedSubject,
       });
 
       // Run the pure scorer.
       const rc = computeReleaseConfidence(confidenceInput);
 
       // Build the response payload (Release Confidence view is always included).
-      const payload: Record<string, unknown> = { releaseConfidence: rc };
+      const payload: Record<string, unknown> = {
+        releaseConfidence: rc,
+        subjectBinding: {
+          collectedTarget: collectedSubject,
+          callerSubjectVerified,
+          note: callerSubjectVerified
+            ? 'Evidence receipts are bound to the collected target.'
+            : 'Caller-supplied subject differs from the collected target; receipts are bound to the collected target only, so evidence is not witnessed for the caller subject.',
+        },
+      };
 
       if (includeViews?.replay) {
         const { buildReplay } = await import('@qulib/core');
