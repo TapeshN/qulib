@@ -241,3 +241,59 @@ test('api-coverage applicable passes through score', () => {
   assert.equal(api!.score, 80);
   assert.equal(api!.collector.tool, 'qulib_score_api');
 });
+
+// ---------------------------------------------------------------------------
+// Fail closed — a thin crawl cannot fuse to ship
+// ---------------------------------------------------------------------------
+
+test('thin crawl below the page floor + otherwise clean scan → fused verdict is not ship', async () => {
+  const { computeReleaseConfidence } = await import('../confidence.js');
+  const thin = makeAnalyzeResult({
+    coverageScore: 100,
+    releaseConfidence: 100,
+    gapAnalysis: {
+      analyzedAt: NOW,
+      mode: 'url-only',
+      releaseConfidence: 100,
+      coveragePagesScanned: 1,
+      coverageBudgetExceeded: false,
+      coverageWarning: 'low-coverage',
+      gaps: [],
+      scenarios: [],
+      generatedTests: [],
+    },
+    routeInventory: {
+      scannedAt: NOW,
+      baseUrl: 'https://example.com',
+      routes: [{ path: '/', statusCode: 200 } as AnalyzeResult['routeInventory']['routes'][number]],
+      pagesSkipped: 0,
+      budgetExceeded: false,
+    },
+  });
+  // Mirrors the MCP qulib_score_confidence handler: no caller policy.
+  const input = buildConfidenceInputFromQulib({ analyze: thin, subject: baseSubject });
+  const rc = computeReleaseConfidence(input);
+  assert.notEqual(rc.verdict, 'ship', `thin crawl must not ship, got ${rc.verdict}`);
+});
+
+test('complete crawl with strong scores can still fuse to ship', async () => {
+  const { computeReleaseConfidence } = await import('../confidence.js');
+  const full = makeAnalyzeResult({ coverageScore: 95, releaseConfidence: 95 });
+  const input = buildConfidenceInputFromQulib({ analyze: full, subject: baseSubject });
+  const rc = computeReleaseConfidence(input);
+  assert.equal(rc.verdict, 'ship');
+});
+
+test('analyze-backed input keeps caller requiredSources and adds crawl-coverage', () => {
+  const input = buildConfidenceInputFromQulib({
+    analyze: makeAnalyzeResult(),
+    subject: baseSubject,
+    policy: {
+      passThreshold: 80,
+      failThreshold: 30,
+      maxListLength: 5,
+      requiredSources: ['ci-results'],
+    },
+  });
+  assert.deepEqual([...(input.policy?.requiredSources ?? [])].sort(), ['ci-results', 'crawl-coverage']);
+});

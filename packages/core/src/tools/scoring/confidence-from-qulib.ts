@@ -12,6 +12,7 @@
  * - auth-required scan → applicability='unknown' (never silent pass)
  * - blocked scan       → blocking=true (hard blocker)
  * - low-coverage       → crawl-coverage applicability='unknown'
+ * - analyze present    → crawl-coverage is added to policy.requiredSources (thin crawl ≠ ship)
  * - 0-endpoint API     → api-coverage carries its own not_applicable (passed through verbatim)
  *
  * Pure function: no I/O.
@@ -27,7 +28,9 @@ import type {
   EvidenceItem,
   ConfidenceInput,
   ConfidenceSubject,
+  EvidenceSourceKind,
 } from '../../schemas/confidence.schema.js';
+import { ConfidencePolicySchema } from '../../schemas/confidence.schema.js';
 
 // Default weights for the qulib-native sources (match confidence.ts DEFAULT_WEIGHTS).
 const W_LIVE_APP = 0.30;
@@ -348,9 +351,20 @@ export function buildConfidenceInputFromQulib(args: {
     items.push(rgItem);
   }
 
+  // Fail closed: when an app URL was analyzed, a usable crawl-coverage signal is required
+  // for `ship`. A thin, degraded, blocked or auth-limited crawl marks crawl-coverage unknown;
+  // making it a required source keeps the fused verdict at caution or worse instead of
+  // renormalizing over the remaining positive evidence.
+  let policy = args.policy;
+  if (args.analyze) {
+    const required = new Set<EvidenceSourceKind>(args.policy?.requiredSources ?? []);
+    required.add('crawl-coverage');
+    policy = ConfidencePolicySchema.parse({ ...(args.policy ?? {}), requiredSources: [...required] });
+  }
+
   return {
     subject: args.subject,
     evidence: items.map((item) => attachEvidenceReceipt(item, args.subject)),
-    policy: args.policy,
+    policy,
   };
 }
