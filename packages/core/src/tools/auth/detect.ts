@@ -3,6 +3,7 @@ import { lstat } from 'node:fs/promises';
 import type { Page } from '@playwright/test';
 import type { AuthPath, DetectedAuth } from '../../schemas/config.schema.js';
 import type { AnalyzeProgressSink } from '../../harness/progress-log.js';
+import { authOperationBudgetMs, withBrowserDeadline } from './operation-deadline.js';
 import { launchBrowser } from '../explorers/browser.js';
 import { BUILT_IN_OAUTH_PROVIDERS } from './providers.js';
 import { sanitizeFieldIdentifier, sanitizeUntrustedAuthLabel } from './explore.js';
@@ -183,7 +184,7 @@ async function buildCredentialFieldsFromVisibleForm(page: Page): Promise<
   const loc = page.locator(
     'input[type="text"]:visible, input[type="email"]:visible, input[type="password"]:visible, select:visible'
   );
-  const count = await loc.count();
+  const count = Math.min(await loc.count(), MAX_CREDENTIAL_FIELDS_INSPECTED);
   for (let i = 0; i < count; i++) {
     const el = loc.nth(i);
     const tag = await el.evaluate((node) => node.tagName.toLowerCase()).catch(() => '');
@@ -233,21 +234,55 @@ function authPathsFromOauthButtons(oauthButtons: { provider: string; text: strin
   });
 }
 
+/** Controls whose label is read while probing for click-to-reveal login forms. */
+const MAX_REVEAL_BUTTONS_INSPECTED = 40;
+/** Controls whose text is read when looking for OAuth / SSO buttons. */
+const MAX_AUTH_CONTROL_TEXTS = 200;
+/** Characters kept per control text (OAuth button labels are short). */
+const MAX_AUTH_CONTROL_TEXT_CHARS = 200;
+/** Visible credential inputs / selects inspected per revealed form. */
+const MAX_CREDENTIAL_FIELDS_INSPECTED = 50;
+
+/** innerText of the first MAX_AUTH_CONTROL_TEXTS buttons / links, read in one page evaluation. */
+async function collectBoundedControlTexts(page: Page): Promise<string[]> {
+  return page
+    .evaluate(
+      ({ maxNodes, maxChars }) => {
+        const out: string[] = [];
+        const nodes = document.querySelectorAll('button, a');
+        const limit = Math.min(nodes.length, maxNodes);
+        for (let i = 0; i < limit; i++) {
+          const el = nodes[i] as HTMLElement;
+          out.push((el.innerText ?? '').slice(0, maxChars));
+        }
+        return out;
+      },
+      { maxNodes: MAX_AUTH_CONTROL_TEXTS, maxChars: MAX_AUTH_CONTROL_TEXT_CHARS }
+    )
+    .catch(() => [] as string[]);
+}
+
 async function probeClickToRevealForms(
   page: Page,
   loginUrl: string,
   alreadyMatchedTexts: Set<string>,
   timeoutMs: number,
+  deadline: number,
   progress?: AnalyzeProgressSink
 ): Promise<AuthPath[]> {
   const out: AuthPath[] = [];
   const buttons = page.locator('button, [role="button"]');
-  const n = await buttons.count();
+  // Every inspected control counts toward the budget, including empty / overlong / duplicate
+  // labels that never become a click candidate.
+  const n = Math.min(await buttons.count(), MAX_REVEAL_BUTTONS_INSPECTED);
   const seenLabels = new Set<string>();
   const SUBMIT_RE = /^(sign in|log in|submit|continue|next|cancel|close)$/i;
+  // Time one click-reveal attempt may need (clicks, load waits, return navigation).
+  const attemptReserveMs = timeoutMs + 15_000;
 
   let candidateAttempts = 0;
   for (let i = 0; i < n && candidateAttempts < 4; i++) {
+    if (Date.now() + attemptReserveMs > deadline) break;
     const label = ((await buttons.nth(i).textContent()) ?? '').trim();
     if (!label || label.length > 80) continue;
     if (alreadyMatchedTexts.has(label)) continue;
@@ -585,171 +620,180 @@ export async function detectAuth(
   const safeEntryUrl = sanitizeUrlForOutput(url);
   const browser = await launchBrowser();
   try {
-    const context = await browser.newContext({ serviceWorkers: 'block' });
-    await installContextSecurityFirewall(context, { readOnlyMode: true, networkPolicy });
-    const page = await context.newPage();
+    return await withBrowserDeadline(browser, authOperationBudgetMs(timeoutMs), 'detect_auth', async (deadline) => {
+      const context = await browser.newContext({ serviceWorkers: 'block' });
+      await installContextSecurityFirewall(context, { readOnlyMode: true, networkPolicy });
+      const page = await context.newPage();
 
-    progress?.info(`detect_auth URL=${safeEntryUrl}`);
+      progress?.info(`detect_auth URL=${safeEntryUrl}`);
 
-    await page.goto(url, { timeout: timeoutMs, waitUntil: 'domcontentloaded' });
-    await waitNetworkIdleBestEffort(page);
+      await page.goto(url, { timeout: timeoutMs, waitUntil: 'domcontentloaded' });
+      await waitNetworkIdleBestEffort(page);
 
-    if (debugAuth()) {
-      const htmlLen = await page.evaluate('document.documentElement ? document.documentElement.outerHTML.length : 0');
-      progress?.debug(`detect_auth HTML charLength=${String(htmlLen)}`);
-    }
-
-    let loginUrl = sanitizeUrlForOutput(page.url() || safeEntryUrl);
-    const looksLikeLoginPage =
-      /login|sign[- ]?in|auth/i.test(page.url()) ||
-      (await page.locator('input[type="password"]:visible').count()) > 0;
-
-    if (!looksLikeLoginPage) {
-      const loginLink = page.locator('a').filter({ hasText: /^(log ?in|sign ?in|sign in)$/i }).first();
-      const loginLinkCount = await loginLink.count();
-      progress?.debug(`detect_auth selector loginLink count=${loginLinkCount}`);
-      if (loginLinkCount > 0) {
-        const href = await loginLink.getAttribute('href');
-        progress?.debug(`detect_auth selector loginLink href matched=${Boolean(href)}`);
-        if (href) {
-          try {
-            const candidate = new URL(href, url);
-            if (
-              (candidate.protocol === 'http:' || candidate.protocol === 'https:') &&
-              candidate.origin === entryParsed.origin
-            ) {
-              await page.goto(candidate.toString(), { timeout: timeoutMs, waitUntil: 'domcontentloaded' });
-              await waitNetworkIdleBestEffort(page);
-              if (new URL(page.url()).origin === entryParsed.origin) {
-                loginUrl = sanitizeUrlForOutput(page.url());
-              }
-            }
-          } catch {
-            // Ignore malformed or cross-origin sign-in link during passive detection
-          }
-        }
-      }
-    }
-
-    const passwordInputs = page.locator('input[type="password"]:visible');
-    const passwordCount = await passwordInputs.count();
-    progress?.debug(`detect_auth selector input[type=password] count=${passwordCount}`);
-    const hasFormLogin = passwordCount > 0;
-
-    const oauthButtons: { provider: string; text: string }[] = [];
-    const buttonTexts = await page.locator('button, a').allInnerTexts();
-
-    for (const text of buttonTexts) {
-      const trimmed = text.trim();
-      if (!textLooksLikeOAuthIdpButton(trimmed)) {
-        if (debugAuth() && trimmed.length > 0 && trimmed.length <= 120) {
-          progress?.debug(`detect_auth oauth text skipped (not Idp-shaped) sample="${trimmed.slice(0, 80)}"`);
-        }
-        continue;
-      }
-      let matchedAny = false;
-      for (const { id, patterns } of BUILT_IN_OAUTH_PROVIDERS) {
-        const matched = patterns.some((p) => p.test(trimmed));
-        if (debugAuth()) {
-          progress?.debug(`detect_auth oauth pattern try provider=${id} matched=${matched}`);
-        }
-        if (matched) {
-          if (!oauthButtons.find((b) => b.provider === id)) {
-            oauthButtons.push({ provider: id, text: sanitizeUntrustedAuthLabel(trimmed, id) });
-          }
-          matchedAny = true;
-        }
-      }
-      if (!matchedAny) {
-        const builtIn = BUILT_IN_OAUTH_PROVIDERS.find((p) => p.label.toLowerCase() === trimmed.toLowerCase());
-        if (builtIn) {
-          if (!oauthButtons.find((b) => b.provider === builtIn.id)) {
-            oauthButtons.push({ provider: builtIn.id, text: builtIn.label });
-          }
-        } else {
-          const safeText = sanitizeUntrustedAuthLabel(trimmed, 'unknown-sso');
-          if (!oauthButtons.find((b) => b.text === safeText)) {
-            oauthButtons.push({ provider: 'unknown', text: safeText });
-          }
-        }
-      }
-    }
-
-    const skipProbeLabels = new Set(oauthButtons.map((b) => b.text.trim()));
-    const clickRevealForms = await probeClickToRevealForms(page, loginUrl, skipProbeLabels, timeoutMs, progress);
-
-    const pageText = await page.locator('body').innerText().catch(() => '');
-    const hasMagicLink = MAGIC_LINK_PATTERNS.some((p) => p.test(pageText));
-
-    let type: DetectedAuth['type'] = 'none';
-    let provider: string | null = null;
-    let observedSelectors: DetectedAuth['observedSelectors'] = null;
-    let recommendation = '';
-
-    if (oauthButtons.length > 0) {
-      type = 'oauth';
-      provider = oauthButtons[0].provider;
-      recommendation = `OAuth detected (${oauthButtons.map((b) => b.provider).join(', ')}). OAuth cannot be automated. Run "qulib auth init --base-url ${loginUrl}" to log in manually once and save a reusable storage state file.`;
-    } else if (hasFormLogin) {
-      type = 'form-login';
-      const usernameName = sanitizeFieldIdentifier(await firstTextInputNameForLogin(page), '');
-      const passwordName = sanitizeFieldIdentifier(
-        await passwordInputs.first().getAttribute('name').catch(() => null),
-        ''
-      );
-      const submitName = sanitizeFieldIdentifier(
-        await page
-          .locator('button[type="submit"], input[type="submit"]')
-          .first()
-          .getAttribute('name')
-          .catch(() => null),
-        ''
-      );
-
-      observedSelectors = {
-        usernameSelector: usernameName ? `input[name="${usernameName}"]` : null,
-        passwordSelector: passwordName ? `input[name="${passwordName}"]` : null,
-        submitSelector: submitName ? `button[name="${submitName}"]` : 'button[type="submit"]',
-      };
       if (debugAuth()) {
-        progress?.debug(
-          `detect_auth resolved selectors username=${observedSelectors.usernameSelector ?? 'null'} password=${observedSelectors.passwordSelector ?? 'null'} submit=${observedSelectors.submitSelector}`
-        );
+        const htmlLen = await page.evaluate('document.documentElement ? document.documentElement.outerHTML.length : 0');
+        progress?.debug(`detect_auth HTML charLength=${String(htmlLen)}`);
       }
-      recommendation = `Form login detected. Prefer capturing a storage state with "qulib auth init --base-url ${loginUrl}", or configure an opaque local credentialsHandle (~/.qulib/credentials/<handle>.json, chmod 600) with the selectors above.`;
-    } else if (hasMagicLink) {
-      type = 'magic-link';
-      recommendation = `Magic link / passwordless auth detected. Qulib cannot complete email-link flows. Run "qulib auth init --base-url ${loginUrl}" to log in manually once and save a storage state file.`;
-    } else if (looksLikeLoginPage) {
-      type = 'unknown';
-      recommendation = `Authentication required but the pattern is unrecognized. Use "qulib auth init --base-url ${loginUrl}" to capture a storage state by logging in manually.`;
-    } else {
-      type = 'none';
-      recommendation = `No authentication required for the entry URL. Qulib can scan anonymously.`;
-    }
 
-    if (clickRevealForms.length > 0) {
-      recommendation += `\nAutomatable form login option(s) detected (${clickRevealForms.length}). Use storage-state capture (\`qulib auth init\`) or an opaque local credentialsHandle with the observed selectors in authOptions.`;
-    }
+      let loginUrl = sanitizeUrlForOutput(page.url() || safeEntryUrl);
+      const looksLikeLoginPage =
+        /login|sign[- ]?in|auth/i.test(page.url()) ||
+        (await page.locator('input[type="password"]:visible').count()) > 0;
 
-    const providerList =
-      oauthButtons.length > 0 ? oauthButtons.map((b) => b.provider).join(', ') : provider ?? 'none';
-    const automatable = type === 'form-login' || clickRevealForms.length > 0;
-    progress?.info(`Auth detected: ${type} (${providerList}) automatable=${automatable}`);
+      if (!looksLikeLoginPage) {
+        const loginLink = page.locator('a').filter({ hasText: /^(log ?in|sign ?in|sign in)$/i }).first();
+        const loginLinkCount = await loginLink.count();
+        progress?.debug(`detect_auth selector loginLink count=${loginLinkCount}`);
+        if (loginLinkCount > 0) {
+          const href = await loginLink.getAttribute('href');
+          progress?.debug(`detect_auth selector loginLink href matched=${Boolean(href)}`);
+          if (href) {
+            try {
+              const candidate = new URL(href, url);
+              if (
+                (candidate.protocol === 'http:' || candidate.protocol === 'https:') &&
+                candidate.origin === entryParsed.origin
+              ) {
+                await page.goto(candidate.toString(), { timeout: timeoutMs, waitUntil: 'domcontentloaded' });
+                await waitNetworkIdleBestEffort(page);
+                if (new URL(page.url()).origin === entryParsed.origin) {
+                  loginUrl = sanitizeUrlForOutput(page.url());
+                }
+              }
+            } catch {
+              // Ignore malformed or cross-origin sign-in link during passive detection
+            }
+          }
+        }
+      }
 
-    const authOptions: AuthPath[] = [...authPathsFromOauthButtons(oauthButtons, loginUrl), ...clickRevealForms];
+      const passwordInputs = page.locator('input[type="password"]:visible');
+      const passwordCount = await passwordInputs.count();
+      progress?.debug(`detect_auth selector input[type=password] count=${passwordCount}`);
+      const hasFormLogin = passwordCount > 0;
 
-    return {
-      hasAuth: type !== 'none' || oauthButtons.length > 0 || clickRevealForms.length > 0,
-      type,
-      provider,
-      loginUrl:
-        type === 'none' && oauthButtons.length === 0 && clickRevealForms.length === 0 ? null : loginUrl,
-      observedSelectors,
-      oauthButtons,
-      ...(authOptions.length > 0 ? { authOptions } : {}),
-      recommendation,
-    };
+      const oauthButtons: { provider: string; text: string }[] = [];
+      const buttonTexts = await collectBoundedControlTexts(page);
+
+      for (const text of buttonTexts) {
+        const trimmed = text.trim();
+        if (!textLooksLikeOAuthIdpButton(trimmed)) {
+          if (debugAuth() && trimmed.length > 0 && trimmed.length <= 120) {
+            progress?.debug(`detect_auth oauth text skipped (not Idp-shaped) sample="${trimmed.slice(0, 80)}"`);
+          }
+          continue;
+        }
+        let matchedAny = false;
+        for (const { id, patterns } of BUILT_IN_OAUTH_PROVIDERS) {
+          const matched = patterns.some((p) => p.test(trimmed));
+          if (debugAuth()) {
+            progress?.debug(`detect_auth oauth pattern try provider=${id} matched=${matched}`);
+          }
+          if (matched) {
+            if (!oauthButtons.find((b) => b.provider === id)) {
+              oauthButtons.push({ provider: id, text: sanitizeUntrustedAuthLabel(trimmed, id) });
+            }
+            matchedAny = true;
+          }
+        }
+        if (!matchedAny) {
+          const builtIn = BUILT_IN_OAUTH_PROVIDERS.find((p) => p.label.toLowerCase() === trimmed.toLowerCase());
+          if (builtIn) {
+            if (!oauthButtons.find((b) => b.provider === builtIn.id)) {
+              oauthButtons.push({ provider: builtIn.id, text: builtIn.label });
+            }
+          } else {
+            const safeText = sanitizeUntrustedAuthLabel(trimmed, 'unknown-sso');
+            if (!oauthButtons.find((b) => b.text === safeText)) {
+              oauthButtons.push({ provider: 'unknown', text: safeText });
+            }
+          }
+        }
+      }
+
+      const skipProbeLabels = new Set(oauthButtons.map((b) => b.text.trim()));
+      const clickRevealForms = await probeClickToRevealForms(
+        page,
+        loginUrl,
+        skipProbeLabels,
+        timeoutMs,
+        deadline,
+        progress
+      );
+
+      const pageText = await page.locator('body').innerText().catch(() => '');
+      const hasMagicLink = MAGIC_LINK_PATTERNS.some((p) => p.test(pageText));
+
+      let type: DetectedAuth['type'] = 'none';
+      let provider: string | null = null;
+      let observedSelectors: DetectedAuth['observedSelectors'] = null;
+      let recommendation = '';
+
+      if (oauthButtons.length > 0) {
+        type = 'oauth';
+        provider = oauthButtons[0].provider;
+        recommendation = `OAuth detected (${oauthButtons.map((b) => b.provider).join(', ')}). OAuth cannot be automated. Run "qulib auth init --base-url ${loginUrl}" to log in manually once and save a reusable storage state file.`;
+      } else if (hasFormLogin) {
+        type = 'form-login';
+        const usernameName = sanitizeFieldIdentifier(await firstTextInputNameForLogin(page), '');
+        const passwordName = sanitizeFieldIdentifier(
+          await passwordInputs.first().getAttribute('name').catch(() => null),
+          ''
+        );
+        const submitName = sanitizeFieldIdentifier(
+          await page
+            .locator('button[type="submit"], input[type="submit"]')
+            .first()
+            .getAttribute('name')
+            .catch(() => null),
+          ''
+        );
+
+        observedSelectors = {
+          usernameSelector: usernameName ? `input[name="${usernameName}"]` : null,
+          passwordSelector: passwordName ? `input[name="${passwordName}"]` : null,
+          submitSelector: submitName ? `button[name="${submitName}"]` : 'button[type="submit"]',
+        };
+        if (debugAuth()) {
+          progress?.debug(
+            `detect_auth resolved selectors username=${observedSelectors.usernameSelector ?? 'null'} password=${observedSelectors.passwordSelector ?? 'null'} submit=${observedSelectors.submitSelector}`
+          );
+        }
+        recommendation = `Form login detected. Prefer capturing a storage state with "qulib auth init --base-url ${loginUrl}", or configure an opaque local credentialsHandle (~/.qulib/credentials/<handle>.json, chmod 600) with the selectors above.`;
+      } else if (hasMagicLink) {
+        type = 'magic-link';
+        recommendation = `Magic link / passwordless auth detected. Qulib cannot complete email-link flows. Run "qulib auth init --base-url ${loginUrl}" to log in manually once and save a storage state file.`;
+      } else if (looksLikeLoginPage) {
+        type = 'unknown';
+        recommendation = `Authentication required but the pattern is unrecognized. Use "qulib auth init --base-url ${loginUrl}" to capture a storage state by logging in manually.`;
+      } else {
+        type = 'none';
+        recommendation = `No authentication required for the entry URL. Qulib can scan anonymously.`;
+      }
+
+      if (clickRevealForms.length > 0) {
+        recommendation += `\nAutomatable form login option(s) detected (${clickRevealForms.length}). Use storage-state capture (\`qulib auth init\`) or an opaque local credentialsHandle with the observed selectors in authOptions.`;
+      }
+
+      const providerList =
+        oauthButtons.length > 0 ? oauthButtons.map((b) => b.provider).join(', ') : provider ?? 'none';
+      const automatable = type === 'form-login' || clickRevealForms.length > 0;
+      progress?.info(`Auth detected: ${type} (${providerList}) automatable=${automatable}`);
+
+      const authOptions: AuthPath[] = [...authPathsFromOauthButtons(oauthButtons, loginUrl), ...clickRevealForms];
+
+      return {
+        hasAuth: type !== 'none' || oauthButtons.length > 0 || clickRevealForms.length > 0,
+        type,
+        provider,
+        loginUrl:
+          type === 'none' && oauthButtons.length === 0 && clickRevealForms.length === 0 ? null : loginUrl,
+        observedSelectors,
+        oauthButtons,
+        ...(authOptions.length > 0 ? { authOptions } : {}),
+        recommendation,
+      };
+    });
   } finally {
     await browser.close();
   }
