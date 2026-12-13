@@ -559,6 +559,16 @@ export function consolidateFeatureSuite(input: ConsolidateSuiteInput): Consolida
     }
     return fp;
   };
+  // Same cache discipline for the security-literal key: computed once per kept scenario, dropped when its steps change.
+  const keptLiteralKeys = new WeakMap<ParsedGherkinScenario, string>();
+  const literalKeyOfKept = (kept: ParsedGherkinScenario): string => {
+    let key = keptLiteralKeys.get(kept);
+    if (key === undefined) {
+      key = securityLiteralKey(kept.steps);
+      keptLiteralKeys.set(kept, key);
+    }
+    return key;
+  };
 
   let trimmedTagsCount = 0;
   let collapsedStepVariants = 0;
@@ -658,7 +668,7 @@ export function consolidateFeatureSuite(input: ConsolidateSuiteInput): Consolida
       const duplicateOf = keptScenariosGlobal.find(
         (kept) =>
           kept.layer === scen.layer &&
-          securityLiteralKey(kept.steps) === newLiteralKey &&
+          literalKeyOfKept(kept) === newLiteralKey &&
           computeFingerprintOverlap(candidateFingerprint, fingerprintOfKept(kept)) >= 0.85
       );
 
@@ -675,6 +685,7 @@ export function consolidateFeatureSuite(input: ConsolidateSuiteInput): Consolida
             duplicateOf.steps.push({ ...s, keyword: 'And' });
             keptThenLiterals.add(sig);
             keptFingerprints.delete(duplicateOf);
+            keptLiteralKeys.delete(duplicateOf);
           }
         }
         const overlapScore = computeScenarioOverlap(
