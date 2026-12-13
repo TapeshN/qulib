@@ -1,5 +1,4 @@
 import type { BrowserContext, Page, Response as PlaywrightResponse } from '@playwright/test';
-import { isIP } from 'node:net';
 import { launchBrowser } from './browser.js';
 import { AxeBuilder } from '@axe-core/playwright';
 import type { AppExplorer } from './types.js';
@@ -25,6 +24,7 @@ import {
 import { registerTaintedSecret, shouldTaintStorageEntry } from '../../security/secret-taint.js';
 import {
   assertAllowedBrowserTargetUrl,
+  contextIgnoresHttpsErrors,
   installContextSecurityFirewall,
   probePinnedHttpUrl,
   resolveAndValidateBrowserTarget,
@@ -230,7 +230,8 @@ async function probeInternalLink(
   link: string,
   baseUrl: string,
   networkPolicy: BrowserNetworkPolicy | undefined,
-  cache: Map<string, LinkProbeOutcome>
+  cache: Map<string, LinkProbeOutcome>,
+  crawlDeadlineAt: number
 ): Promise<LinkProbeOutcome> {
   const cached = cache.get(link);
   if (cached) return cached;
@@ -241,38 +242,33 @@ async function probeInternalLink(
 
     for (let hop = 0; hop <= MAX_LINK_PROBE_REDIRECT_HOPS; hop++) {
       const validated = await resolveAndValidateBrowserTarget(currentUrl, networkPolicy, 'link probe');
-      const hostNoBrackets = validated.parsed.hostname.replace(/^\[|\]$/g, '');
-      const shouldPin =
-        validated.pinnedAddresses.length > 0 &&
-        isIP(hostNoBrackets) === 0 &&
-        (!validated.allowPrivate || networkPolicy?.pinResolvedDns === true);
-
-      let location: string | undefined;
-      if (shouldPin) {
-        let cookieHeader: string | undefined;
-        try {
-          const cookies = await page.context().cookies(currentUrl);
-          const matching = cookies.filter((c) => !c.secure || validated.parsed.protocol === 'https:');
-          if (matching.length > 0) {
-            cookieHeader = matching.map((c) => `${c.name}=${c.value}`).join('; ');
-          }
-        } catch {
-          /* best-effort */
-        }
-        let pinnedRes = await probePinnedHttpUrl(currentUrl, 'HEAD', networkPolicy, cookieHeader);
-        if (HEAD_FALLBACK_STATUSES.has(pinnedRes.status)) {
-          pinnedRes = await probePinnedHttpUrl(currentUrl, 'GET', networkPolicy, cookieHeader);
-        }
-        status = pinnedRes.status;
-        location = pinnedRes.location;
-      } else {
-        let response = await page.request.head(currentUrl, { timeout: 5000, maxRedirects: 0 });
-        if (HEAD_FALLBACK_STATUSES.has(response.status())) {
-          response = await page.request.get(currentUrl, { timeout: 5000, maxRedirects: 0 });
-        }
-        status = response.status();
-        location = response.headers()['location'];
+      if (validated.pinnedAddresses.length === 0) {
+        throw new Error('link probe destination did not resolve');
       }
+
+      // Every probe (hostname or IP literal, any private-target policy) goes through the pinned
+      // transport: it is bound to the validated addresses, never reads a body, and carries an
+      // absolute deadline capped by the remaining crawl budget.
+      let cookieHeader: string | undefined;
+      try {
+        const cookies = await page.context().cookies(currentUrl);
+        const matching = cookies.filter((c) => !c.secure || validated.parsed.protocol === 'https:');
+        if (matching.length > 0) {
+          cookieHeader = matching.map((c) => `${c.name}=${c.value}`).join('; ');
+        }
+      } catch {
+        /* best-effort */
+      }
+      const probeOptions = {
+        deadlineAt: crawlDeadlineAt,
+        ignoreHttpsErrors: contextIgnoresHttpsErrors(page.context()),
+      };
+      let pinnedRes = await probePinnedHttpUrl(currentUrl, 'HEAD', networkPolicy, cookieHeader, probeOptions);
+      if (HEAD_FALLBACK_STATUSES.has(pinnedRes.status)) {
+        pinnedRes = await probePinnedHttpUrl(currentUrl, 'GET', networkPolicy, cookieHeader, probeOptions);
+      }
+      status = pinnedRes.status;
+      const location: string | undefined = pinnedRes.location;
 
       if (status >= 300 && status < 400) {
         if (!location) break;
@@ -403,6 +399,7 @@ export class PlaywrightExplorer implements AppExplorer {
       Math.max(config.timeoutMs * Math.max(2, config.maxPagesToScan), 30_000),
       180_000
     );
+    const crawlDeadlineAt = scanStartedAt + maxTotalScanMs;
 
     try {
       while (queue.length > 0) {
@@ -630,13 +627,19 @@ export class PlaywrightExplorer implements AppExplorer {
 
           const brokenLinks: Route['brokenLinks'] = [];
           for (const safeLink of uniqueInternal.slice(0, 20)) {
+            // The crawl deadline bounds link probing too, not just the top of the page loop.
+            if (Date.now() >= crawlDeadlineAt) {
+              budgetExceeded = true;
+              break;
+            }
             const rawLink = rawToSafeInternal.get(safeLink) ?? safeLink;
             const probe = await probeInternalLink(
               page,
               rawLink,
               baseUrl,
               config.networkPolicy,
-              linkProbeCache
+              linkProbeCache,
+              crawlDeadlineAt
             );
             if (probe.broken) {
               brokenLinks.push({

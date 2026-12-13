@@ -44,6 +44,7 @@ import {
   CredentialFreeHttpUrlSchema,
   assertCredentialFreeCliUrl,
   isLoopbackUrl,
+  isHostConfiguredOllamaBaseUrl,
   sanitizeUrlForOutput,
   sanitizeUrlPathname,
   defaultMcpStorageStateRoot,
@@ -197,8 +198,11 @@ export const StorageStateMcpAuthSchema = z.object({
     ),
 });
 
-const LoopbackHttpUrlSchema = HttpUrlSchema.refine((u) => isLoopbackUrl(u), {
-  message: 'llmBaseUrl must be a loopback HTTP(S) URL (127.0.0.1, localhost, or ::1)',
+// The Ollama endpoint is host configuration: an MCP caller may only restate the host-configured
+// origin (QULIB_OLLAMA_BASE_URL or the loopback default), never pick another port, path or query.
+const LoopbackHttpUrlSchema = HttpUrlSchema.refine((u) => isLoopbackUrl(u) && isHostConfiguredOllamaBaseUrl(u), {
+  message:
+    'llmBaseUrl must be the host-configured loopback Ollama origin (QULIB_OLLAMA_BASE_URL, default http://127.0.0.1:11434) with no path, query or userinfo',
 });
 
 export const DEFAULT_HOST_ALLOWED_ANTHROPIC_MODELS = [
@@ -843,6 +847,9 @@ mcpServer.registerTool(
   }
 );
 
+/** Recipe ids are de-duplicated before expansion; this only bounds the request payload. */
+const MAX_SCAFFOLD_RECIPE_IDS = 32;
+
 const ScaffoldTestsInputSchema = z.object({
   url: CredentialFreeHttpUrlSchema.describe('HTTP(S) URL of the deployed web app to scaffold tests for'),
   framework: z
@@ -858,6 +865,7 @@ const ScaffoldTestsInputSchema = z.object({
     .describe('Max pages to crawl when running analyze_app internally. Default: 10'),
   recipes: z
     .array(RecipeIdSchema)
+    .max(MAX_SCAFFOLD_RECIPE_IDS)
     .optional()
     .describe(
       'Optional list of reusable test-pattern recipes to append to the scaffold. ' +
@@ -1679,9 +1687,10 @@ const SCORE_BUG_REPORT_DESCRIPTION =
 function enforceJudgeRateLimit(
   toolName: string,
   extra?: { sessionId?: string },
-  cost = 1
+  cost = 1,
+  options?: { cumulativeUnits?: number }
 ): { content: [{ type: 'text'; text: string }] } | null {
-  const decision = getJudgeRateLimiter().tryConsume(sessionKey(extra), cost);
+  const decision = getJudgeRateLimiter().tryConsume(sessionKey(extra), cost, options);
   if (decision.allowed) return null;
   if (decision.cumulativeExhausted) {
     log.warn(`${toolName} cumulative LLM budget exhausted: cost=${cost} remaining=${decision.cumulativeRemaining ?? 0}`);
@@ -1810,7 +1819,9 @@ export async function handleScoreDecisions(
   input: z.infer<typeof ScoreDecisionsInputSchema>,
   extra?: { sessionId?: string }
 ): Promise<{ content: [{ type: 'text'; text: string }] }> {
-  const limited = enforceJudgeRateLimit('qulib_score_decisions', extra, 1);
+  // Request throttle only: the cumulative LLM budget is charged below, once the path is valid
+  // and LLM refinement is confirmed, so invalid or deterministic calls cannot drain it.
+  const limited = enforceJudgeRateLimit('qulib_score_decisions', extra, 1, { cumulativeUnits: 0 });
   if (limited) return limited;
 
   const entitlementCtx = resolveEntitlementContext();
@@ -1864,10 +1875,10 @@ export async function handleScoreDecisions(
         model: modelCheck.model,
       });
       const extraUnits = Math.max(0, totalUnits - 1);
-      if (extraUnits > 0) {
-        const batchLimited = enforceJudgeRateLimit('qulib_score_decisions', extra, extraUnits);
-        if (batchLimited) return batchLimited;
-      }
+      const batchLimited = enforceJudgeRateLimit('qulib_score_decisions', extra, Math.max(1, extraUnits), {
+        cumulativeUnits: totalUnits,
+      });
+      if (batchLimited) return batchLimited;
       releaseConcurrency = getJudgeRateLimiter().tryAcquireConcurrency();
       if (!releaseConcurrency) {
         return toolError(

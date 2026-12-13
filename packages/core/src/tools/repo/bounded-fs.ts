@@ -73,6 +73,11 @@ export class RepoScanBudgetTracker {
     }
   }
 
+  /** Records a non-truncating scan warning once per key (e.g. a malformed input that was skipped). */
+  recordWarning(key: string, message: string): void {
+    this.recordWarningOnce(key, message);
+  }
+
   private recordWarningOnce(key: string, message: string): void {
     if (!this.recordedWarningKeys.has(key)) {
       this.recordedWarningKeys.add(key);

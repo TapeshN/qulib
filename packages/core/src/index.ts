@@ -165,6 +165,9 @@ export {
   DEFAULT_OLLAMA_MODEL,
   isLoopbackUrl,
   assertLoopbackBaseUrl,
+  normalizeOllamaBaseUrl,
+  resolveHostOllamaBaseUrl,
+  isHostConfiguredOllamaBaseUrl,
 } from './llm/providers/ollama.js';
 export type { OllamaProviderOptions } from './llm/providers/ollama.js';
 export { resolveMaxOutputTokensPerLlmCall } from './schemas/config.schema.js';

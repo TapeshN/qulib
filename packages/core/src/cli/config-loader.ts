@@ -3,6 +3,7 @@ import { dirname, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { HarnessConfigSchema, type HarnessConfig } from '../schemas/config.schema.js';
 import { readBoundedRegularFile } from '../security/bounded-read.js';
+import { buildCliBrowserNetworkPolicy, type CliNetworkPolicyOptions } from '../security/network-policy.js';
 import { DEFAULT_SCORING_WEIGHTS } from '../tools/scoring/gaps.js';
 
 function hasSymlinkComponentWithin(absTarget: string, absRoot: string): boolean {
@@ -161,6 +162,23 @@ function restrictImplicitGatePolicy(config: HarnessConfig, warn: (msg: string) =
 
 const MAX_CONFIG_JSON_BYTES = 256 * 1024;
 const EXECUTABLE_IMPLICIT_CONFIG_CANDIDATES = ['qulib.config.ts', 'qulib.config.mts', 'qulib.config.js', 'qulib.config.mjs'] as const;
+
+/**
+ * Gives a CLI scan config the default private-target policy for `baseUrl` (see
+ * `buildCliBrowserNetworkPolicy`) unless the config already states `allowPrivateTargets`.
+ */
+export function applyCliNetworkPolicyDefault(
+  config: HarnessConfig,
+  baseUrl: string,
+  options: CliNetworkPolicyOptions = {}
+): HarnessConfig {
+  if (config.networkPolicy?.allowPrivateTargets !== undefined) return config;
+  const cliDefault = buildCliBrowserNetworkPolicy(baseUrl, options);
+  return {
+    ...config,
+    networkPolicy: { ...(config.networkPolicy ?? {}), allowPrivateTargets: cliDefault.allowPrivateTargets },
+  };
+}
 
 /**
  * Built-in fallback used when no --config is passed AND no non-executable

@@ -621,19 +621,32 @@ export function assertGeneratedSourceSecretFree(
  * Validates whether a `navigate` or `api-call` step target is safe to emit into
  * executable Playwright/Cypress test code.
  */
+const RELATIVE_TARGET_SENTINEL_BASE = 'http://qulib-relative-target.invalid/';
+const RELATIVE_TARGET_SENTINEL_ORIGIN = new URL(RELATIVE_TARGET_SENTINEL_BASE).origin;
+
 export function isSafeScenarioNetworkTarget(
   rawTarget: string | undefined,
   approvedOrigins?: ReadonlySet<string>
 ): boolean {
   if (!rawTarget) return true;
   const trimmed = rawTarget.trim();
-  if (!trimmed || /[\r\n\0]/.test(trimmed)) return false;
+  // URL parsing silently drops ASCII tab/newline anywhere and strips leading C0 controls, so a
+  // raw string that looks app-relative ("/\t/host/path") can resolve scheme-relative. Reject
+  // every ASCII control character outright.
+  // eslint-disable-next-line no-control-regex
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return false;
 
   if (trimmed.startsWith('/')) {
     if (trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
       return false;
     }
-    return true;
+    // Resolve with the same URL semantics the generated runner uses: an app-relative target
+    // must stay on the base origin.
+    try {
+      return new URL(trimmed, RELATIVE_TARGET_SENTINEL_BASE).origin === RELATIVE_TARGET_SENTINEL_ORIGIN;
+    } catch {
+      return false;
+    }
   }
 
   try {

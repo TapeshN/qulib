@@ -28,6 +28,7 @@ import { scaffoldTests, type ScaffoldResult } from '../scaffold-tests.js';
 import type { SpecValidationReport } from '../adapters/validate-specs.js';
 import { RecipeIdSchema, type RecipeId } from '../schemas/recipe.schema.js';
 import { assertCredentialFreeCliUrl } from '../security/url-safety.js';
+import { buildCliBrowserNetworkPolicy } from '../security/network-policy.js';
 
 const ScaffoldUrlSchema = z.string().url();
 
@@ -198,6 +199,7 @@ export async function runScaffold(options: ScaffoldRunOptions): Promise<void> {
       ...(options.maxPages !== undefined && { maxPagesToScan: options.maxPages }),
       ...(options.recipes && options.recipes.length > 0 && { recipes: options.recipes }),
       ...(options.readOnly === false && { readOnlyMode: false }),
+      networkPolicy: buildCliBrowserNetworkPolicy(url),
     });
   } catch (error) {
     rethrowScaffoldError(error, framework);

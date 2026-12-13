@@ -26,6 +26,7 @@ import { resolve } from 'node:path';
 import type { Command } from 'commander';
 import { readBoundedRegularFile } from '../security/bounded-read.js';
 import { assertCredentialFreeCliUrl } from '../security/url-safety.js';
+import { applyCliNetworkPolicyDefault } from './config-loader.js';
 import { validateSpecConformance } from '../tools/scoring/spec-conformance.js';
 import { GapAnalysisSchema } from '../schemas/gap-analysis.schema.js';
 import { anthropicKeyPresent, noteLlmFallback } from './llm-fallback-note.js';
@@ -147,7 +148,11 @@ async function summarizeUrl(url: string): Promise<string> {
     adapters: ['playwright'],
   });
 
-  const result = await analyzeApp({ url, writeArtifacts: false, config: harnessConfig });
+  const result = await analyzeApp({
+    url,
+    writeArtifacts: false,
+    config: applyCliNetworkPolicyDefault(harnessConfig, url),
+  });
 
   const trimmed: Record<string, unknown> = {
     status: result.status,
