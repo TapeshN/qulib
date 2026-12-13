@@ -28,7 +28,9 @@
  *
  * Scoring rules:
  *   - If 0 API endpoints discovered → applicability = 'not_applicable' (excluded from denominator)
- *   - A test file "covers" an endpoint if:
+ *   - POST/PUT/PATCH/DELETE endpoints are covered ONLY by explicit method evidence
+ *     (testFiles[].methodEvidence) for that method on a matching path (fail closed).
+ *   - A test file "covers" a GET/HEAD endpoint if:
  *       (a) the endpoint path appears verbatim in the file's coveredPaths, OR
  *       (b) the file name contains an endpoint-specific token from the endpoint path
  *           (heuristic fallback; generic segments like `api`, `v1`, `rest` never count)
@@ -203,6 +205,54 @@ function findCoveringTestFile(
   return undefined;
 }
 
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function splitPathSegments(path: string): string[] {
+  return path
+    .toLowerCase()
+    .split(/[?#]/)[0]!
+    .split('/')
+    .filter(Boolean);
+}
+
+function isDynamicSegment(seg: string): boolean {
+  return /^\[.*\]$/.test(seg) || seg.startsWith(':') || /^\{.*\}$/.test(seg) || /^\$\{.*\}$/.test(seg);
+}
+
+/** True when a concrete (or templated) request path from a test addresses the endpoint route. */
+function requestPathMatchesEndpoint(requestPath: string, endpointPath: string): boolean {
+  const req = splitPathSegments(requestPath);
+  const ep = splitPathSegments(endpointPath);
+  for (let i = 0; i < ep.length; i += 1) {
+    const e = ep[i]!;
+    if (/^\[\.\.\..*\]$/.test(e) || /^\[\[\.\.\..*\]\]$/.test(e)) return req.length >= i; // catch-all
+    const r = req[i];
+    if (r === undefined) return false;
+    if (isDynamicSegment(e) || isDynamicSegment(r)) continue;
+    if (r !== e) return false;
+  }
+  return req.length === ep.length;
+}
+
+/**
+ * Fail closed for write methods: POST/PUT/PATCH/DELETE count as covered only when a test file
+ * carries explicit method evidence for that method on a path matching the route. Path-only and
+ * filename evidence covers GET/HEAD (and unknown-method) endpoints only.
+ */
+function findWriteMethodEvidence(
+  endpoint: DiscoveredEndpoint,
+  testFiles: RepoAnalysis['testFiles']
+): string | undefined {
+  for (const tf of testFiles) {
+    for (const ev of tf.methodEvidence ?? []) {
+      if (ev.method === endpoint.method && requestPathMatchesEndpoint(ev.path, endpoint.path)) {
+        return tf.file;
+      }
+    }
+  }
+  return undefined;
+}
+
 function classifySeverity(method: DiscoveredEndpoint['method']): ApiEndpointCoverage['severity'] {
   if (method === 'POST' || method === 'PUT' || method === 'DELETE') return 'high';
   if (method === 'PATCH') return 'high';
@@ -263,7 +313,9 @@ export function computeApiCoverage(
 
   for (const ep of endpoints) {
     const severity = classifySeverity(ep.method);
-    const coveringTestFile = findCoveringTestFile(ep, coverageIndex, repo.testFiles);
+    const coveringTestFile = WRITE_METHODS.has(ep.method)
+      ? findWriteMethodEvidence(ep, repo.testFiles)
+      : findCoveringTestFile(ep, coverageIndex, repo.testFiles);
 
     const covered = coveringTestFile !== undefined;
     if (covered) {
