@@ -1,0 +1,3 @@
+# Fake credential values in test fixtures, in commits made before they were split into parts (#199).
+61565e8bf664c47edf954548af1c6aaa74034e8b:packages/core/src/__tests__/login-firewall-followups.test.ts:generic-api-key:255
+ab5f69dcb8673107d576911dda28caf6153fc872:packages/core/src/tools/manifest/__tests__/product-manifest.test.ts:generic-api-key:167
