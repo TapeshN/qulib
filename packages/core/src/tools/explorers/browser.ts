@@ -91,6 +91,9 @@ export const DEFAULT_CHROMIUM_SECURITY_ARGS = [
   '--webrtc-ip-handling-policy=disable_non_proxied_udp',
   '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
   '--disable-features=WebRtcHideLocalIpsWithMdns',
+  // No QUIC: WebTransport and HTTP/3 ride QUIC, which context.route cannot intercept (workers
+  // included, where an init script does not reach).
+  '--disable-quic',
 ] as const;
 
 /**

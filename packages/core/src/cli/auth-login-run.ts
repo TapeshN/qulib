@@ -76,7 +76,7 @@ export async function runAutomatedAuthLogin(params: {
   });
   const context = await browser.newContext({ serviceWorkers: 'block' });
   await context.addInitScript(`(() => {
-    for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection', 'RTCDataChannel']) {
+    for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection', 'RTCDataChannel', 'WebTransport', 'WebTransportError']) {
       try { Object.defineProperty(globalThis, name, { value: undefined, writable: false, configurable: false }); } catch {}
     }
   })();`);

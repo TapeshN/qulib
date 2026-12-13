@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { createAuthenticatedContext } from '../tools/auth/apply.js';
-import { launchBrowser } from '../tools/explorers/browser.js';
+import { DEFAULT_CHROMIUM_SECURITY_ARGS, launchBrowser } from '../tools/explorers/browser.js';
 import type { FormLoginAuthConfig } from '../schemas/config.schema.js';
 import { LOGIN_FORM, credentialLeaks, html, startRecordingServer } from './login-origin-test-helpers.js';
 
@@ -269,5 +269,58 @@ describe('Review follow-up 4 — a raw navigation error is sanitised before it i
         }
       );
     });
+  });
+});
+
+describe('Re-review LOW 1 — WebTransport is unavailable in the login context', () => {
+  it('the login page and later pages of the authenticated context see typeof WebTransport === "undefined"', async () => {
+    const app = await startRecordingServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/session') {
+        res.writeHead(302, { location: '/home' });
+        res.end();
+        return;
+      }
+      if (req.url?.startsWith('/home') || req.url?.startsWith('/probe')) {
+        html(res, '<h1 id="home">Home</h1><span id="wt"></span><script>document.getElementById("wt").textContent = typeof WebTransport;</script>');
+        return;
+      }
+      html(
+        res,
+        '<form method="post" action="/session">' +
+          '<input id="email" type="email" name="email" />' +
+          '<input id="password" type="password" name="password" />' +
+          '<input type="hidden" id="wt" name="wt" />' +
+          '<button type="submit">Sign in</button></form>' +
+          '<script>document.getElementById("wt").value = typeof WebTransport;</script>'
+      );
+    });
+    try {
+      await withBrowser(async (browser) => {
+        const ctx = await createAuthenticatedContext(
+          browser,
+          formLogin(`${app.url}/login`, { successIndicator: { urlContains: '/home' } }),
+          8_000,
+          app.url,
+          { allowPrivateTargets: true }
+        );
+        try {
+          const probe = await ctx.newPage();
+          await probe.goto(`${app.url}/probe`, { waitUntil: 'domcontentloaded' });
+          assert.equal(await probe.locator('#wt').textContent(), 'undefined');
+          assert.equal(await probe.evaluate('typeof WebTransport'), 'undefined');
+        } finally {
+          await ctx.close();
+        }
+      });
+      const post = app.requests.find((r) => r.method === 'POST' && r.url === '/session');
+      assert.ok(post, 'the login POST must have been sent');
+      assert.match(post!.body, /(?:^|&)wt=undefined(?:&|$)/, `login page saw WebTransport: ${post!.body.replace(/password=[^&]*/, 'password=***')}`);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('browsers qulib launches run without QUIC, so WebTransport cannot connect from workers either', () => {
+    assert.ok(DEFAULT_CHROMIUM_SECURITY_ARGS.includes('--disable-quic'));
   });
 });

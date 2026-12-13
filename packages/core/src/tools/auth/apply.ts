@@ -39,8 +39,17 @@ export {
 
 export const MAX_LOGIN_POST_REQUESTS = 5;
 
-const DISABLE_WEBRTC_INIT_SCRIPT = `(() => {
-  const blocked = ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection', 'RTCDataChannel'];
+// WebRTC and WebTransport open UDP/QUIC channels that bypass context.route, so the login firewall
+// could not see or block them; remove both from every page of the login context.
+const DISABLE_UNROUTED_TRANSPORTS_INIT_SCRIPT = `(() => {
+  const blocked = [
+    'RTCPeerConnection',
+    'webkitRTCPeerConnection',
+    'mozRTCPeerConnection',
+    'RTCDataChannel',
+    'WebTransport',
+    'WebTransportError',
+  ];
   for (const name of blocked) {
     try {
       Object.defineProperty(globalThis, name, {
@@ -271,7 +280,7 @@ async function createAuthenticatedContextInternal(
   const nextSelector = auth.selectors?.next?.trim() || submitSelector;
 
   const context = await browser.newContext({ serviceWorkers: 'block' });
-  await context.addInitScript(DISABLE_WEBRTC_INIT_SCRIPT);
+  await context.addInitScript(DISABLE_UNROUTED_TRANSPORTS_INIT_SCRIPT);
   let abortedCrossOriginEgress: string | null = null;
   let abortedUnsafeGetCredential = false;
   let credentialLockdownActive = false;
