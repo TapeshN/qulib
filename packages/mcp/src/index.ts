@@ -823,6 +823,9 @@ mcpServer.registerTool(
   }
 );
 
+/** Recipe ids are de-duplicated before expansion; this only bounds the request payload. */
+const MAX_SCAFFOLD_RECIPE_IDS = 32;
+
 const ScaffoldTestsInputSchema = z.object({
   url: CredentialFreeHttpUrlSchema.describe('HTTP(S) URL of the deployed web app to scaffold tests for'),
   framework: z
@@ -838,6 +841,7 @@ const ScaffoldTestsInputSchema = z.object({
     .describe('Max pages to crawl when running analyze_app internally. Default: 10'),
   recipes: z
     .array(RecipeIdSchema)
+    .max(MAX_SCAFFOLD_RECIPE_IDS)
     .optional()
     .describe(
       'Optional list of reusable test-pattern recipes to append to the scaffold. ' +
