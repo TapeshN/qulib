@@ -15,6 +15,7 @@ import { scanRepo } from '../tools/repo/scan.js';
 import { existsSync } from 'node:fs';
 import { createDefaultProductManifest } from '../schemas/product-manifest.schema.js';
 import { runSuiteCompile } from '../cli/suite-run.js';
+import { compileExecutableSpecBundle } from '../tools/suite-router/compile-executable.js';
 
 const tempDirs: string[] = [];
 async function tempDir(prefix: string): Promise<string> {
@@ -182,7 +183,7 @@ const UPLOAD_FEATURE = [
   '',
   '  @p0 @smoke @regression @ac-DOC-001',
   '  Scenario: Member uploads a document',
-  '    When the member uploads fixture "scan-page.png"',
+  '    When the member selects file "scan-page.png" to upload',
   '    Then the document list shows the uploaded document',
   '',
 ].join('\n');
@@ -226,5 +227,37 @@ describe('A planted suite output symlink can create a directory outside the chos
     const outDir = join(work, '.qulib', 'compiled');
     await runSuiteCompile({ suite: inputs.suite, manifest: inputs.manifest, outDir, cwd: work }, () => {});
     assert.ok(existsSync(join(outDir, 'cypress')));
+  });
+});
+
+describe('A feature upload step can expose local files outside Cypress fixtures', () => {
+  /** Runs the generated upload step body against a stub page object; returns the selected path. */
+  function runGeneratedUploadStep(param0: string): string {
+    const bundle = compileExecutableSpecBundle({
+      manifest: cypressManifest(),
+      features: [{ path: 'FE/documents/upload.feature', content: UPLOAD_FEATURE }],
+      targetRunner: 'cypress-cucumber',
+    });
+    const steps = bundle.files.find((f) => f.kind === 'step_definitions' && f.content.includes('uploadFixture('));
+    assert.ok(steps, 'expected a step definition file with an upload step');
+    const match = /\((param0): string\) => \{\n([\s\S]*?)\n\}\);/.exec(steps.content);
+    assert.ok(match, 'expected the upload step callback');
+    const body = match[2]!;
+    const pageVar = /\b(\w+)\.uploadFixture\(/.exec(body)![1]!;
+    let selected = '';
+    const stubPage = { uploadFixture: (p: string) => (selected = p) };
+    new Function('param0', pageVar, body)(param0, stubPage);
+    return selected;
+  }
+
+  it('a traversal or absolute filename in a quoted upload step is refused', () => {
+    for (const evil of ['../../.env', '../secrets.txt', '/etc/passwd', 'ok/../../x', '..', '.ssh/id_rsa']) {
+      assert.throws(() => runGeneratedUploadStep(evil), /Refusing upload fixture outside cypress\/fixtures/, evil);
+    }
+  });
+
+  it('an approved fixture name still generates a working upload step', () => {
+    assert.equal(runGeneratedUploadStep('scan-page.png'), 'cypress/fixtures/scan-page.png');
+    assert.equal(runGeneratedUploadStep('docs/brief_v2.pdf'), 'cypress/fixtures/docs/brief_v2.pdf');
   });
 });
