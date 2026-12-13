@@ -132,6 +132,49 @@ async function summarizeUrl(url: string): Promise<string> {
   return JSON.stringify(trimmed);
 }
 
+export interface SpecGateDecision {
+  status: 'PASS' | 'FAIL' | 'UNKNOWN' | 'ADVISORY-SKIP';
+  line: string;
+  exitCode: 0 | 1 | 2;
+}
+
+/**
+ * Decide the `--fail-on-violation` gate. Fail closed: PASS requires verdict 'conforms' AND
+ * every requirement graded 'yes' with nothing unmet — the gate re-checks the invariant
+ * instead of trusting the aggregate label alone.
+ */
+export function decideSpecGate(
+  result: SpecConformanceResult,
+  allowInsufficientEvidence: boolean
+): SpecGateDecision {
+  if (result.verdict === 'violates' || result.verdict === 'partial') {
+    const reason = `verdict '${result.verdict}' — ${result.unmet.length} unmet requirement(s): ${result.unmet.join(', ')}`;
+    return { status: 'FAIL', line: `GATE: FAIL — ${reason}`, exitCode: 1 };
+  }
+  const allYes =
+    result.requirements.length > 0 && result.requirements.every((r) => r.conforms === 'yes');
+  if (result.verdict === 'conforms' && allYes && result.unmet.length === 0) {
+    return { status: 'PASS', line: `GATE: PASS — verdict '${result.verdict}'`, exitCode: 0 };
+  }
+  if (result.verdict === 'conforms') {
+    // Label says conforms but the per-requirement invariant does not hold.
+    const reason = `verdict 'conforms' but ${result.unmet.length} requirement(s) are unverified or unmet: ${result.unmet.join(', ')}`;
+    return { status: 'FAIL', line: `GATE: FAIL — ${reason}`, exitCode: 1 };
+  }
+  if (allowInsufficientEvidence) {
+    return {
+      status: 'ADVISORY-SKIP',
+      line: `GATE: ADVISORY-SKIP — verdict 'insufficient-evidence' (explicitly allowed via --allow-insufficient-evidence)`,
+      exitCode: 0,
+    };
+  }
+  return {
+    status: 'UNKNOWN',
+    line: `GATE: UNKNOWN — verdict 'insufficient-evidence' (cannot pass gate without corroborated conformance evidence)`,
+    exitCode: 2,
+  };
+}
+
 /** Render a human-readable report from a SpecConformanceResult. */
 function formatValidateReport(result: SpecConformanceResult, specRef: string): string {
   const lines: string[] = [];
@@ -269,24 +312,9 @@ export function registerSpecValidateCommand(program: Command): void {
             }
           };
 
-          if (result.verdict === 'violates' || result.verdict === 'partial') {
-            const reason = `verdict '${result.verdict}' — ${result.unmet.length} unmet requirement(s): ${result.unmet.join(', ')}`;
-            emitGateLine(`GATE: FAIL — ${reason}`);
-            process.exitCode = 1;
-          } else if (result.verdict === 'insufficient-evidence') {
-            if (options.allowInsufficientEvidence) {
-              emitGateLine(
-                `GATE: ADVISORY-SKIP — verdict 'insufficient-evidence' (explicitly allowed via --allow-insufficient-evidence)`
-              );
-            } else {
-              emitGateLine(
-                `GATE: UNKNOWN — verdict 'insufficient-evidence' (cannot pass gate without corroborated conformance evidence)`
-              );
-              process.exitCode = 2;
-            }
-          } else {
-            emitGateLine(`GATE: PASS — verdict '${result.verdict}'`);
-          }
+          const decision = decideSpecGate(result, options.allowInsufficientEvidence);
+          emitGateLine(decision.line);
+          if (decision.exitCode !== 0) process.exitCode = decision.exitCode;
         }
       }
     );

@@ -176,3 +176,42 @@ test('qulib validate with missing spec file exits non-zero', async () => {
     `Expected file-not-found error. Got: ${combined}`
   );
 });
+
+// ---------------------------------------------------------------------------
+// Gate invariant — PASS only when every requirement is a verified yes
+// ---------------------------------------------------------------------------
+
+test('decideSpecGate: a conforms label with an unknown requirement does not PASS', async () => {
+  const { decideSpecGate } = await import('../spec-validate-run.js');
+  const decision = decideSpecGate(
+    {
+      schemaVersion: 1,
+      verdict: 'conforms',
+      conformanceRate: 1,
+      unmet: ['req-2'],
+      requirements: [
+        { id: 'req-1', text: 'a', conforms: 'yes', confidence: 0.9, rationale: 'ok', scoringPath: 'llm-judge' },
+        { id: 'req-2', text: 'b', conforms: 'unknown', confidence: 0, rationale: 'n/a', scoringPath: 'llm-judge' },
+      ],
+    },
+    true
+  );
+  assert.notEqual(decision.status, 'PASS');
+  assert.notEqual(decision.exitCode, 0);
+});
+
+test('decideSpecGate: all-yes conforms passes; insufficient-evidence is exit 2', async () => {
+  const { decideSpecGate } = await import('../spec-validate-run.js');
+  const yes = { id: 'req-1', text: 'a', conforms: 'yes' as const, confidence: 0.9, rationale: 'ok', scoringPath: 'llm-judge' as const };
+  assert.equal(
+    decideSpecGate({ schemaVersion: 1, verdict: 'conforms', conformanceRate: 1, unmet: [], requirements: [yes] }, false).exitCode,
+    0
+  );
+  assert.equal(
+    decideSpecGate(
+      { schemaVersion: 1, verdict: 'insufficient-evidence', conformanceRate: 1, unmet: ['req-2'], requirements: [yes] },
+      false
+    ).exitCode,
+    2
+  );
+});
