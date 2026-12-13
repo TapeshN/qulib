@@ -197,3 +197,33 @@ describe('Review follow-up 3e — allowedAuthOrigins cannot name an origin the h
     });
   }
 });
+
+describe('Re-review LOW 3 — the target origin is only approved when the credential handle binds it', () => {
+  for (const tool of ['qulib_analyze_app', 'qulib_discover_suite'] as const) {
+    it(`${tool}: a handle bound only to the IdP is refused with QULIB_POLICY_VIOLATION before any navigation`, async () => {
+      const appRef = { url: '' };
+      const idp = await startApprovedIdp(appRef);
+      const app = await startLocalServer(redirectingApp(() => `${idp.url}/signin`));
+      appRef.url = app.url;
+      try {
+        const auth = {
+          type: 'form-login' as const,
+          loginUrl: `${idp.url}/signin`,
+          credentialsHandle: 'bound-reviewer',
+          allowedAuthOrigins: [idp.url],
+        };
+        const res = await withMcpFormLoginHost({ handleOrigins: [idp.url], hostAuthOrigins: [idp.url] }, () =>
+          tool === 'qulib_analyze_app'
+            ? handleAnalyzeApp({ url: `${app.url}/workspace`, ...analyzeOptions, auth })
+            : handleDiscoverSuite({ url: `${app.url}/workspace`, auth, maxPages: 1, timeoutMs: 8_000 })
+        );
+        const parsed = parseTool(res);
+        assert.equal(parsed.error?.code, 'QULIB_POLICY_VIOLATION', res.content[0].text.slice(0, 400));
+        assert.equal(app.requests.length, 0, 'the unbound target origin must never be contacted');
+        assert.equal(idp.requests.length, 0, 'no login runs when the handle does not bind the target');
+      } finally {
+        await Promise.all([app.close(), idp.close()]);
+      }
+    });
+  }
+});

@@ -157,7 +157,7 @@ describe('Review follow-up 2 — intersectFormLoginAuthOrigins computes requeste
       handleBound: new Set([target]),
     });
     assert.equal(res.ok, false);
-    assert.match(!res.ok ? res.message : '', /not bound in the credential handle/);
+    assert.match(!res.ok ? res.message : '', /Credential handle origin mismatch: requested auth origin/);
   });
 
   it('refuses a cross-origin loginUrl the host does not approve', () => {
@@ -165,6 +165,30 @@ describe('Review follow-up 2 — intersectFormLoginAuthOrigins computes requeste
       targetOrigin: target,
       loginUrl: `${evil}/login`,
       hostAllowed: new Set([idp]),
+    });
+    assert.equal(res.ok, false);
+  });
+});
+
+describe('Re-review LOW 3 — intersectFormLoginAuthOrigins requires the handle to bind the target origin', () => {
+  it('refuses when the handle binds the IdP but not the target origin core always approves', () => {
+    const res = intersectFormLoginAuthOrigins({
+      targetOrigin: 'https://app.example.test',
+      loginUrl: 'https://idp.example.test/signin',
+      requested: ['https://idp.example.test'],
+      hostAllowed: new Set(['https://idp.example.test']),
+      handleBound: new Set(['https://idp.example.test']),
+    });
+    assert.equal(res.ok, false);
+    assert.match(!res.ok ? res.message : '', /origin mismatch: the target origin "https:\/\/app\.example\.test"/);
+  });
+
+  it('refuses when the handle binds the target but not a cross-origin login origin', () => {
+    const res = intersectFormLoginAuthOrigins({
+      targetOrigin: 'https://app.example.test',
+      loginUrl: 'https://idp.example.test/signin',
+      hostAllowed: new Set(['https://idp.example.test']),
+      handleBound: new Set(['https://app.example.test']),
     });
     assert.equal(res.ok, false);
   });

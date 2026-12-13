@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { resolveMcpCredentialsHandle } from '../security/credentials-handle.js';
 import { MAX_LOGIN_POST_REQUESTS, createAuthenticatedContext } from '../tools/auth/apply.js';
 import { DEFAULT_CHROMIUM_SECURITY_ARGS, launchBrowser } from '../tools/explorers/browser.js';
 import type { FormLoginAuthConfig } from '../schemas/config.schema.js';
@@ -425,6 +429,36 @@ describe('Re-review LOW 2 — 307/308 POST replays count against MAX_LOGIN_POST_
       assert.equal(idp.requests.filter((r) => r.method === 'POST').length, 1);
     } finally {
       await Promise.all([app.close(), idp.close()]);
+    }
+  });
+});
+
+describe('Re-review LOW 3 — resolveMcpCredentialsHandle refuses a handle that does not bind the target origin', () => {
+  it('rejects a handle bound only to the IdP when the target origin is expected', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qulib-handle-target-'));
+    try {
+      const file = join(dir, 'idp-only.json');
+      writeFileSync(
+        file,
+        JSON.stringify({ username: CREDS.username, password: CREDS.password, allowedOrigins: ['https://idp.example.test'] }),
+        'utf8'
+      );
+      chmodSync(file, 0o600);
+      await assert.rejects(
+        () =>
+          resolveMcpCredentialsHandle('idp-only', {
+            credentialsDir: dir,
+            expectedOrigins: ['https://app.example.test', 'https://idp.example.test'],
+          }),
+        /origin "https:\/\/app\.example\.test" is not in the handle's immutable allowedOrigins/
+      );
+      const ok = await resolveMcpCredentialsHandle('idp-only', {
+        credentialsDir: dir,
+        expectedOrigins: ['https://idp.example.test'],
+      });
+      assert.deepEqual(ok.allowedOrigins, ['https://idp.example.test']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

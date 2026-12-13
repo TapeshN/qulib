@@ -635,11 +635,11 @@ export async function handleAnalyzeApp(
       | { username: string; password: string; allowedOrigins: string[] }
       | undefined;
     if (input.auth?.type === 'form-login') {
-      const loginOrigin = assertHttpUrl(input.auth.loginUrl, 'auth.loginUrl').origin;
+      // Origin binding is decided by intersectFormLoginAuthOrigins below (target, login and
+      // requested origins must all be bound), so every refusal is one typed policy error.
       resolvedFormCredentials = await resolveMcpCredentialsHandle(input.auth.credentialsHandle, {
         credentialsDir: defaultMcpCredentialsRoot(),
         usernameOverride: input.auth.username,
-        expectedOrigins: [...new Set([targetOrigin, loginOrigin, ...(verifiedAuthOrigins ?? [])])],
       });
       const bound = intersectFormLoginAuthOrigins({
         targetOrigin,
@@ -2963,11 +2963,11 @@ export async function handleDiscoverSuite(
 
     let authConfig: AuthConfig | undefined;
     if (parsed.auth?.type === 'form-login') {
-      const loginOrigin = assertHttpUrl(parsed.auth.loginUrl, 'auth.loginUrl').origin;
+      // Origin binding is decided by intersectFormLoginAuthOrigins below (target, login and
+      // requested origins must all be bound), so every refusal is one typed policy error.
       const resolvedCreds = await resolveMcpCredentialsHandle(parsed.auth.credentialsHandle, {
         credentialsDir: defaultMcpCredentialsRoot(),
         usernameOverride: parsed.auth.username,
-        expectedOrigins: [...new Set([targetOrigin, loginOrigin, ...(verifiedAuthOrigins ?? [])])],
       });
       const bound = intersectFormLoginAuthOrigins({
         targetOrigin,
