@@ -201,6 +201,8 @@ const META_REFRESH: AppPage = ({ target }) =>
   `<meta http-equiv="refresh" content="0; url=${target}/signin"><p>Redirecting…</p>`;
 const JS_LOCATION: AppPage = ({ target }) =>
   `<p>Loading…</p><script>window.addEventListener('load', () => setTimeout(() => { window.location.href = '${target}/signin'; }, 150));</script>`;
+const CROSS_ORIGIN_ACTION: AppPage = ({ target }) => LOGIN_FORM(`${target}/finish`);
+const CROSS_ORIGIN_FORMACTION: AppPage = ({ target }) => LOGIN_FORM('/local', `formaction="${target}/finish"`);
 const TWO_STEP_THEN_REDIRECT: AppPage = ({ target }) => `
   <form id="step1" action="JavaScript:void(0);">
     <input id="email" type="email" name="email" />
@@ -227,6 +229,14 @@ describe('Review follow-up 3a — a redirect issued after the login page loaded'
   it('refuses a JS location change to an unapproved origin', () => expectRefusedWithoutLeak(JS_LOCATION));
   it('positive control: a meta-refresh to an approved IdP logs in', () => expectApprovedIdpLogsIn(META_REFRESH));
   it('positive control: a JS location change to an approved IdP logs in', () => expectApprovedIdpLogsIn(JS_LOCATION));
+});
+
+describe('Review follow-up 3b — a cross-origin form action or formaction', () => {
+  it('refuses a form action on an unapproved origin before any field is filled', () => expectRefusedWithoutLeak(CROSS_ORIGIN_ACTION));
+  it('refuses a submit-button formaction on an unapproved origin before any field is filled', () =>
+    expectRefusedWithoutLeak(CROSS_ORIGIN_FORMACTION));
+  it('positive control: a form action on an approved IdP logs in', () => expectApprovedIdpLogsIn(CROSS_ORIGIN_ACTION));
+  it('positive control: a formaction on an approved IdP logs in', () => expectApprovedIdpLogsIn(CROSS_ORIGIN_FORMACTION));
 });
 
 describe('Review follow-up 3c — a redirect after step 1 of a two-step login', () => {
