@@ -6,7 +6,7 @@
  * local/private workspace directories (e.g. `.qulib/` or `~/.qulib/`), never
  * committed to public repositories.
  */
-import { mkdir, realpath } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { Command } from 'commander';
 import type { AuthConfig } from '../schemas/config.schema.js';
@@ -384,7 +384,8 @@ export async function runSuiteDiscover(
     const outRoot = isAbsolute(options.outDir.trim())
       ? resolve(options.outDir.trim())
       : resolve(cwd, options.outDir.trim());
-    await mkdir(outRoot, { recursive: true, mode: 0o700 });
+    // No recursive mkdir here: safeWriteFileWithinRoot creates the root one lstat-checked
+    // component at a time, so a planted symlink in --out cannot create a directory elsewhere.
     for (const feat of result.refinedFeatures) {
       await safeWriteFileWithinRoot(outRoot, feat.path, feat.content, {
         mode: 0o600,
@@ -443,7 +444,8 @@ export async function runSuiteCompile(
     const outRoot = isAbsolute(options.outDir.trim())
       ? resolve(options.outDir.trim())
       : resolve(cwd, options.outDir.trim());
-    await mkdir(outRoot, { recursive: true, mode: 0o700 });
+    // No recursive mkdir here: safeWriteFileWithinRoot creates the root one lstat-checked
+    // component at a time, so a planted symlink in --out cannot create a directory elsewhere.
     for (const file of result.files) {
       await safeWriteFileWithinRoot(outRoot, file.relativePath, file.content, {
         mode: 0o600,

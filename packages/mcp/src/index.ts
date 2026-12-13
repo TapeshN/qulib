@@ -299,16 +299,21 @@ const ScoreAutomationInputSchema = z.object({
     .describe('When true, includes all dimension detail. Default false returns top recommendations only.'),
 });
 
-function assertWithinConfiguredMcpRoots(absPath: string, label: string): void {
-  const allowedRoots = parseAllowedFilesystemRootsEnv();
-  if (!allowedRoots || allowedRoots.length === 0) return;
-
+/**
+ * Checks `absPath` against `QULIB_MCP_ALLOWED_ROOTS` (when configured) and returns the canonical
+ * target that was checked, so callers can operate on exactly that path rather than on a
+ * caller-supplied alias that could be re-pointed after the check.
+ */
+function assertWithinConfiguredMcpRoots(absPath: string, label: string): string {
   let canonicalTarget: string;
   try {
     canonicalTarget = realpathSync(absPath);
   } catch {
     canonicalTarget = resolve(absPath);
   }
+
+  const allowedRoots = parseAllowedFilesystemRootsEnv();
+  if (!allowedRoots || allowedRoots.length === 0) return canonicalTarget;
 
   for (const root of allowedRoots) {
     if (resolve(root) === '/') {
@@ -324,11 +329,23 @@ function assertWithinConfiguredMcpRoots(absPath: string, label: string): void {
       throw new Error('QULIB_MCP_ALLOWED_ROOTS must not resolve to filesystem root "/"');
     }
     if (canonicalTarget === canonicalRoot || canonicalTarget.startsWith(canonicalRoot + sep)) {
-      return;
+      return canonicalTarget;
     }
   }
   throw new Error(`${label} must reside within configured QULIB_MCP_ALLOWED_ROOTS`);
 }
+
+/**
+ * Test-only seam: runs right after a repoPath is validated, so a test can swap the path at
+ * exactly the check/use boundary.
+ */
+export const __testHooks: { afterRepoPathValidated?: (canonicalRepoPath: string) => void } = {};
+
+/**
+ * Scan options for a repository path returned by `validateAbsoluteRepoPath`: the scan is pinned
+ * to that canonical directory and refuses to run if it was swapped for a symlink afterwards.
+ */
+const PINNED_REPO_SCAN = { requireCanonicalRoot: true } as const;
 
 function validateAbsoluteRepoPath(repoPath: string): string {
   const norm = normalize(repoPath.trim());
@@ -339,8 +356,10 @@ function validateAbsoluteRepoPath(repoPath: string): string {
     throw new Error('repoPath must be an absolute path on the MCP host');
   }
   const abs = resolve(norm);
-  assertWithinConfiguredMcpRoots(abs, 'repoPath');
-  return abs;
+  // Return the canonical directory that passed the root check, never the caller's alias.
+  const canonical = assertWithinConfiguredMcpRoots(abs, 'repoPath');
+  __testHooks.afterRepoPathValidated?.(canonical);
+  return canonical;
 }
 
 function willInvokeLlm(opts: {
@@ -792,7 +811,7 @@ mcpServer.registerTool(
       // host-level concern.
       const abs = validateAbsoluteRepoPath(repoPath);
       log.info(`qulib_score_automation repoPath=${abs}`);
-      const repo = await scanRepo(abs);
+      const repo = await scanRepo(abs, PINNED_REPO_SCAN);
       const maturity = repo.automationMaturity ?? computeAutomationMaturity(repo);
       const payload =
         includeFullDimensions === true
@@ -1005,6 +1024,68 @@ const ScoreApiInputSchema = z.object({
     .describe('When true, includes per-endpoint coverage detail in the response. Default false.'),
 });
 
+export async function handleScoreApi({
+  repoPath,
+  enableTier3,
+  includeEndpointDetail,
+}: z.infer<typeof ScoreApiInputSchema>): Promise<{ content: [{ type: 'text'; text: string }] }> {
+  try {
+    const abs = validateAbsoluteRepoPath(repoPath);
+    log.info(`qulib_score_api repoPath=${abs} enableTier3=${enableTier3 ?? false}`);
+
+    const repo = await scanRepo(abs, PINNED_REPO_SCAN);
+    const apiSurfaceResult = await discoverApiSurfaceWithRepo(abs, repo, {
+      enableTier3: enableTier3 ?? false,
+      budgets: PINNED_REPO_SCAN,
+    });
+
+    const coverageResult = computeApiCoverage(repo, apiSurfaceResult);
+
+    const payload: Record<string, unknown> = {
+      repoPath: abs,
+      computedAt: new Date().toISOString(),
+      endpointsDiscovered: apiSurfaceResult.endpoints.length,
+      openApiSpecsFound: apiSurfaceResult.openApiSpecsFound,
+      tier3Enabled: apiSurfaceResult.tier3Enabled,
+      dimension: coverageResult.dimension,
+      untestedHighSeverityCount: coverageResult.untestedHighSeverityCount,
+      untestedMediumSeverityCount: coverageResult.untestedMediumSeverityCount,
+      ...(apiSurfaceResult.truncated || repo.truncated
+        ? {
+            truncated: true,
+            omittedCount: (apiSurfaceResult.omittedCount ?? 0) + (repo.omittedCount ?? 0),
+          }
+        : {}),
+      ...(apiSurfaceResult.scanWarnings || repo.scanWarnings
+        ? {
+            scanWarnings: [
+              ...new Set([...(apiSurfaceResult.scanWarnings ?? []), ...(repo.scanWarnings ?? [])]),
+            ],
+          }
+        : {}),
+    };
+
+    if (includeEndpointDetail === true) {
+      payload['endpointCoverage'] = coverageResult.endpointCoverage;
+    }
+
+    log.info(
+      `qulib_score_api done endpoints=${apiSurfaceResult.endpoints.length} score=${coverageResult.dimension.score} applicability=${coverageResult.dimension.applicability ?? 'applicable'}`
+    );
+
+    return {
+      content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('repoPath must')) {
+      return toolError('QULIB_INPUT_INVALID', msg, undefined);
+    }
+    log.error(`qulib_score_api failed: ${msg}`);
+    return toolError('QULIB_API_SCORE_FAILED', msg, safeErrorDetail(err));
+  }
+}
+
 mcpServer.registerTool(
   'qulib_score_api',
   {
@@ -1012,62 +1093,7 @@ mcpServer.registerTool(
       'Discover API endpoints in a repository and score their test coverage. Returns an api-test-coverage dimension score (0–100) with per-endpoint contextual evidence — which endpoints are covered by tests and which are not. Discovery is evidence-only: Tier1=OpenAPI/Swagger specs, Tier2=framework routes (Next.js App-Router route.ts exports, Pages API routes, Express, Fastify, Hono, NestJS decorators), Tier3=heuristic opt-in (tRPC). Never fabricates endpoints. Returns "not_applicable" when no API endpoints are found.',
     inputSchema: ScoreApiInputSchema,
   },
-  async ({ repoPath, enableTier3, includeEndpointDetail }) => {
-    try {
-      const abs = validateAbsoluteRepoPath(repoPath);
-      log.info(`qulib_score_api repoPath=${abs} enableTier3=${enableTier3 ?? false}`);
-
-      const repo = await scanRepo(abs);
-      const apiSurfaceResult = await discoverApiSurfaceWithRepo(abs, repo, {
-        enableTier3: enableTier3 ?? false,
-      });
-
-      const coverageResult = computeApiCoverage(repo, apiSurfaceResult);
-
-      const payload: Record<string, unknown> = {
-        repoPath: abs,
-        computedAt: new Date().toISOString(),
-        endpointsDiscovered: apiSurfaceResult.endpoints.length,
-        openApiSpecsFound: apiSurfaceResult.openApiSpecsFound,
-        tier3Enabled: apiSurfaceResult.tier3Enabled,
-        dimension: coverageResult.dimension,
-        untestedHighSeverityCount: coverageResult.untestedHighSeverityCount,
-        untestedMediumSeverityCount: coverageResult.untestedMediumSeverityCount,
-        ...(apiSurfaceResult.truncated || repo.truncated
-          ? {
-              truncated: true,
-              omittedCount: (apiSurfaceResult.omittedCount ?? 0) + (repo.omittedCount ?? 0),
-            }
-          : {}),
-        ...(apiSurfaceResult.scanWarnings || repo.scanWarnings
-          ? {
-              scanWarnings: [
-                ...new Set([...(apiSurfaceResult.scanWarnings ?? []), ...(repo.scanWarnings ?? [])]),
-              ],
-            }
-          : {}),
-      };
-
-      if (includeEndpointDetail === true) {
-        payload['endpointCoverage'] = coverageResult.endpointCoverage;
-      }
-
-      log.info(
-        `qulib_score_api done endpoints=${apiSurfaceResult.endpoints.length} score=${coverageResult.dimension.score} applicability=${coverageResult.dimension.applicability ?? 'applicable'}`
-      );
-
-      return {
-        content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('repoPath must')) {
-        return toolError('QULIB_INPUT_INVALID', msg, undefined);
-      }
-      log.error(`qulib_score_api failed: ${msg}`);
-      return toolError('QULIB_API_SCORE_FAILED', msg, safeErrorDetail(err));
-    }
-  }
+  handleScoreApi
 );
 
 // ---------------------------------------------------------------------------
@@ -1177,15 +1203,19 @@ mcpServer.registerTool(
       if (repoPath) {
         const abs = validateAbsoluteRepoPath(repoPath);
         log.info(`qulib_score_confidence: running qulib_score_automation + qulib_score_api repoPath=${abs}`);
-        const repo = await scanRepo(abs);
+        const repo = await scanRepo(abs, PINNED_REPO_SCAN);
         maturityResult = repo.automationMaturity ?? computeAutomationMaturity(repo);
-        const apiSurface = await discoverApiSurfaceWithRepo(abs, repo, { enableTier3: false });
+        const apiSurface = await discoverApiSurfaceWithRepo(abs, repo, {
+          enableTier3: false,
+          budgets: PINNED_REPO_SCAN,
+        });
         apiCoverageResult = computeApiCoverage(repo, apiSurface);
         if (diffRef) {
           blastRadiusResult = await computeBlastRadius(abs, {
             diffRef,
             repoAnalysis: repo,
             apiSurface,
+            budgets: PINNED_REPO_SCAN,
           });
         }
       }
@@ -1539,7 +1569,7 @@ mcpServer.registerTool(
       const abs = validateAbsoluteRepoPath(repoPath);
       const ref = diffRef ?? 'HEAD';
       log.info(`qulib_map_blast_radius repoPath=${abs} diffRef=${ref}`);
-      const blastRadius = await computeBlastRadius(abs, { diffRef: ref });
+      const blastRadius = await computeBlastRadius(abs, { diffRef: ref, budgets: PINNED_REPO_SCAN });
       return {
         content: [{ type: 'text', text: JSON.stringify(blastRadius, null, 2) }],
       };
@@ -2291,8 +2321,11 @@ export async function handleArchitectSuiteTopology(
     let apiSurface;
     if (parsed.repoPath) {
       const absRepo = validateAbsoluteRepoPath(parsed.repoPath);
-      repoScan = await scanRepo(absRepo);
-      apiSurface = await discoverApiSurfaceWithRepo(absRepo, repoScan, { enableTier3: false });
+      repoScan = await scanRepo(absRepo, PINNED_REPO_SCAN);
+      apiSurface = await discoverApiSurfaceWithRepo(absRepo, repoScan, {
+        enableTier3: false,
+        budgets: PINNED_REPO_SCAN,
+      });
     }
     const crawledArchetypes = parsed.crawledSnapshots
       ? detectUiArchetypesAndPitfalls(parsed.crawledSnapshots).detected
@@ -2462,8 +2495,11 @@ export async function handleBenchmarkAndRefineSuite(
     let apiSurface;
     if (parsed.repoPath) {
       const absRepo = validateAbsoluteRepoPath(parsed.repoPath);
-      repoScan = await scanRepo(absRepo);
-      apiSurface = await discoverApiSurfaceWithRepo(absRepo, repoScan, { enableTier3: false });
+      repoScan = await scanRepo(absRepo, PINNED_REPO_SCAN);
+      apiSurface = await discoverApiSurfaceWithRepo(absRepo, repoScan, {
+        enableTier3: false,
+        budgets: PINNED_REPO_SCAN,
+      });
     }
     const result = benchmarkAndRefineSuite({
       existingFeatures: parsed.existingFeatures,
@@ -3058,8 +3094,11 @@ export async function handleDiscoverSuite(
     let effectiveManifest = parsed.manifest;
     if (parsed.repoPath) {
       const absRepo = validateAbsoluteRepoPath(parsed.repoPath);
-      repoScan = await scanRepo(absRepo);
-      apiSurface = await discoverApiSurfaceWithRepo(absRepo, repoScan, { enableTier3: false });
+      repoScan = await scanRepo(absRepo, PINNED_REPO_SCAN);
+      apiSurface = await discoverApiSurfaceWithRepo(absRepo, repoScan, {
+        enableTier3: false,
+        budgets: PINNED_REPO_SCAN,
+      });
       if (!effectiveManifest) {
         effectiveManifest = await inferProductManifestFromRepo({ repoPath: absRepo });
       }

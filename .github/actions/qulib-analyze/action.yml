@@ -121,10 +121,23 @@ runs:
     - name: Evaluate gate
       id: gate
       shell: bash
+      # Inputs reach the script only through the environment: an expression inside `run:` is
+      # pasted into the Bash source before it runs, so `$(...)` in an input would execute.
+      env:
+        QULIB_OUTPUT_PATH: ${{ inputs.output-path }}
+        QULIB_FAIL_ON: ${{ inputs.fail-on }}
       run: |
-        node "${{ github.action_path }}/gate.mjs" \
-          "${{ inputs.output-path }}" \
-          "${{ inputs.fail-on }}"
+        set -euo pipefail
+        fail_on="$(printf '%s' "$QULIB_FAIL_ON" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+        fail_on="${fail_on:-fail}"
+        case "$fail_on" in
+          fail|warn|never) ;;
+          *)
+            echo "::error::invalid fail-on input; expected one of: fail, warn, never" >&2
+            exit 2
+            ;;
+        esac
+        node "$GITHUB_ACTION_PATH/gate.mjs" "$QULIB_OUTPUT_PATH" "$fail_on"
 
     - name: Upload agent-summary artifact
       if: ${{ always() }}
