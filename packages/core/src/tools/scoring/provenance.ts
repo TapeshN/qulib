@@ -97,9 +97,10 @@ function resolvePolicy(p: ProvenancePolicy | undefined): ProvenancePolicy {
 
 /**
  * Untrusted callers (e.g. an MCP client) may only make the provenance ship gate STRICTER.
- * A `wsrShipThreshold` below the host default is clamped up to the default and reported in
- * `warnings` — the same fail-closed pattern as the implicit-config gate policy. Other policy
- * fields pass through schema validation unchanged.
+ * A `wsrShipThreshold` below the host default, or a `staleAfterSeconds` /
+ * `freshThresholdSeconds` longer than the host default, is clamped to the default and
+ * reported in `warnings` — the same fail-closed pattern as the implicit-config gate policy.
+ * The fresh window is also capped at the stale window.
  */
 export function restrictCallerProvenancePolicy(
   callerPolicy: Partial<ProvenancePolicy> | undefined
@@ -114,6 +115,21 @@ export function restrictCallerProvenancePolicy(
         `${hostDefault.wsrShipThreshold} was used.`
     );
     policy.wsrShipThreshold = hostDefault.wsrShipThreshold;
+  }
+  // Freshness windows: a LONGER window counts older evidence as fresh (looser), so only
+  // shorter-than-default windows are honoured.
+  for (const field of ['staleAfterSeconds', 'freshThresholdSeconds'] as const) {
+    if (policy[field] > hostDefault[field]) {
+      warnings.push(
+        `Caller ${field} ${policy[field]} is longer than the host default ${hostDefault[field]}; ` +
+          `callers may only shorten freshness windows, so ${hostDefault[field]} was used.`
+      );
+      policy[field] = hostDefault[field];
+    }
+  }
+  // The fresh window can never outlast the stale window (a shorter stale window tightens it).
+  if (policy.freshThresholdSeconds > policy.staleAfterSeconds) {
+    policy.freshThresholdSeconds = policy.staleAfterSeconds;
   }
   return { policy, warnings };
 }

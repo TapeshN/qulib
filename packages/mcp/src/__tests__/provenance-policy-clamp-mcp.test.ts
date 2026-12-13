@@ -73,3 +73,34 @@ test('a stricter caller threshold is honoured with no warning', async () => {
   );
   assert.equal(out.policyWarnings, undefined);
 });
+
+test('widened freshness windows cannot make stale receipted evidence ship', async () => {
+  const DAY = 24 * 60 * 60;
+  const subject = { kind: 'release' as const, ref: 'v1.0.0' };
+  const threeDaysAgo = new Date(Date.now() - 3 * DAY * 1000).toISOString();
+  const witnessed = attachEvidenceReceipt(
+    {
+      source: 'live-app-quality',
+      score: 95,
+      weight: 1,
+      applicability: 'applicable',
+      blocking: false,
+      evidence: ['crawl ok'],
+      recommendations: [],
+      collectedAt: threeDaysAgo,
+      collector: { tool: 'qulib.analyze', inputRef: 'run-old' },
+    } as EvidenceItem,
+    { ...subject, tenantId: 'default' }
+  );
+  const out = parse(
+    await handleScoreProvenance({
+      evidence: [witnessed],
+      subject,
+      policy: { staleAfterSeconds: 7 * DAY, freshThresholdSeconds: 6 * DAY },
+    })
+  );
+  const prov = out.provenance as { shipGate: string };
+  assert.equal(prov.shipGate, 'no-ship', '3-day-old evidence is stale under the 24h host default');
+  const warnings = out.policyWarnings as string[] | undefined;
+  assert.ok(Array.isArray(warnings) && warnings.length === 2, JSON.stringify(warnings));
+});
