@@ -26,6 +26,7 @@ import {
 import {
   assertApprovedAuthOrigin,
   assertHttpUrl,
+  redactSecretsInText,
   resolveApprovedAuthOrigins,
 } from '../../security/url-safety.js';
 import { launchBrowser } from '../explorers/browser.js';
@@ -467,7 +468,10 @@ async function createAuthenticatedContextInternal(
           'Refusing credential interaction: login redirected or attempted egress to'
         );
       }
-      throw err;
+      // Playwright's message quotes the full login URL; strip its query, fragment and token paths.
+      const safe = new Error(redactSecretsInText(err instanceof Error ? err.message : String(err)));
+      if (err instanceof Error) safe.name = err.name;
+      throw safe;
     }
     if (navRes?.headers()['x-qulib-pinned-redirect'] === '1' && !latestDocResponse) {
       await page

@@ -245,3 +245,29 @@ describe('Review follow-up 3c — a redirect after step 1 of a two-step login', 
   it('positive control: step 1 handing off to an approved IdP for the password logs in', () =>
     expectApprovedIdpLogsIn(TWO_STEP_THEN_REDIRECT, { extra: step1Endpoint }));
 });
+
+describe('Review follow-up 4 — a raw navigation error is sanitised before it is returned', () => {
+  it('strips the query string and credential path tokens of the login URL from a goto failure', async () => {
+    const closed = await startRecordingServer((_req, res) => html(res, 'gone'));
+    const port = closed.port;
+    await closed.close();
+    const queryToken = ['qs', 'Tok', 'en', 'Value', '7731'].join('');
+    const pathToken = '9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c';
+    const loginUrl = `http://127.0.0.1:${port}/reset/${pathToken}/login?session_token=${queryToken}`;
+
+    await withBrowser(async (browser) => {
+      await assert.rejects(
+        () => createAuthenticatedContext(browser, formLogin(loginUrl), 4_000, `http://127.0.0.1:${port}`, {
+          allowPrivateTargets: true,
+        }),
+        (err: Error) => {
+          assert.match(err.message, /ERR_|net::|Timeout/i, err.message);
+          assert.ok(!err.message.includes(queryToken), `query token leaked: ${err.message}`);
+          assert.ok(!err.message.includes(pathToken), `path token leaked: ${err.message}`);
+          assert.ok(err.message.includes(`127.0.0.1:${port}`), 'the host stays visible for diagnosis');
+          return true;
+        }
+      );
+    });
+  });
+});
