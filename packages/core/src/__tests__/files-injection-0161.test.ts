@@ -1,0 +1,123 @@
+/**
+ * 0.16.1 lane D (files and injection) regressions. Each block names the finding it pins.
+ * Race findings use the module test hooks to swap a path component at exactly the
+ * check/use boundary, so the outcome is deterministic.
+ */
+import { afterEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { __testHooks as boundedReadHooks, readBoundedRegularFile } from '../security/bounded-read.js';
+import { __testHooks as forkHooks, loadDecisionForks } from '../tools/scoring/score-decisions.js';
+
+const tempDirs: string[] = [];
+async function tempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  boundedReadHooks.beforeOpen = undefined;
+  forkHooks.afterValidate = undefined;
+  while (tempDirs.length > 0) {
+    await rm(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+const VALID_FORK_LINE = JSON.stringify({
+  fork_id: 'fork-outside',
+  fork_kind: 'gate_block_vs_pass',
+  options: ['block', 'pass'],
+  choice: 'block',
+  constraint: 'destructive_guard: refused a destructive command',
+  settleable: true,
+  source_event_id: 'evt-outside',
+  ts: '2026-12-13T00:00:00.000Z',
+});
+
+describe('An MCP report path reveals metadata before allowed-root validation', () => {
+  it('returns one generic error for every out-of-root path, whatever exists there', async () => {
+    const root = await tempDir('qulib-ld-root-');
+    const outside = await tempDir('qulib-ld-out-');
+    await writeFile(join(outside, 'small.json'), '{}');
+    await writeFile(join(outside, 'big.json'), 'x'.repeat(4096));
+    await mkdir(join(outside, 'a-directory'));
+    await symlink(join(outside, 'small.json'), join(outside, 'a-link'));
+
+    const messages = new Set<string>();
+    for (const name of ['missing.json', 'small.json', 'big.json', 'a-directory', 'a-link']) {
+      await assert.rejects(
+        readBoundedRegularFile(join(outside, name), {
+          allowedRoots: [root],
+          maxBytes: 1024,
+          label: 'report.json',
+        }),
+        (err: Error) => {
+          messages.add(err.message);
+          return true;
+        }
+      );
+    }
+    assert.deepEqual([...messages], [
+      'Security violation: report.json is outside configured allowed filesystem roots.',
+    ]);
+  });
+
+  it('still reports in-root metadata problems and reads in-root files', async () => {
+    const root = await tempDir('qulib-ld-root-');
+    await writeFile(join(root, 'ok.json'), '{"ok":true}');
+    assert.equal(
+      await readBoundedRegularFile(join(root, 'ok.json'), { allowedRoots: [root] }),
+      '{"ok":true}'
+    );
+    await assert.rejects(
+      readBoundedRegularFile(join(root, 'missing.json'), { allowedRoots: [root], label: 'report.json' }),
+      /report\.json does not exist/
+    );
+  });
+
+  it('refuses a file whose ancestor is swapped outside the root between check and open', async () => {
+    const root = await tempDir('qulib-ld-root-');
+    const outside = await tempDir('qulib-ld-out-');
+    await mkdir(join(root, 'sub'));
+    await writeFile(join(root, 'sub', 'report.json'), '{"inside":true}');
+    await mkdir(join(outside, 'sub'));
+    await writeFile(join(outside, 'sub', 'report.json'), '{"outside":true}');
+
+    boundedReadHooks.beforeOpen = async () => {
+      await rename(join(root, 'sub'), join(root, 'sub-orig'));
+      await symlink(join(outside, 'sub'), join(root, 'sub'));
+    };
+    await assert.rejects(
+      readBoundedRegularFile(join(root, 'sub', 'report.json'), { allowedRoots: [root] }),
+      /Security violation/
+    );
+  });
+});
+
+describe('A swapped fork directory can make MCP read outside its allowed root', () => {
+  it('rejects a fork file whose ancestor is swapped outside the root after validation', async () => {
+    const root = await tempDir('qulib-ld-forks-');
+    const outside = await tempDir('qulib-ld-forks-out-');
+    await mkdir(join(root, 'team'));
+    await writeFile(join(root, 'team', 'forks.jsonl'), `${VALID_FORK_LINE.replace('fork-outside', 'fork-inside')}\n`);
+    await mkdir(join(outside, 'team'));
+    await writeFile(join(outside, 'team', 'forks.jsonl'), `${VALID_FORK_LINE}\n`);
+
+    forkHooks.afterValidate = async () => {
+      await rename(join(root, 'team'), join(root, 'team-orig'));
+      await symlink(join(outside, 'team'), join(root, 'team'));
+    };
+    await assert.rejects(loadDecisionForks(join(root, 'team', 'forks.jsonl'), root), /Security violation/);
+  });
+
+  it('accepts a stable regular fork file inside the configured root', async () => {
+    const root = await tempDir('qulib-ld-forks-');
+    await writeFile(join(root, 'forks.jsonl'), `${VALID_FORK_LINE}\n`);
+    const forks = await loadDecisionForks(join(root, 'forks.jsonl'), root);
+    assert.equal(forks.length, 1);
+    assert.equal(forks[0]!.fork_id, 'fork-outside');
+  });
+});
