@@ -36,8 +36,13 @@ const MAX_SPEC_FILE_BYTES = 512 * 1024; // 512 KB
 const MAX_REPORT_FILE_BYTES = 4 * 1024 * 1024; // 4 MB — generous for any real analyze report
 const MAX_REQUIREMENTS = 100;
 
-/** Parse a spec file (text or markdown) into a list of requirements. */
-function parseSpecFileContent(content: string): SpecRequirement[] {
+/**
+ * Parse a spec file (text or markdown) into a list of requirements.
+ *
+ * Fail closed: a spec with more than MAX_REQUIREMENTS requirements is rejected. Silently
+ * keeping only the first 100 would let the gate pass without checking the tail.
+ */
+export function parseSpecFileContent(content: string): SpecRequirement[] {
   const lines = content
     .split(/\n/)
     .map((l) => {
@@ -48,8 +53,15 @@ function parseSpecFileContent(content: string): SpecRequirement[] {
     })
     .filter((l) => l.length > 0);
 
+  if (lines.length > MAX_REQUIREMENTS) {
+    throw new Error(
+      `--spec file has ${lines.length} requirements; at most ${MAX_REQUIREMENTS} are supported per run. ` +
+        'Split the spec into smaller files so every requirement is checked.'
+    );
+  }
+
   const requirements: SpecRequirement[] = [];
-  for (let i = 0; i < Math.min(lines.length, MAX_REQUIREMENTS); i++) {
+  for (let i = 0; i < lines.length; i++) {
     requirements.push({ id: `req-${i + 1}`, text: lines[i] });
   }
   return requirements;

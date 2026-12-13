@@ -215,3 +215,34 @@ test('decideSpecGate: all-yes conforms passes; insufficient-evidence is exit 2',
     2
   );
 });
+
+// ---------------------------------------------------------------------------
+// Fail closed — a spec over the requirement cap is rejected, never truncated
+// ---------------------------------------------------------------------------
+
+test('parseSpecFileContent: 101 requirements is rejected instead of silently checking the first 100', async () => {
+  const { parseSpecFileContent } = await import('../spec-validate-run.js');
+  const spec = Array.from({ length: 101 }, (_, i) => `- Requirement number ${i + 1}`).join('\n');
+  assert.throws(() => parseSpecFileContent(spec), /101 requirements.*100/);
+});
+
+test('parseSpecFileContent: exactly 100 requirements is accepted in full', async () => {
+  const { parseSpecFileContent } = await import('../spec-validate-run.js');
+  const spec = Array.from({ length: 100 }, (_, i) => `- Requirement number ${i + 1}`).join('\n');
+  const reqs = parseSpecFileContent(spec);
+  assert.equal(reqs.length, 100);
+  assert.equal(reqs[99]?.id, 'req-100');
+});
+
+test('qulib validate --fail-on-violation with a 101-requirement spec exits non-zero', async () => {
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'qulib-spec-cap-'));
+  const specPath = join(dir, 'big-spec.md');
+  writeFileSync(specPath, Array.from({ length: 101 }, (_, i) => `- Requirement ${i + 1}`).join('\n'));
+  const { code, stdout, stderr } = await runCli([
+    'validate', '--spec', specPath, '--report', REPORT_FILE, '--fail-on-violation', '--allow-insufficient-evidence',
+  ]);
+  assert.notEqual(code, 0, `expected non-zero exit; stdout=${stdout}`);
+  assert.match(stderr, /100/);
+});
