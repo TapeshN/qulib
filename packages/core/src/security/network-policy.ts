@@ -467,6 +467,48 @@ export async function resolveAndValidateBrowserTarget(
   };
 }
 
+export interface CliNetworkPolicyOptions {
+  /** Explicit operator opt-in (e.g. `--allow-private-targets`). */
+  allowPrivateTargets?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Default browser network policy for CLI scans. Private / loopback / reserved destinations (every
+ * DNS answer and redirect hop) are blocked unless the operator opted in
+ * (`allowPrivateTargets` or QULIB_ALLOW_PRIVATE_TARGETS=1), or the operator's own base URL is a
+ * private IP literal or a local hostname (localhost, *.localhost, *.local, *.internal): scanning a
+ * local service is then the intent. QULIB_BLOCK_PRIVATE_TARGETS=1 always blocks. Cloud metadata
+ * stays blocked in every case.
+ */
+export function buildCliBrowserNetworkPolicy(
+  baseUrl: string,
+  options: CliNetworkPolicyOptions = {}
+): BrowserNetworkPolicy {
+  const env = options.env ?? process.env;
+  let allowPrivateTargets: boolean;
+  if (env.QULIB_BLOCK_PRIVATE_TARGETS === '1') {
+    allowPrivateTargets = false;
+  } else if (options.allowPrivateTargets === true || env.QULIB_ALLOW_PRIVATE_TARGETS === '1') {
+    allowPrivateTargets = true;
+  } else {
+    allowPrivateTargets = isOperatorLocalBaseUrl(baseUrl);
+  }
+  return { allowPrivateTargets };
+}
+
+function isOperatorLocalBaseUrl(baseUrl: string): boolean {
+  let host: string;
+  try {
+    host = new URL(baseUrl).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  } catch {
+    return false;
+  }
+  if (isCloudMetadataIpOrHost(host)) return false;
+  if (isIP(host) !== 0) return isPrivateOrReservedIp(host);
+  return isLocalHostname(host);
+}
+
 /**
  * Enforces HTTP(S) scheme, unconditional cloud-metadata blocking (literal + DNS),
  * optional operator origin allowlist, and DNS/IP private-network SSRF rejection.
@@ -996,6 +1038,19 @@ async function followPinnedHops(
       continue;
     }
 
+    // The response is fulfilled on the ORIGINAL request URL, so the page treats it as coming from
+    // that origin. When redirects moved the request to another origin, hand the body over only
+    // when that origin's CORS policy would have let the requester read it.
+    if (currentValidated.parsed.origin !== validated.parsed.origin) {
+      const allowOrigin = (response.headers['access-control-allow-origin'] ?? '').trim();
+      const requesterOrigin = requesterOriginOf(route, initialHeaders, validated);
+      if (allowOrigin !== '*' && allowOrigin !== requesterOrigin) {
+        throw new Error(
+          `Network policy violation: cross-origin redirect response from ${currentValidated.parsed.origin} is not CORS-approved for ${requesterOrigin}.`
+        );
+      }
+    }
+
     await route.fulfill({
       status: response.status,
       headers: response.headers,
@@ -1003,6 +1058,29 @@ async function followPinnedHops(
     });
     return;
   }
+}
+
+/** Origin of the document that issued the intercepted request (frame, then Origin header, then the URL). */
+function requesterOriginOf(
+  route: Route,
+  initialHeaders: Record<string, string>,
+  validated: ValidatedBrowserTarget
+): string {
+  try {
+    const frameUrl = route.request().frame()?.url();
+    if (frameUrl && /^https?:\/\//i.test(frameUrl)) return new URL(frameUrl).origin;
+  } catch {
+    /* detached frame or service-worker request */
+  }
+  const originHeader = initialHeaders['origin'];
+  if (originHeader && originHeader !== 'null') {
+    try {
+      return new URL(originHeader).origin;
+    } catch {
+      /* malformed Origin header */
+    }
+  }
+  return validated.parsed.origin;
 }
 
 /**

@@ -7,7 +7,8 @@ import { z } from 'zod';
 const requirePkg = createRequire(import.meta.url);
 const pkg = requirePkg('../../package.json') as { version: string };
 import { type HarnessConfig } from '../schemas/config.schema.js';
-import { DEFAULT_HARNESS_CONFIG, loadConfigFile } from './config-loader.js';
+import { DEFAULT_HARNESS_CONFIG, applyCliNetworkPolicyDefault, loadConfigFile } from './config-loader.js';
+import { buildCliBrowserNetworkPolicy } from '../security/network-policy.js';
 import { assertCredentialFreeCliUrl } from '../security/url-safety.js';
 
 export { DEFAULT_HARNESS_CONFIG };
@@ -166,6 +167,7 @@ async function runAnalyze(options: {
   llmModel?: string;
   llmBaseUrl?: string;
   diff?: string;
+  allowPrivateTargets?: boolean;
 }): Promise<void> {
   if (options.ephemeral && options.agentSummary) {
     throw new Error('Use either --agent-summary or --ephemeral, not both — pick one stdout output mode.');
@@ -186,7 +188,8 @@ async function runAnalyze(options: {
       priorityPaths = br.affectedRoutes;
     }
   }
-  const config: HarnessConfig = {
+  const config: HarnessConfig = applyCliNetworkPolicyDefault(
+    {
     ...authMerged,
     ...(options.readOnly === false ? { readOnlyMode: false } : {}),
     ...(options.noEgress ? { noEgress: true } : {}),
@@ -194,7 +197,10 @@ async function runAnalyze(options: {
     ...(options.llmModel ? { llmModel: options.llmModel } : {}),
     ...(options.llmBaseUrl ? { llmBaseUrl: options.llmBaseUrl } : {}),
     ...(priorityPaths ? { priorityPaths } : {}),
-  };
+    },
+    validatedUrl,
+    { allowPrivateTargets: options.allowPrivateTargets }
+  );
   const ephemeral = options.ephemeral ?? false;
   const agentSummary = options.agentSummary ?? false;
   const writeArtifacts = !ephemeral && !agentSummary;
@@ -340,6 +346,11 @@ program
   .option('--llm-model <model>', 'Override LLM model identifier (e.g. qwen3.5:9b)')
   .option('--llm-base-url <url>', 'Loopback base URL for local Ollama provider (default http://127.0.0.1:11434)')
   .option('--diff <gitRef>', 'Prioritize crawling routes affected by a git diff ref (requires --repo)')
+  .option(
+    '--allow-private-targets',
+    'Let the scanned site reach private, loopback and reserved addresses (DNS answers and redirect hops). Default: allowed only when --url itself is a private IP or local hostname. Grants scanned content local-network access.',
+    false
+  )
   .action(async (options) => {
     const authFormLogin = Boolean(options.authFormLogin);
     const loginUrl = options.loginUrl as string | undefined;
@@ -379,6 +390,7 @@ program
       llmModel: options.llmModel as string | undefined,
       llmBaseUrl: options.llmBaseUrl as string | undefined,
       diff: options.diff as string | undefined,
+      allowPrivateTargets: options.allowPrivateTargets === true,
     });
   });
 
@@ -389,7 +401,12 @@ program
   .option('--timeout <ms>', 'Navigation timeout in ms', '20000')
   .action(async (options) => {
     const safeUrl = assertCredentialFreeCliUrl(options.url, '--url').toString();
-    const result = await exploreAuth(safeUrl, parseInt(options.timeout, 10));
+    const result = await exploreAuth(
+      safeUrl,
+      parseInt(options.timeout, 10),
+      undefined,
+      buildCliBrowserNetworkPolicy(safeUrl)
+    );
     console.log(JSON.stringify(result, null, 2));
   });
 
@@ -400,7 +417,12 @@ program
   .option('--timeout <ms>', 'Page load timeout in ms', '15000')
   .action(async (options) => {
     const safeUrl = assertCredentialFreeCliUrl(options.url, '--url').toString();
-    const result = await detectAuth(safeUrl, parseInt(options.timeout, 10));
+    const result = await detectAuth(
+      safeUrl,
+      parseInt(options.timeout, 10),
+      undefined,
+      buildCliBrowserNetworkPolicy(safeUrl)
+    );
     console.log(JSON.stringify(result, null, 2));
   });
 
@@ -566,7 +588,7 @@ authCmd
       const credentials = await loadOwnerOnlyCredentialsFile(effectiveCredFile!);
 
       const timeoutMs = parseInt(options.timeout, 10);
-      const detection = await detectAuth(safeBaseUrl, timeoutMs);
+      const detection = await detectAuth(safeBaseUrl, timeoutMs, undefined, buildCliBrowserNetworkPolicy(safeBaseUrl));
       const { path } = resolveAuthLoginConfig({
         baseUrl: safeBaseUrl,
         authOptions: detection.authOptions,

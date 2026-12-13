@@ -27,6 +27,7 @@ import type { BlastRadiusResult } from '../schemas/blast-radius.schema.js';
 import type { ReleaseConfidence } from '../schemas/confidence.schema.js';
 import type { HarnessConfig } from '../schemas/config.schema.js';
 import { assertCredentialFreeCliUrl } from '../security/url-safety.js';
+import { applyCliNetworkPolicyDefault } from './config-loader.js';
 
 export interface ConfidenceOptions {
   url?: string;
@@ -242,7 +243,7 @@ export async function runConfidence(
     analyzeResult = await analyzeApp({
       url: options.url,
       writeArtifacts: false,
-      config: harnessConfig,
+      config: applyCliNetworkPolicyDefault(harnessConfig, options.url),
     });
   }
 
