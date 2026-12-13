@@ -174,8 +174,21 @@ async function discoverFromOpenApi(
         if (typeof operation !== 'object' || operation === null) continue;
 
         const op = operation as OpenApiOperation;
-        const parameterNames = (op.parameters ?? [])
-          .filter((p): p is { name: string; in: string } => typeof p?.name === 'string')
+        // `parameters` comes from a contributor-controlled file: anything but an array is
+        // malformed. Keep the operation (method + path are still valid) without parameters and
+        // warn, rather than letting one bad operation abort discovery for every tier.
+        const rawParameters: unknown = (op as { parameters?: unknown }).parameters;
+        if (rawParameters !== undefined && !Array.isArray(rawParameters)) {
+          tracker.recordWarning(
+            `openapiMalformedParameters:${rel}`,
+            `Ignored malformed OpenAPI parameters in "${rel}" (expected an array); operation kept without parameters.`
+          );
+        }
+        const parameterNames = (Array.isArray(rawParameters) ? (rawParameters as unknown[]) : [])
+          .filter(
+            (p): p is { name: string } =>
+              typeof p === 'object' && p !== null && typeof (p as { name?: unknown }).name === 'string'
+          )
           .map((p) => p.name);
 
         endpoints.push({
