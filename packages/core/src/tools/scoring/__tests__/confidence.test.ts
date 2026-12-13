@@ -320,3 +320,39 @@ test('partial model coverage: recommendedNextChecks populated when sources skipp
     'recommendedNextChecks must suggest running analyze_app for uncollected app-runtime sources'
   );
 });
+
+// ---------------------------------------------------------------------------
+// Fail closed — required sources must actually be present and scored
+// ---------------------------------------------------------------------------
+
+test('requiredSources: a required source absent from the bundle cannot return ship', () => {
+  const items = [
+    makeItem('live-app-quality', 98, 0.30),
+    makeItem('test-automation', 97, 0.22),
+  ];
+  const rc = computeReleaseConfidence(baseInput(items, { requiredSources: ['ci-results'] }));
+  assert.notEqual(rc.verdict, 'ship', 'missing required ci-results must downgrade the verdict');
+  assert.equal(rc.verdict, 'caution');
+  assert.ok(
+    rc.honestyNotes.some((n) => /ci-results/.test(n) && /required/i.test(n)),
+    `honesty notes must name the missing required source: ${JSON.stringify(rc.honestyNotes)}`
+  );
+});
+
+test('requiredSources: a required source present with a null score cannot return ship', () => {
+  const items = [
+    makeItem('live-app-quality', 98, 0.30),
+    makeItem('ci-results', null, 0.10),
+  ];
+  const rc = computeReleaseConfidence(baseInput(items, { requiredSources: ['ci-results'] }));
+  assert.notEqual(rc.verdict, 'ship');
+});
+
+test('requiredSources: a present, applicable required source still permits ship', () => {
+  const items = [
+    makeItem('live-app-quality', 98, 0.30),
+    makeItem('ci-results', 100, 0.10),
+  ];
+  const rc = computeReleaseConfidence(baseInput(items, { requiredSources: ['ci-results'] }));
+  assert.equal(rc.verdict, 'ship');
+});
