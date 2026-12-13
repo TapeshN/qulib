@@ -153,18 +153,18 @@ async function expectRefusedWithoutLeak(loginPage: AppPage, opts: { extra?: Para
   const attacker = await startAttacker();
   const app = await startApp(loginPage, attacker, opts.extra);
   try {
-    const started = Date.now();
     await withBrowser(async (browser) => {
       await assert.rejects(
         () => createAuthenticatedContext(browser, formLogin(`${app.url}/login`), 8_000, app.url, { allowPrivateTargets: true }),
         (err: Error) => {
+          // The refusal must come from the origin check, not from a login wait running out.
+          assert.doesNotMatch(err.message, /Timeout \d+ms exceeded/i, err.message);
           assert.match(err.message, /unapproved origin/i);
           assert.ok(err.message.includes(new URL(attacker.url).origin), err.message);
           return true;
         }
       );
     });
-    assert.ok(Date.now() - started < 7_000, 'the refusal must come from the origin check, not from a login timeout');
     assert.deepEqual(credentialLeaks(attacker, CREDS), [], 'the outside origin must receive no credential');
   } finally {
     await Promise.all([app.close(), attacker.close()]);
