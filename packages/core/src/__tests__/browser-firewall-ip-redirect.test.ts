@@ -435,3 +435,121 @@ describe('Review of #197 — CLI auth login POST cap boundary', () => {
     }
   });
 });
+
+describe('Review of #197 — a cross-origin redirect hop forwards only allowlisted headers', () => {
+  const API_KEY = ['k', 'ey', '-', 'origin-a', '-7731'].join('');
+
+  async function startHeaderRecorder(host: string, respond: (req: http.IncomingMessage, res: http.ServerResponse, body: string) => void) {
+    const seen: Array<{ url: string; method: string; headers: http.IncomingHttpHeaders; body: string }> = [];
+    const rec = await startServer(host, (req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        seen.push({ url: req.url ?? '', method: req.method ?? '', headers: req.headers, body });
+        respond(req, res, body);
+      });
+    });
+    return { ...rec, seen };
+  }
+
+  async function runPage(script: string, origin: { url: string }, readOnlyMode: boolean) {
+    const browser = await launchBrowser();
+    try {
+      const context = await browser.newContext({ serviceWorkers: 'block', extraHTTPHeaders: { 'x-api-key': API_KEY } });
+      await installContextSecurityFirewall(context, {
+        readOnlyMode,
+        networkPolicy: { allowPrivateTargets: true, pinResolvedDns: true },
+      });
+      const page = await context.newPage();
+      await page.goto(`${origin.url}/page?s=${encodeURIComponent(script)}`, { waitUntil: 'domcontentloaded', timeout: 8_000 });
+      await page.waitForFunction(() => document.getElementById('out')?.textContent !== '', null, { timeout: 8_000 });
+      return await page.locator('#out').textContent();
+    } finally {
+      await browser.close();
+    }
+  }
+
+  function originA(bUrl: () => string, status: number) {
+    return (req: http.IncomingMessage, res: http.ServerResponse) => {
+      if (req.url?.startsWith('/page')) {
+        const script = new URL(req.url, 'http://x').searchParams.get('s') ?? '';
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end(`<html><body><pre id="out"></pre><script>${script}</script></body></html>`);
+        return;
+      }
+      res.writeHead(status, { location: `${bUrl()}/data` });
+      res.end();
+    };
+  }
+
+  const bRespond = (_req: http.IncomingMessage, res: http.ServerResponse, body: string) => {
+    res.writeHead(200, { 'content-type': 'text/plain', 'access-control-allow-origin': '*' });
+    res.end(`b-ok:${body.length}`);
+  };
+
+  it('a 302 on a fetch() to another origin does not carry x-api-key (or cookies, origin, referer) to it', async () => {
+    const b = await startHeaderRecorder('::1', bRespond);
+    const a = await startHeaderRecorder('127.0.0.1', originA(() => b.url, 302));
+    try {
+      const out = await runPage('fetch("/api").then((r) => r.text()).then((t) => { document.getElementById("out").textContent = t; });', a, true);
+      assert.equal(out, 'b-ok:0');
+      const toA = a.seen.find((r) => r.url === '/api');
+      assert.equal(toA?.headers['x-api-key'], API_KEY, 'origin A itself receives the header the context set');
+      const toB = b.seen.find((r) => r.url === '/data');
+      assert.ok(toB, 'the redirect was followed to origin B');
+      assert.equal(toB!.headers['x-api-key'], undefined, 'x-api-key must not reach the second origin');
+      for (const h of Object.keys(toB!.headers)) {
+        assert.ok(['host', 'accept', 'accept-language', 'user-agent', 'accept-encoding', 'connection'].includes(h), `unexpected header forwarded cross-origin: ${h}`);
+      }
+    } finally {
+      await Promise.all([a.close(), b.close()]);
+    }
+  });
+
+  it('a 307 POST to another origin keeps its body and content-type but not x-api-key', async () => {
+    const b = await startHeaderRecorder('::1', bRespond);
+    const a = await startHeaderRecorder('127.0.0.1', originA(() => b.url, 307));
+    try {
+      const out = await runPage(
+        'fetch("/submit", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ q: "hello" }) }).then((r) => r.text()).then((t) => { document.getElementById("out").textContent = t; });',
+        a,
+        false
+      );
+      const toB = b.seen.find((r) => r.url === '/data');
+      assert.ok(toB, `the 307 was followed to origin B (page saw: ${out})`);
+      assert.equal(toB!.method, 'POST');
+      assert.equal(toB!.body, '{"q":"hello"}');
+      assert.equal(toB!.headers['content-type'], 'application/json');
+      assert.equal(toB!.headers['content-length'], String('{"q":"hello"}'.length));
+      assert.equal(toB!.headers['x-api-key'], undefined, 'x-api-key must not reach the second origin');
+    } finally {
+      await Promise.all([a.close(), b.close()]);
+    }
+  });
+
+  it('control: a same-origin redirect hop keeps the context headers', async () => {
+    const a = await startHeaderRecorder('127.0.0.1', (req, res) => {
+      if (req.url?.startsWith('/page')) {
+        const script = new URL(req.url, 'http://x').searchParams.get('s') ?? '';
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end(`<html><body><pre id="out"></pre><script>${script}</script></body></html>`);
+        return;
+      }
+      if (req.url === '/api') {
+        res.writeHead(302, { location: '/api/v2' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('same-origin-ok');
+    });
+    try {
+      const out = await runPage('fetch("/api").then((r) => r.text()).then((t) => { document.getElementById("out").textContent = t; });', a, true);
+      assert.equal(out, 'same-origin-ok');
+      assert.equal(a.seen.find((r) => r.url === '/api/v2')?.headers['x-api-key'], API_KEY);
+    } finally {
+      await a.close();
+    }
+  });
+});

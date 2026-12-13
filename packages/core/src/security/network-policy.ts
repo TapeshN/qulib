@@ -462,6 +462,14 @@ const HOP_BY_HOP_HEADERS = new Set([
   'content-length',
 ]);
 
+/**
+ * The only request headers carried across a cross-origin redirect hop followed in Node. Everything
+ * else the first origin received (cookies, Authorization, API keys set through extraHTTPHeaders,
+ * Origin/Referer, custom headers) stays with that origin. Content-Length is recomputed from the
+ * body, which only 307/308 hops keep; content-type is dropped whenever the hop becomes a GET.
+ */
+const CROSS_ORIGIN_REDIRECT_HEADER_ALLOWLIST = new Set(['accept', 'accept-language', 'user-agent', 'content-type']);
+
 async function executePinnedHttpRequest(params: {
   parsedUrl: URL;
   method: string;
@@ -838,8 +846,8 @@ export async function fulfillViaPinnedAddress(
       const sameOriginHop = nextValidated.parsed.origin === currentValidated.parsed.origin;
       const nextHeaders: Record<string, string> = {};
       for (const [k, v] of Object.entries(currentHeaders)) {
-        if (!sameOriginHop && (k === 'cookie' || k === 'authorization')) continue;
-        if (nextMethod === 'GET' && (k === 'content-type' || k === 'content-length')) continue;
+        if (!sameOriginHop && !CROSS_ORIGIN_REDIRECT_HEADER_ALLOWLIST.has(k)) continue;
+        if (nextBody === null && (k === 'content-type' || k === 'content-length')) continue;
         nextHeaders[k] = v;
       }
       currentValidated = nextValidated;
