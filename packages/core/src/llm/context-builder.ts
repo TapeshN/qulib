@@ -23,10 +23,28 @@ function neutralizeAngleRuns(text: string): string {
  *   authenticated UI text cannot smuggle session material to cloud LLM providers.
  * - Scrubs all remaining text through `redactSecretsInText` (including active taint values).
  */
+const LAYOUT_GEOMETRY_REASON_RE = /^Layout geometry \[([a-z-]{1,40})\] \(([a-z0-9-]{1,40})\)/i;
+
+/**
+ * Geometry details quote page-controlled ids, test ids, class names and image sources. A session
+ * value the crawl never registered as taint (a short lowercase value under a generic key, or one
+ * past the localStorage scan cap) can be reflected there and no redactor can recognise it, so the
+ * prompt keeps only qulib's own kind, viewport and pixel measurements.
+ */
+function projectLayoutGeometryReason(reason: string): string {
+  const m = LAYOUT_GEOMETRY_REASON_RE.exec(reason);
+  const head = m ? `Layout geometry [${m[1]}] (${m[2]})` : 'Layout geometry violation';
+  const measurements = [...new Set(reason.match(/\b\d{1,5}(?:x\d{1,5})?px\b/g) ?? [])].slice(0, 4);
+  return `${head}: element identifiers omitted${measurements.length > 0 ? `; measurements ${measurements.join(', ')}` : ''}`;
+}
+
 function projectGapReasonForPrompt(g: Gap): string {
   let reason = g.reason;
   if (g.category === 'no-op-control') {
     reason = reason.replace(/clicking\s+"[^"]*"/gi, 'clicking "[redacted-control-label]"');
+  }
+  if (g.category === 'layout-geometry') {
+    reason = projectLayoutGeometryReason(reason);
   }
   return neutralizeAngleRuns(redactSecretsInText(reason));
 }
