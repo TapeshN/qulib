@@ -1,7 +1,7 @@
 import type { HarnessConfig } from '../schemas/config.schema.js';
 import { GapAnalysisSchema, type GapAnalysis } from '../schemas/gap-analysis.schema.js';
 import type { ObserveResult } from './observe.js';
-import { analyzeGaps } from '../tools/scoring/gaps.js';
+import { analyzeGaps, computeQualityScoreFromGaps } from '../tools/scoring/gaps.js';
 import { detectPromptLeakage } from '../tools/scoring/prompt-leakage.js';
 import { logDecision } from '../harness/decision-logger.js';
 import type { RunArtifactsOptions } from '../harness/run-options.js';
@@ -37,14 +37,22 @@ export async function think(
       elements: route.semanticElements!,
     }));
 
+  // Score the COMPLETE gap list: prompt-leakage gaps are appended after analyzeGaps, so the
+  // release confidence must be recomputed or detected leaks would never cost any points.
+  const allGaps = [...gapBlock.gaps, ...promptLeakageGaps];
+  const releaseConfidence =
+    gapBlock.releaseConfidence === null
+      ? null
+      : computeQualityScoreFromGaps(allGaps, config.scoringWeights);
+
   const draft = {
     analyzedAt: gapBlock.analyzedAt,
     mode: gapBlock.mode,
-    releaseConfidence: gapBlock.releaseConfidence,
+    releaseConfidence,
     coveragePagesScanned: gapBlock.coveragePagesScanned,
     coverageBudgetExceeded: gapBlock.coverageBudgetExceeded,
     coverageWarning: gapBlock.coverageWarning,
-    gaps: [...gapBlock.gaps, ...promptLeakageGaps],
+    gaps: allGaps,
     ...(semanticSnapshots.length > 0 ? { semanticSnapshots } : {}),
   };
 
