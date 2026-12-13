@@ -5,6 +5,7 @@ import {
   registerTaintedSecret,
   scrubKnownSecretValues,
 } from './secret-taint.js';
+import { isPromptLeakageHeaderName } from '../tools/scoring/prompt-leakage.js';
 
 /**
  * Zod schema restricting browser-facing deployed-app URLs strictly to HTTP(S).
@@ -322,10 +323,17 @@ const ALLOWED_RETENTION_HEADERS = new Set([
   'cross-origin-resource-policy',
 ]);
 
+/** Placeholder stored for a prompt-leakage header: the name is evidence, the value is never kept. */
+export const REDACTED_LEAKY_HEADER_VALUE = '[redacted: agent-instruction header value not retained]';
+
 /**
  * Filters HTTP response headers down to an explicit non-credential security/QA
  * metadata allowlist before storing on `RouteInventory`. Never retains
  * `set-cookie`, `cookie`, `authorization`, `www-authenticate`, or custom auth headers.
+ *
+ * Known prompt-leakage header names (e.g. `x-system-prompt`) are kept as a NAME-ONLY
+ * signal with a fixed redacted value, so the prompt-leakage detector still sees a
+ * header-only leak without the raw instructions ever being retained.
  */
 export function sanitizeHeadersForRetention(
   headers: Record<string, string> | undefined
@@ -336,6 +344,8 @@ export function sanitizeHeadersForRetention(
     const lower = k.toLowerCase();
     if (ALLOWED_RETENTION_HEADERS.has(lower) && typeof v === 'string') {
       out[lower] = redactSecretsInText(v).slice(0, 1024);
+    } else if (isPromptLeakageHeaderName(lower)) {
+      out[lower] = REDACTED_LEAKY_HEADER_VALUE;
     }
   }
   return Object.keys(out).length > 0 ? out : undefined;
