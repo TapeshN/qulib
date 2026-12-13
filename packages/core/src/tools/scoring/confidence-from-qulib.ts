@@ -39,6 +39,15 @@ const W_API_COVERAGE = 0.15;
 const W_ACCESSIBILITY = 0.13;
 const W_CRAWL_COVERAGE = 0.10;
 
+/** Disclosure line for an incomplete blast radius (scan budgets skipped sources). */
+function incompleteBlastRadiusNote(br: BlastRadiusResult | undefined): string | undefined {
+  if (!br?.truncated) return undefined;
+  return (
+    `PR blast radius (${br.diffRef}) INCOMPLETE — ${br.omittedCount ?? 0} source file(s) skipped; ` +
+    'affected routes may be missing from targeted coverage (treat the affected-route list as a lower bound).'
+  );
+}
+
 /**
  * Build a ConfidenceInput from qulib's own collector outputs.
  * Pass whichever collectors you have; omitted collectors produce no evidence item.
@@ -188,6 +197,11 @@ export function buildConfidenceInputFromQulib(args: {
     const crawlRecs: string[] = degradedCoverage
       ? ['Increase crawl budget, fix navigation errors, or supply deeper entry URLs to raise coverage above the floor.']
       : [];
+    const crawlBlastNote = incompleteBlastRadiusNote(args.blastRadius);
+    if (crawlBlastNote) {
+      crawlEvidence.push(crawlBlastNote);
+      crawlRecs.push('Raise repo scan budgets or narrow the scan so the PR blast radius is complete before relying on it.');
+    }
 
     if (args.blastRadius && args.blastRadius.affectedRoutes.length > 0) {
       const crawledPaths = new Set(r.routeInventory.routes.map((rt) => rt.path));
@@ -243,6 +257,11 @@ export function buildConfidenceInputFromQulib(args: {
       ...(m.scanWarnings ?? []),
     ];
     const matRecs = [...m.topRecommendations.slice(0, 3)];
+    const matBlastNote = incompleteBlastRadiusNote(args.blastRadius);
+    if (matBlastNote) {
+      matEvidence.push(matBlastNote);
+      matRecs.unshift('Raise repo scan budgets or narrow the scan so the PR blast radius is complete before relying on it.');
+    }
     if (args.blastRadius && args.blastRadius.untestedAffectedRoutes.length > 0) {
       matEvidence.push(
         `PR blast radius: ${args.blastRadius.untestedAffectedRoutes.length} changed route(s) lack automated test coverage (${args.blastRadius.untestedAffectedRoutes.slice(0, 3).join(', ')})`

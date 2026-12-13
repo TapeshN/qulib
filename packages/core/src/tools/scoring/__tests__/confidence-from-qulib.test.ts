@@ -340,3 +340,42 @@ test('receiptSubject: matching target and subject still produce valid witnessed 
   assert.ok(ps.witnessedMass > 0);
   assert.equal(ps.shipGate, 'ship');
 });
+
+// ---------------------------------------------------------------------------
+// Incomplete blast radius is disclosed, never silently treated as complete
+// ---------------------------------------------------------------------------
+
+test('incomplete blast radius is surfaced in test-automation and crawl evidence + top risks', async () => {
+  const { computeReleaseConfidence } = await import('../confidence.js');
+  const blastRadius = {
+    computedAt: NOW,
+    repoPath: '/tmp/fake-repo',
+    diffRef: 'HEAD~1',
+    changedFiles: ['src/lib/money.ts'],
+    reachedFiles: ['src/lib/money.ts'],
+    affectedRoutes: [],
+    untestedAffectedRoutes: [],
+    affectedApis: [],
+    globalImpact: false,
+    globalImpactReasons: [],
+    truncated: true,
+    omittedCount: 1,
+    scanWarnings: ['Skipped oversized repository file (5000 bytes > 1024 limit).'],
+  };
+  const input = buildConfidenceInputFromQulib({
+    analyze: makeAnalyzeResult(),
+    maturity: makeMaturity(90),
+    blastRadius,
+    subject: baseSubject,
+  });
+  const maturity = input.evidence.find((e) => e.source === 'test-automation')!;
+  const crawl = input.evidence.find((e) => e.source === 'crawl-coverage')!;
+  for (const item of [maturity, crawl]) {
+    assert.ok(
+      item.evidence.some((e) => /blast radius/i.test(e) && /incomplete/i.test(e)),
+      `${item.source} must disclose the incomplete blast radius: ${JSON.stringify(item.evidence)}`
+    );
+  }
+  const rc = computeReleaseConfidence(input);
+  assert.ok(rc.topRisks.some((r) => /blast radius/i.test(r)), JSON.stringify(rc.topRisks));
+});
