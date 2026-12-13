@@ -72,6 +72,11 @@ export interface ValidatedBrowserTarget {
 }
 
 const MAX_PINNED_RESPONSE_BYTES = 8 * 1024 * 1024;
+/**
+ * Largest request body the pinned proxy forwards (OPTIONS in read-only mode, any non-GET/HEAD
+ * otherwise). Bodies are also reserved against the per-context byte budget before queueing.
+ */
+export const MAX_PINNED_REQUEST_BODY_BYTES = 1024 * 1024;
 const MAX_CONTEXT_INFLIGHT_PINNED_BYTES = 32 * 1024 * 1024;
 const MAX_CONTEXT_CONCURRENT_PINNED_REQUESTS = 16;
 const MAX_CONTEXT_QUEUED_PINNED_REQUESTS = 256;
@@ -843,9 +848,9 @@ export async function fulfillViaPinnedAddress(
 ): Promise<void> {
   const req = route.request();
   const resourceType = req.resourceType();
-  let currentMethod = req.method().toUpperCase();
+  const currentMethod = req.method().toUpperCase();
   const rawHeaders = await req.allHeaders().catch(() => req.headers());
-  let currentHeaders: Record<string, string> = {};
+  const currentHeaders: Record<string, string> = {};
 
   for (const [k, v] of Object.entries(rawHeaders)) {
     const lower = k.toLowerCase();
@@ -866,7 +871,46 @@ export async function fulfillViaPinnedAddress(
     }
   }
 
-  let currentBody = currentMethod !== 'GET' && currentMethod !== 'HEAD' ? req.postDataBuffer() : null;
+  const requestBody = currentMethod !== 'GET' && currentMethod !== 'HEAD' ? req.postDataBuffer() : null;
+  const requestBodyBytes = requestBody?.length ?? 0;
+  if (requestBodyBytes > MAX_PINNED_REQUEST_BODY_BYTES) {
+    throw new Error(
+      `Network policy violation: request body of ${requestBodyBytes} bytes exceeds the ${MAX_PINNED_REQUEST_BODY_BYTES} byte pinned proxy limit.`
+    );
+  }
+  // Reserve the body against the per-context aggregate budget BEFORE queueing for a proxy slot,
+  // so queued requests cannot hold bodies outside the budget.
+  const proxyBudget = options?.proxyBudget;
+  if (proxyBudget && requestBodyBytes > 0) {
+    if (proxyBudget.inFlightBytes + requestBodyBytes > proxyBudget.maxInFlightBytes) {
+      throw new Error(
+        `Network policy violation: pinned proxy aggregate memory budget exceeded by a request body (${proxyBudget.maxInFlightBytes} bytes).`
+      );
+    }
+    proxyBudget.inFlightBytes += requestBodyBytes;
+  }
+  try {
+    await followPinnedHops(route, context, validated, currentMethod, currentHeaders, requestBody, resourceType, options);
+  } finally {
+    if (proxyBudget && requestBodyBytes > 0) {
+      proxyBudget.inFlightBytes = Math.max(0, proxyBudget.inFlightBytes - requestBodyBytes);
+    }
+  }
+}
+
+async function followPinnedHops(
+  route: Route,
+  context: BrowserContext,
+  validated: ValidatedBrowserTarget,
+  initialMethod: string,
+  initialHeaders: Record<string, string>,
+  initialBody: Buffer | null,
+  resourceType: string,
+  options?: FulfillPinnedOptions
+): Promise<void> {
+  let currentMethod = initialMethod;
+  let currentHeaders = initialHeaders;
+  let currentBody = initialBody;
   let currentValidated = validated;
   // Chromium used to apply the context's ignoreHTTPSErrors itself; the pinned transport now does,
   // for CLI / local callers only. A strictTls policy (MCP mode) always verifies certificates.
