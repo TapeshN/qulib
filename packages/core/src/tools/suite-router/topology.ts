@@ -240,7 +240,7 @@ function buildStarterPersonaTable(manifest: QulibProductManifest): string[] {
   ];
 }
 
-function extractDistinctNonAnonymousRoles(
+export function extractDistinctNonAnonymousRoles(
   manifest: QulibProductManifest
 ): Array<{ id: string; label: string; privilegeRank: number }> {
   const rankMap: Record<string, number> = {

@@ -30,6 +30,7 @@ import {
   computeReleaseConfidence,
   buildConfidenceInputFromQulib,
   computeProvenanceScore,
+  restrictCallerProvenancePolicy,
   analyzeRunDiff,
   loadGapAnalysisFile,
   detectPromptLeakage,
@@ -1180,10 +1181,21 @@ mcpServer.registerTool(
         }
       }
       const safeUrlRef = url ? sanitizeUrlForOutput(url) : undefined;
-      const subjectRef = subject?.ref ?? safeUrlRef ?? repoPath ?? 'unknown';
-      const subjectKind = subject?.kind ?? (url && repoPath ? 'release' : url ? 'app' : 'repo');
-      const tenantId = subject?.tenantId ?? 'default';
+      // Server-derived identity of what the collectors actually observe. Execution receipts
+      // are bound to this, never to caller-supplied labels (which stay unverified).
+      const collectedSubject = {
+        kind: (url && repoPath ? 'release' : url ? 'app' : 'repo') as 'release' | 'app' | 'repo',
+        ref: safeUrlRef ?? repoPath ?? 'unknown',
+        tenantId: 'default',
+      };
+      const subjectRef = subject?.ref ?? collectedSubject.ref;
+      const subjectKind = subject?.kind ?? collectedSubject.kind;
+      const tenantId = subject?.tenantId ?? collectedSubject.tenantId;
       const confidenceSubject = { kind: subjectKind, ref: subjectRef, tenantId };
+      const callerSubjectVerified =
+        confidenceSubject.kind === collectedSubject.kind &&
+        confidenceSubject.ref === collectedSubject.ref &&
+        confidenceSubject.tenantId === collectedSubject.tenantId;
 
       // Collect evidence from whichever collectors apply.
       let analyzeResult: Awaited<ReturnType<typeof analyzeApp>> | undefined;
@@ -1249,13 +1261,23 @@ mcpServer.registerTool(
         apiCoverage: apiCoverageResult,
         blastRadius: blastRadiusResult,
         subject: confidenceSubject,
+        receiptSubject: collectedSubject,
       });
 
       // Run the pure scorer.
       const rc = computeReleaseConfidence(confidenceInput);
 
       // Build the response payload (Release Confidence view is always included).
-      const payload: Record<string, unknown> = { releaseConfidence: rc };
+      const payload: Record<string, unknown> = {
+        releaseConfidence: rc,
+        subjectBinding: {
+          collectedTarget: collectedSubject,
+          callerSubjectVerified,
+          note: callerSubjectVerified
+            ? 'Evidence receipts are bound to the collected target.'
+            : 'Caller-supplied subject differs from the collected target; receipts are bound to the collected target only, so evidence is not witnessed for the caller subject.',
+        },
+      };
 
       if (includeViews?.replay) {
         const { buildReplay } = await import('@qulib/core');
@@ -1263,16 +1285,18 @@ mcpServer.registerTool(
       }
 
       if (includeViews?.provenance) {
+        const restricted = restrictCallerProvenancePolicy(provenancePolicy);
         payload['provenance'] = computeProvenanceScore(
           {
             subject: confidenceSubject,
             evidence: confidenceInput.evidence,
-            policy: provenancePolicy as Parameters<typeof computeProvenanceScore>[0]['policy'],
+            policy: restricted.policy,
             changeTypes,
           },
           rc.computedAt,
           { requireReceipts: true }
         );
+        if (restricted.warnings.length > 0) payload['provenancePolicyWarnings'] = restricted.warnings;
       }
 
       log.info(
@@ -1396,6 +1420,7 @@ export async function handleScoreProvenance({
       recommendations: item.recommendations ?? [],
     }));
     const uniqueChangeTypes = changeTypes ? [...new Set(changeTypes)] : undefined;
+    const restricted = restrictCallerProvenancePolicy(policy);
 
     const ps = computeProvenanceScore(
       {
@@ -1406,7 +1431,7 @@ export async function handleScoreProvenance({
         },
         evidence: normalizedEvidence,
         changeTypes: uniqueChangeTypes,
-        policy: policy as Parameters<typeof computeProvenanceScore>[0]['policy'],
+        policy: restricted.policy,
       },
       undefined,
       { requireReceipts: true }
@@ -1418,7 +1443,19 @@ export async function handleScoreProvenance({
     );
 
     return {
-      content: [{ type: 'text', text: JSON.stringify({ provenance: ps }, null, 2) }],
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(
+            {
+              provenance: ps,
+              ...(restricted.warnings.length > 0 ? { policyWarnings: restricted.warnings } : {}),
+            },
+            null,
+            2
+          ),
+        },
+      ],
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -2650,6 +2687,11 @@ const PostRunObservationMcpSchema = z
     failureMessage: z.string().max(2000).optional(),
     selectorDriftDetected: z.boolean().optional(),
     apiErrorCount: z.number().int().min(0).max(1000).optional(),
+    expectedHttpStatuses: z
+      .array(z.number().int().min(100).max(599))
+      .max(20)
+      .optional()
+      .describe('HTTP statuses the scenario intends to observe (e.g. [403] for a negative authorization test)'),
   })
   .strict();
 

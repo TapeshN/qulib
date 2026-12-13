@@ -8,7 +8,7 @@
  *
  * where W = witnessed mass, C = claimed mass, S = stale mass.
  *
- * Ship gate: shipGate='no-ship' when WSR < policy.wsrShipThreshold.
+ * Ship gate: shipGate='no-ship' when WSR < policy.wsrShipThreshold or witnessed mass is zero.
  */
 
 import type { EvidenceItem } from '../../schemas/confidence.schema.js';
@@ -93,6 +93,45 @@ const MIN_FRESHNESS = 0.25;
 
 function resolvePolicy(p: ProvenancePolicy | undefined): ProvenancePolicy {
   return ProvenancePolicySchema.parse(p ?? {});
+}
+
+/**
+ * Untrusted callers (e.g. an MCP client) may only make the provenance ship gate STRICTER.
+ * A `wsrShipThreshold` below the host default, or a `staleAfterSeconds` /
+ * `freshThresholdSeconds` longer than the host default, is clamped to the default and
+ * reported in `warnings` — the same fail-closed pattern as the implicit-config gate policy.
+ * The fresh window is also capped at the stale window.
+ */
+export function restrictCallerProvenancePolicy(
+  callerPolicy: Partial<ProvenancePolicy> | undefined
+): { policy: ProvenancePolicy; warnings: string[] } {
+  const hostDefault = ProvenancePolicySchema.parse({});
+  const policy = ProvenancePolicySchema.parse(callerPolicy ?? {});
+  const warnings: string[] = [];
+  if (policy.wsrShipThreshold < hostDefault.wsrShipThreshold) {
+    warnings.push(
+      `Caller wsrShipThreshold ${policy.wsrShipThreshold} is below the host default ` +
+        `${hostDefault.wsrShipThreshold}; callers may only make the ship gate stricter, so ` +
+        `${hostDefault.wsrShipThreshold} was used.`
+    );
+    policy.wsrShipThreshold = hostDefault.wsrShipThreshold;
+  }
+  // Freshness windows: a LONGER window counts older evidence as fresh (looser), so only
+  // shorter-than-default windows are honoured.
+  for (const field of ['staleAfterSeconds', 'freshThresholdSeconds'] as const) {
+    if (policy[field] > hostDefault[field]) {
+      warnings.push(
+        `Caller ${field} ${policy[field]} is longer than the host default ${hostDefault[field]}; ` +
+          `callers may only shorten freshness windows, so ${hostDefault[field]} was used.`
+      );
+      policy[field] = hostDefault[field];
+    }
+  }
+  // The fresh window can never outlast the stale window (a shorter stale window tightens it).
+  if (policy.freshThresholdSeconds > policy.staleAfterSeconds) {
+    policy.freshThresholdSeconds = policy.staleAfterSeconds;
+  }
+  return { policy, warnings };
 }
 
 function isQulibExecutionTool(tool: string): boolean {
@@ -362,8 +401,11 @@ function buildHonestyNotes(
 
   if (shipGate === 'no-ship') {
     const thresholdPct = Math.round(policy.wsrShipThreshold * 100);
+    const noWitness = !graded.some((g) => g.stateClass === 'witnessed');
     notes.push(
-      `Ship gate NO-SHIP: WSR below threshold (${thresholdPct}%). Release green is CLAIMED, not WITNESSED.`
+      noWitness
+        ? `Ship gate NO-SHIP: no witnessed evidence (threshold ${thresholdPct}%). Release green is CLAIMED, not WITNESSED.`
+        : `Ship gate NO-SHIP: WSR below threshold (${thresholdPct}%). Release green is CLAIMED, not WITNESSED.`
     );
   }
 
@@ -416,8 +458,12 @@ export function computeProvenanceScore(
   );
   const { wsr, witnessedMass, claimedMass, staleMass } = computeWsrTotals(gradedEvidence);
 
+  // Fail closed: ship needs positive witnessed mass. A caller-lowered threshold (e.g. 0) must
+  // never turn an all-claimed bundle (WSR=0) into a green gate.
   const shipGate =
-    wsr !== null && wsr >= policy.wsrShipThreshold ? ('ship' as const) : ('no-ship' as const);
+    wsr !== null && witnessedMass > 0 && wsr >= policy.wsrShipThreshold
+      ? ('ship' as const)
+      : ('no-ship' as const);
 
   const witnessCoverage = buildWitnessCoverage(input.changeTypes, gradedEvidence);
   const honestyNotes = buildHonestyNotes(

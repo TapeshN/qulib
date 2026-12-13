@@ -1,7 +1,7 @@
 {
   "id": "ci-build-failed",
   "suite": "evidence",
-  "description": "ci-results collector: build FAILED → applicable, score 0, blocking recommendation, no fabricated pass-rate.",
+  "description": "ci-results collector: build FAILED → applicable, score 0, hard blocker, no fabricated pass-rate.",
   "tags": ["ci-results", "applicable", "build-failure", "no-llm"],
   "input": {
     "collector": "ci-results",
@@ -19,7 +19,7 @@
     "source": "ci-results",
     "applicability": "applicable",
     "scoreExact": 0,
-    "blocking": false,
+    "blocking": true,
     "recommendationsMinLength": 1,
     "evidenceIncludes": ["Build FAILED"]
   }
