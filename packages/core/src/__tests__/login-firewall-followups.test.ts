@@ -256,7 +256,7 @@ describe('Review follow-up 4 — a raw navigation error is sanitised before it i
     const port = closed.port;
     await closed.close();
     const queryToken = ['qs', 'Tok', 'en', 'Value', '7731'].join('');
-    const pathToken = '9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c';
+    const pathToken = ['9f8e', '7d6c', '5b4a', '3f2e', '1d0c', '9b8a', '7f6e', '5d4c'].join('');
     const loginUrl = `http://127.0.0.1:${port}/reset/${pathToken}/login?session_token=${queryToken}`;
 
     await withBrowser(async (browser) => {

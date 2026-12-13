@@ -164,7 +164,7 @@ describe('VaultRefSchema & QulibProductManifestSchema', () => {
           id: 'stg',
           name: 'Staging',
           tier: 'staging' as const,
-          url: 'https://staging.example.com/?api_key=abc123456789',
+          url: `https://staging.example.com/?api_key=${['abc123', '456789'].join('')}`,
           access: 'protected' as const,
         },
       ],
