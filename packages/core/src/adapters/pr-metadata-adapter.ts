@@ -12,11 +12,12 @@
  *   - Applicability:
  *       `applicable`     — a PR exists and review/check state is readable
  *       `not_applicable` — no PR for this ref (direct push, script, etc.)
- *       `unknown`        — PR exists but checks are still pending / state ambiguous
+ *       `unknown`        — PR exists but any check is pending/unrecognized (and none failed),
+ *                          or the merge state is UNKNOWN
  *   - Score formula (0..100):
  *       Base 60 points:  PR is open and merge-ready (no conflicts)
  *       +20: reviewDecision === 'APPROVED'
- *       +20: all status checks pass (statusCheckRollup every entry state === 'SUCCESS')
+ *       +20: every status check is in an accepted success state (SUCCESS/NEUTRAL/SKIPPED)
  *       Deductions:
  *         -10: any failing status check  (per failing check, capped at 20)
  *         -15: reviewDecision === 'CHANGES_REQUESTED'
@@ -27,6 +28,22 @@
 import type { EvidenceItem, EvidenceSourceKind } from '../schemas/confidence.schema.js';
 
 const PR_META_WEIGHT = 0.07; // conservative; real weight rebalanced by the aggregator
+
+/** Terminal states accepted as a passing check. */
+const SUCCESS_STATES = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+/** Terminal states counted as a failing check. */
+const FAILURE_STATES = new Set([
+  'FAILURE',
+  'ERROR',
+  'CANCELLED',
+  'TIMED_OUT',
+  'ACTION_REQUIRED',
+  'STARTUP_FAILURE',
+]);
+
+function normalizeState(state: unknown): string {
+  return typeof state === 'string' ? state.trim().toUpperCase() : '';
+}
 
 /**
  * Status-check entry shape from `gh pr view --json statusCheckRollup`.
@@ -103,13 +120,19 @@ export function prMetadataToEvidence(input: PrMetadataInput, collectedAt?: strin
   const prLabel = input.number != null ? `PR #${input.number}` : 'PR';
   const prRef = input.url ?? null;
 
-  // Checks-pending / UNKNOWN mergeable → unknown applicability (cannot score honestly).
+  // Classify every check. Fail closed: only explicitly-recognized terminal states count;
+  // PENDING and any unrecognized state (QUEUED, IN_PROGRESS, EXPECTED, typos…) are pending.
   const allChecks = input.statusCheckRollup ?? [];
-  const pending = allChecks.filter((c) => c.state === 'PENDING');
-  if (
-    (pending.length > 0 && allChecks.length > 0 && pending.length === allChecks.length) ||
-    input.mergeable === 'UNKNOWN'
-  ) {
+  const passing = allChecks.filter((c) => SUCCESS_STATES.has(normalizeState(c.state)));
+  const failing = allChecks.filter((c) => FAILURE_STATES.has(normalizeState(c.state)));
+  const pending = allChecks.filter(
+    (c) => !SUCCESS_STATES.has(normalizeState(c.state)) && !FAILURE_STATES.has(normalizeState(c.state))
+  );
+
+  // Any pending/unrecognized check (with no failure to score) or UNKNOWN mergeable →
+  // unknown applicability (cannot score honestly). A known failure stays applicable so its
+  // deduction is never hidden behind a still-running sibling.
+  if ((pending.length > 0 && failing.length === 0) || input.mergeable === 'UNKNOWN') {
     const evidence: string[] = [
       `${prLabel}: status checks still pending (${pending.length}/${allChecks.length}).`,
       ...(prRef ? [`${prRef}`] : []),
@@ -145,11 +168,8 @@ export function prMetadataToEvidence(input: PrMetadataInput, collectedAt?: strin
   }
   // REVIEW_REQUIRED or null/undefined: no bonus, no deduction (reviewer not yet assigned)
 
-  // Status checks.
-  const passing = allChecks.filter((c) => c.state === 'SUCCESS' || c.state === 'NEUTRAL' || c.state === 'SKIPPED');
-  const failing = allChecks.filter((c) => c.state === 'FAILURE' || c.state === 'ERROR');
-
-  if (allChecks.length > 0 && failing.length === 0) {
+  // Status checks — the all-green bonus requires EVERY check in an accepted success state.
+  if (allChecks.length > 0 && passing.length === allChecks.length) {
     score += 20; // all checks green
   }
   // Deduct per failing check (capped at −20).
