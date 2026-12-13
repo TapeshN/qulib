@@ -1,4 +1,3 @@
-import { isIP } from 'node:net';
 import type { Browser, BrowserContext, Page, Response as PlaywrightResponse, Route } from '@playwright/test';
 import {
   DEFAULT_AUTH_PASSWORD_SELECTOR,
@@ -373,51 +372,50 @@ async function createAuthenticatedContextInternal(
       return;
     }
 
-    const hostNoBrackets = validated.parsed.hostname.replace(/^\[|\]$/g, '');
-    const shouldPinDns =
-      validated.pinnedAddresses.length > 0 &&
-      isIP(hostNoBrackets) === 0 &&
-      (!validated.allowPrivate || networkPolicy?.pinResolvedDns === true);
-
-    if (shouldPinDns) {
-      try {
-        await fulfillViaPinnedAddress(route, context, validated, {
-          networkPolicy,
-          readOnlyMode: false,
-          assertRedirectAllowed: (nextUrl, nextMethod) => {
-            if (!approvedOrigins.has(nextUrl.origin)) {
-              abortedCrossOriginEgress = nextUrl.origin;
-              throw new Error(
-                `Network policy violation: unapproved login redirect origin "${nextUrl.origin}".`
-              );
-            }
-            if (
-              (nextMethod === 'GET' || nextMethod === 'HEAD') &&
-              urlCarriesCredentialInQuery(nextUrl, loginSecrets)
-            ) {
-              abortedUnsafeGetCredential = true;
-              throw new Error(
-                'Network policy violation: login redirect places credential material in query string.'
-              );
-            }
-            if (
-              nextMethod !== 'GET' &&
-              nextMethod !== 'HEAD' &&
-              nextMethod !== 'OPTIONS' &&
-              (!loginSubmitAllowed || nextMethod !== 'POST')
-            ) {
-              throw new Error(`Network policy violation: disallowed ${nextMethod} login redirect.`);
-            }
-          },
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '';
-        await route.abort(/Network policy violation/i.test(msg) ? 'accessdenied' : 'failed');
-      }
+    // Every login request is fulfilled through the pinned path, whatever the host or private-target
+    // policy: it connects to the address validated above (no DNS rebinding between check and
+    // connect) and it follows redirects itself, so each hop passes assertRedirectAllowed. On
+    // route.continue() Chromium follows a 307 natively and the hop never reaches this firewall,
+    // which let an approved origin bounce the credential POST to an outside origin.
+    if (validated.pinnedAddresses.length === 0) {
+      await route.abort('namenotresolved');
       return;
     }
 
-    await route.continue();
+    try {
+      await fulfillViaPinnedAddress(route, context, validated, {
+        networkPolicy,
+        readOnlyMode: false,
+        assertRedirectAllowed: (nextUrl, nextMethod) => {
+          if (!approvedOrigins.has(nextUrl.origin)) {
+            abortedCrossOriginEgress = nextUrl.origin;
+            throw new Error(
+              `Network policy violation: unapproved login redirect origin "${nextUrl.origin}".`
+            );
+          }
+          if (
+            (nextMethod === 'GET' || nextMethod === 'HEAD') &&
+            urlCarriesCredentialInQuery(nextUrl, loginSecrets)
+          ) {
+            abortedUnsafeGetCredential = true;
+            throw new Error(
+              'Network policy violation: login redirect places credential material in query string.'
+            );
+          }
+          if (
+            nextMethod !== 'GET' &&
+            nextMethod !== 'HEAD' &&
+            nextMethod !== 'OPTIONS' &&
+            (!loginSubmitAllowed || nextMethod !== 'POST')
+          ) {
+            throw new Error(`Network policy violation: disallowed ${nextMethod} login redirect.`);
+          }
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      await route.abort(/Network policy violation/i.test(msg) ? 'accessdenied' : 'failed');
+    }
   };
 
   await context.route('**/*', loginFirewall);
