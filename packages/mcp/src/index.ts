@@ -2616,6 +2616,11 @@ const PostRunObservationMcpSchema = z
     failureMessage: z.string().max(2000).optional(),
     selectorDriftDetected: z.boolean().optional(),
     apiErrorCount: z.number().int().min(0).max(1000).optional(),
+    expectedHttpStatuses: z
+      .array(z.number().int().min(100).max(599))
+      .max(20)
+      .optional()
+      .describe('HTTP statuses the scenario intends to observe (e.g. [403] for a negative authorization test)'),
   })
   .strict();
 
