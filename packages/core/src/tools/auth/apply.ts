@@ -299,22 +299,34 @@ async function createAuthenticatedContextInternal(
     return new Error(`${prefix} unapproved origin "${origin}".${hint}`);
   };
 
-  // The firewall records every blocked hop here and wakes any wait that is in progress, so a
-  // blocked redirect (meta-refresh, JS location, step-1 hand-off, post-submit 3xx) is reported as
-  // the refusal it is, immediately, instead of surfacing later as a login timeout.
-  let signalEgressBlocked: (origin: string) => void = () => {};
-  const egressBlocked = new Promise<string>((resolve) => {
-    signalEgressBlocked = resolve;
+  const postCapRefusal = (): Error =>
+    new Error(
+      `Security violation: refusing credential submission — login made more than ${MAX_LOGIN_POST_REQUESTS} POST requests (307/308 redirect replays included).`
+    );
+
+  // The firewall records every block that ends the login here and wakes any wait that is in
+  // progress, so a blocked redirect (meta-refresh, JS location, step-1 hand-off, post-submit 3xx)
+  // or a POST over the cap is reported as the refusal it is, immediately, instead of surfacing
+  // later as a login timeout.
+  type LoginBlock = { kind: 'origin'; origin: string } | { kind: 'post-cap' };
+  let postCapExceeded = false;
+  let signalLoginBlocked: (block: LoginBlock) => void = () => {};
+  const loginBlocked = new Promise<LoginBlock>((resolve) => {
+    signalLoginBlocked = resolve;
   });
   const markEgressBlocked = (origin: string): void => {
     abortedCrossOriginEgress = origin;
-    signalEgressBlocked(origin);
+    signalLoginBlocked({ kind: 'origin', origin });
   };
-  const raceEgressBlocked = <T>(wait: Promise<T>, prefix: string): Promise<T> =>
+  const markPostCapExceeded = (): void => {
+    postCapExceeded = true;
+    signalLoginBlocked({ kind: 'post-cap' });
+  };
+  const raceLoginBlocked = <T>(wait: Promise<T>, prefix: string): Promise<T> =>
     Promise.race([
       wait,
-      egressBlocked.then((origin): never => {
-        throw unapprovedOriginRefusal(origin, prefix);
+      loginBlocked.then((block): never => {
+        throw block.kind === 'origin' ? unapprovedOriginRefusal(block.origin, prefix) : postCapRefusal();
       }),
     ]);
 
@@ -386,7 +398,12 @@ async function createAuthenticatedContextInternal(
         await route.abort('accessdenied');
         return;
       }
-      if (!loginSubmitAllowed || method !== 'POST' || loginPostCount >= MAX_LOGIN_POST_REQUESTS) {
+      if (!loginSubmitAllowed || method !== 'POST') {
+        await route.abort('blockedbyclient');
+        return;
+      }
+      if (loginPostCount >= MAX_LOGIN_POST_REQUESTS) {
+        markPostCapExceeded();
         await route.abort('blockedbyclient');
         return;
       }
@@ -438,6 +455,16 @@ async function createAuthenticatedContextInternal(
             (!loginSubmitAllowed || nextMethod !== 'POST')
           ) {
             throw new Error(`Network policy violation: disallowed ${nextMethod} login redirect.`);
+          }
+          // A 307/308 replays the credential POST to the next hop: it is another POST and counts.
+          if (nextMethod === 'POST') {
+            if (loginPostCount >= MAX_LOGIN_POST_REQUESTS) {
+              markPostCapExceeded();
+              throw new Error(
+                `Network policy violation: login POST redirect replay exceeds MAX_LOGIN_POST_REQUESTS (${MAX_LOGIN_POST_REQUESTS}).`
+              );
+            }
+            loginPostCount += 1;
           }
         },
       });
@@ -517,7 +544,7 @@ async function createAuthenticatedContextInternal(
     const visibleLocator = (sel: string) => page.locator(sel).filter({ visible: true }).first();
 
     // Deterministically wait for the username/email input to mount (supports async SPA & Azure B2C <div id="api"> injection)
-    await raceEgressBlocked(
+    await raceLoginBlocked(
       visibleLocator(usernameSelector).waitFor({ state: 'visible', timeout: timeoutMs }),
       'Refusing credential interaction: login redirected or attempted egress to'
     );
@@ -586,7 +613,7 @@ async function createAuthenticatedContextInternal(
         );
       }
 
-      await raceEgressBlocked(
+      await raceLoginBlocked(
         visibleLocator(passwordSelector).waitFor({ state: 'visible', timeout: timeoutMs }),
         'Refusing credential submission: step-1 login attempted egress or redirect to'
       );
@@ -640,13 +667,13 @@ async function createAuthenticatedContextInternal(
     const visibleSelector = auth.successIndicator?.selectorVisible;
 
     if (urlFragment) {
-      await raceEgressBlocked(
+      await raceLoginBlocked(
         page.waitForURL((url) => url.toString().includes(urlFragment), { timeout: timeoutMs }),
         'Refusing credential submission: post-submit traffic targeted'
       );
     } else if (expectedAppOrigin && preSubmitOrigin !== expectedAppOrigin) {
       // Cross-origin IdP / OIDC / Azure B2C form_post flow: deterministically wait until callback returns to app origin
-      await raceEgressBlocked(
+      await raceLoginBlocked(
         page.waitForURL((url) => url.origin === expectedAppOrigin, { timeout: timeoutMs }),
         'Refusing credential submission: post-submit traffic targeted'
       );
@@ -658,7 +685,7 @@ async function createAuthenticatedContextInternal(
     }
 
     if (visibleSelector) {
-      await raceEgressBlocked(
+      await raceLoginBlocked(
         page.waitForSelector(visibleSelector, { timeout: timeoutMs, state: 'visible' }),
         'Refusing credential submission: post-submit traffic targeted'
       );
@@ -668,6 +695,9 @@ async function createAuthenticatedContextInternal(
       throw new Error(
         'Security violation: refusing credential submission — login attempted a GET/HEAD request carrying credential data in the URL query.'
       );
+    }
+    if (postCapExceeded) {
+      throw postCapRefusal();
     }
     if (abortedCrossOriginEgress) {
       throw new Error(

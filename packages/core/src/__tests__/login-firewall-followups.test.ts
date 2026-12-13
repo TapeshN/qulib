@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { createAuthenticatedContext } from '../tools/auth/apply.js';
+import { MAX_LOGIN_POST_REQUESTS, createAuthenticatedContext } from '../tools/auth/apply.js';
 import { DEFAULT_CHROMIUM_SECURITY_ARGS, launchBrowser } from '../tools/explorers/browser.js';
 import type { FormLoginAuthConfig } from '../schemas/config.schema.js';
 import { LOGIN_FORM, credentialLeaks, html, startRecordingServer } from './login-origin-test-helpers.js';
@@ -322,5 +322,109 @@ describe('Re-review LOW 1 — WebTransport is unavailable in the login context',
 
   it('browsers qulib launches run without QUIC, so WebTransport cannot connect from workers either', () => {
     assert.ok(DEFAULT_CHROMIUM_SECURITY_ARGS.includes('--disable-quic'));
+  });
+});
+
+describe('Re-review LOW 2 — 307/308 POST replays count against MAX_LOGIN_POST_REQUESTS', () => {
+  it('stops a 307 chain between approved origins at the POST cap and refuses the login', async () => {
+    const CHAIN = 8;
+    const refs = { app: '', idp: '' };
+    const hop = (self: 'app' | 'idp') => (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => {
+      const m = req.url?.match(/^\/hop\/(\d+)$/);
+      if (req.method === 'POST' && m) {
+        const n = Number(m[1]);
+        const next = n < CHAIN ? `${self === 'app' ? refs.idp : refs.app}/hop/${n + 1}` : `${refs.app}/home`;
+        res.writeHead(n < CHAIN ? 307 : 302, { location: next });
+        res.end();
+        return true;
+      }
+      return false;
+    };
+    const idp = await startRecordingServer((req, res) => {
+      if (hop('idp')(req, res)) return;
+      res.writeHead(404);
+      res.end();
+    });
+    const app = await startRecordingServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/session') {
+        res.writeHead(307, { location: `${refs.idp}/hop/1` });
+        res.end();
+        return;
+      }
+      if (hop('app')(req, res)) return;
+      if (req.url?.startsWith('/home')) {
+        html(res, '<h1 id="home">Home</h1>');
+        return;
+      }
+      html(res, LOGIN_FORM('/session'));
+    });
+    refs.app = app.url;
+    refs.idp = idp.url;
+
+    try {
+      await withBrowser(async (browser) => {
+        await assert.rejects(
+          () =>
+            createAuthenticatedContext(
+              browser,
+              formLogin(`${app.url}/login`, { allowedAuthOrigins: [idp.url], successIndicator: { urlContains: '/home' } }),
+              8_000,
+              app.url,
+              { allowPrivateTargets: true }
+            ),
+          (err: Error) => {
+            assert.doesNotMatch(err.message, /Timeout \d+ms exceeded/i, err.message);
+            assert.match(err.message, new RegExp(`more than ${MAX_LOGIN_POST_REQUESTS} POST`), err.message);
+            return true;
+          }
+        );
+      });
+      const posts = [...app.requests, ...idp.requests].filter((r) => r.method === 'POST');
+      assert.equal(posts.length, MAX_LOGIN_POST_REQUESTS, `POSTs sent: ${posts.map((p) => p.url).join(', ')}`);
+    } finally {
+      await Promise.all([app.close(), idp.close()]);
+    }
+  });
+
+  it('positive control: a short 307 chain within the cap still logs in', async () => {
+    const refs = { app: '', idp: '' };
+    const idp = await startRecordingServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/hop/1') {
+        res.writeHead(302, { location: `${refs.app}/home` });
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const app = await startRecordingServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/session') {
+        res.writeHead(307, { location: `${refs.idp}/hop/1` });
+        res.end();
+        return;
+      }
+      if (req.url?.startsWith('/home')) {
+        html(res, '<h1 id="home">Home</h1>');
+        return;
+      }
+      html(res, LOGIN_FORM('/session'));
+    });
+    refs.app = app.url;
+    refs.idp = idp.url;
+    try {
+      await withBrowser(async (browser) => {
+        const ctx = await createAuthenticatedContext(
+          browser,
+          formLogin(`${app.url}/login`, { allowedAuthOrigins: [idp.url], successIndicator: { urlContains: '/home' } }),
+          8_000,
+          app.url,
+          { allowPrivateTargets: true }
+        );
+        await ctx.close();
+      });
+      assert.equal(idp.requests.filter((r) => r.method === 'POST').length, 1);
+    } finally {
+      await Promise.all([app.close(), idp.close()]);
+    }
   });
 });
