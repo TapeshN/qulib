@@ -150,6 +150,25 @@ function looksLikeHighEntropyPathToken(segment: string): boolean {
 }
 
 /**
+ * Percent-decodes a path segment for classification only (repeated, so `%2572eset` reads as
+ * `reset`, the way a server that decodes twice would). Returns null for malformed encoding.
+ */
+function decodeSegmentForClassification(segment: string): string | null {
+  let current = segment;
+  for (let round = 0; round < 3 && current.includes('%'); round += 1) {
+    let next: string;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      return null;
+    }
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+/**
  * Templates credential-bearing URL path segments (e.g. `/reset/<secret>`,
  * `/magic/<token>`, `/verify/<opaque>`, `;jsessionid=<val>`, or high-entropy
  * token segments) into `:redacted-token` before logging, gaps, scenarios,
@@ -187,14 +206,18 @@ export function sanitizeUrlPathname(pathname: string, taintedOut?: Set<string>):
       seg = [base, ...scrubbedMatrix].join(';');
     }
 
-    const prev = i > 0 ? rawSegments[i - 1]!.toLowerCase() : '';
-    const prevPrev = i > 1 ? rawSegments[i - 2]!.toLowerCase() : '';
+    // Classify on the decoded form: a server decodes `/%72eset/<token>` to `/reset/<token>`.
+    const classifyAs = (raw: string): string => (decodeSegmentForClassification(raw) ?? raw).toLowerCase();
+    const prev = i > 0 ? classifyAs(rawSegments[i - 1]!) : '';
+    const prevPrev = i > 1 ? classifyAs(rawSegments[i - 2]!) : '';
     const isAfterCredentialParent =
       CREDENTIAL_PATH_PARENT_RE.test(prev) ||
       (CREDENTIAL_PATH_PARENT_RE.test(prevPrev) && CREDENTIAL_PATH_COMPOUND_CHILD_RE.test(prev));
 
-    const lowerSeg = seg.toLowerCase();
-    const isHighEntropy = looksLikeHighEntropyPathToken(seg);
+    const decodedSeg = decodeSegmentForClassification(seg);
+    const lowerSeg = (decodedSeg ?? seg).toLowerCase();
+    const isHighEntropy =
+      looksLikeHighEntropyPathToken(seg) || (decodedSeg !== null && looksLikeHighEntropyPathToken(decodedSeg));
     const isCredentialSegment =
       isHighEntropy || (isAfterCredentialParent && !STATIC_AUTH_SUBROUTE_WORDS.has(lowerSeg));
 
