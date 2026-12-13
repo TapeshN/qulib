@@ -631,6 +631,8 @@ export async function computeBlastRadius(
         timeoutMs: options.gitTimeoutMs,
         signal: options.budgets?.signal,
       });
+  // git ran inside absRepo: with a pinned root, refuse output gathered after a root swap.
+  await tracker.assertRootUnchanged();
 
   const repo = options.repoAnalysis ?? (await scanRepo(absRepo, options.budgets));
   const apiSurface =

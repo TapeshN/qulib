@@ -7,6 +7,12 @@ export const DEFAULT_MAX_ARTIFACT_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
 export interface BoundedReadOptions {
   maxBytes?: number;
   allowedRoots?: string[];
+  /**
+   * The `allowedRoots` entries are already canonical directories the caller pinned earlier.
+   * They are then compared as given instead of being re-resolved, so a root swapped for a
+   * symlink after the caller pinned it cannot move the containment boundary.
+   */
+  allowedRootsAreCanonical?: boolean;
   label?: string;
   requireOwnerOnly?: boolean;
 }
@@ -145,7 +151,9 @@ export async function readBoundedRegularFile(
     new Error(`Security violation: ${label} is outside configured allowed filesystem roots.`);
   const rootReals =
     options.allowedRoots && options.allowedRoots.length > 0
-      ? await canonicalAllowedRoots(options.allowedRoots)
+      ? options.allowedRootsAreCanonical
+        ? options.allowedRoots.map((r) => resolve(r))
+        : await canonicalAllowedRoots(options.allowedRoots)
       : undefined;
   if (rootReals) {
     const candidate = await canonicalizeForContainment(abs);

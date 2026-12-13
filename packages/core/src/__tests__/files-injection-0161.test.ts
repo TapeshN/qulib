@@ -5,11 +5,13 @@
  */
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { __testHooks as boundedReadHooks, readBoundedRegularFile } from '../security/bounded-read.js';
 import { __testHooks as forkHooks, loadDecisionForks } from '../tools/scoring/score-decisions.js';
+import { RepoScanBudgetTracker } from '../tools/repo/bounded-fs.js';
+import { scanRepo } from '../tools/repo/scan.js';
 
 const tempDirs: string[] = [];
 async function tempDir(prefix: string): Promise<string> {
@@ -119,5 +121,54 @@ describe('A swapped fork directory can make MCP read outside its allowed root', 
     const forks = await loadDecisionForks(join(root, 'forks.jsonl'), root);
     assert.equal(forks.length, 1);
     assert.equal(forks[0]!.fork_id, 'fork-outside');
+  });
+});
+
+describe('A swapped repository path lets an MCP caller scan outside allowed roots (core pinning)', () => {
+  async function fixture(): Promise<{ repo: string; outsideRepo: string }> {
+    const base = await realpath(await tempDir('qulib-ld-repo-'));
+    const outsideBase = await realpath(await tempDir('qulib-ld-repo-out-'));
+    const repo = join(base, 'repo');
+    const outsideRepo = join(outsideBase, 'repo');
+    for (const [dir, route] of [
+      [repo, 'inside-route'],
+      [outsideRepo, 'outside-secret-route'],
+    ] as const) {
+      await mkdir(join(dir, 'app', route), { recursive: true });
+      await writeFile(join(dir, 'app', route, 'page.tsx'), 'export default function Page() { return null; }\n');
+    }
+    return { repo, outsideRepo };
+  }
+
+  it('a pinned scan refuses a root swapped for a symlink after the caller canonicalised it', async () => {
+    const { repo, outsideRepo } = await fixture();
+    await rename(repo, `${repo}-orig`);
+    await symlink(outsideRepo, repo, 'dir');
+    await assert.rejects(
+      scanRepo(repo, { requireCanonicalRoot: true }),
+      /repository root changed after validation/
+    );
+  });
+
+  it('a pinned tracker never reads a file once its root resolves elsewhere', async () => {
+    const { repo, outsideRepo } = await fixture();
+    const tracker = new RepoScanBudgetTracker(repo, { requireCanonicalRoot: true });
+    const files = await tracker.boundedGlob(['app/**/page.tsx']);
+    assert.deepEqual(files, [join(repo, 'app', 'inside-route', 'page.tsx')]);
+    assert.ok((await tracker.readBoundedTextFile(files[0]!)) !== null);
+
+    await rename(repo, `${repo}-orig`);
+    await symlink(outsideRepo, repo, 'dir');
+    assert.equal(await tracker.readBoundedTextFile(join(repo, 'app', 'outside-secret-route', 'page.tsx')), null);
+    await assert.rejects(tracker.boundedGlob(['app/**/page.tsx']), /repository root changed after validation/);
+  });
+
+  it('a pinned scan of an ordinary canonical repository still works', async () => {
+    const { repo } = await fixture();
+    const result = await scanRepo(repo, { requireCanonicalRoot: true });
+    assert.deepEqual(
+      result.routes.map((r) => r.path),
+      ['/inside-route']
+    );
   });
 });

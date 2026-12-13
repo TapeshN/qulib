@@ -75,7 +75,7 @@ async function probeCiWithinBudget(
 
   let canonicalRoot: string;
   try {
-    canonicalRoot = await realpath(repoPath);
+    canonicalRoot = await tracker.getCanonicalRoot();
   } catch {
     return {
       status: 'unknown',
