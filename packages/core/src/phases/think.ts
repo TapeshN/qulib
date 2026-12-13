@@ -40,8 +40,15 @@ export async function think(
   // Score the COMPLETE gap list: prompt-leakage gaps are appended after analyzeGaps, so the
   // release confidence must be recomputed or detected leaks would never cost any points.
   const allGaps = [...gapBlock.gaps, ...promptLeakageGaps];
+  // Fail closed: when no route loaded a document (every navigation failed, or nothing was
+  // crawled) there is no evaluated surface to score. Same predicate analyzeApp uses for
+  // `status: 'blocked'`, applied BEFORE act() persists the report so report.md says
+  // NOT SCORED instead of READY and the report agrees with the returned result.
+  const noDocumentLoaded =
+    observed.routes.routes.length === 0 ||
+    observed.routes.routes.every((route) => route.statusCode === undefined);
   const releaseConfidence =
-    gapBlock.releaseConfidence === null
+    noDocumentLoaded || gapBlock.releaseConfidence === null
       ? null
       : computeQualityScoreFromGaps(allGaps, config.scoringWeights);
 
