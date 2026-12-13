@@ -1,12 +1,18 @@
 import { constants, realpathSync } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
-import { isAbsolute, normalize, resolve, sep } from 'node:path';
+import { lstat, open, realpath, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 
 export const DEFAULT_MAX_ARTIFACT_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
 
 export interface BoundedReadOptions {
   maxBytes?: number;
   allowedRoots?: string[];
+  /**
+   * The `allowedRoots` entries are already canonical directories the caller pinned earlier.
+   * They are then compared as given instead of being re-resolved, so a root swapped for a
+   * symlink after the caller pinned it cannot move the containment boundary.
+   */
+  allowedRootsAreCanonical?: boolean;
   label?: string;
   requireOwnerOnly?: boolean;
 }
@@ -72,9 +78,57 @@ export function parseAllowedReportRootsEnv(
 }
 
 /**
+ * Test-only seams (not re-exported from the package entry point). `beforeOpen` runs after the
+ * containment check and before the descriptor is opened, so a test can swap a path component
+ * at exactly the check/use boundary.
+ */
+export const __testHooks: { beforeOpen?: (abs: string) => Promise<void> | void } = {};
+
+function isWithinCanonicalRoot(candidate: string, rootReal: string): boolean {
+  return candidate === rootReal || candidate.startsWith(rootReal + sep);
+}
+
+async function canonicalAllowedRoots(roots: string[]): Promise<string[]> {
+  const out: string[] = [];
+  for (const root of roots) {
+    try {
+      out.push(await realpath(resolve(root)));
+    } catch {
+      // Ignore non-existent configured root candidate
+    }
+  }
+  return out;
+}
+
+/**
+ * Canonical form of `abs` for a containment decision, without revealing whether the leaf
+ * exists: realpath of the deepest existing ancestor, joined with the remaining components.
+ */
+async function canonicalizeForContainment(abs: string): Promise<string> {
+  const tail: string[] = [];
+  let current = abs;
+  for (;;) {
+    try {
+      const real = await realpath(current);
+      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return abs;
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
  * Validates that an absolute or relative path resolves inside `allowedRoots` (when configured),
  * is a regular non-symlink file (never a FIFO, socket, device, or directory), is within
  * `maxBytes`, and re-verifies the opened file descriptor before reading into a bounded buffer.
+ *
+ * When `allowedRoots` is set, containment is decided BEFORE any caller-visible metadata check
+ * (existence, type, size), so an out-of-root path always yields the same generic error. After
+ * the descriptor is opened, the path is re-resolved and must still sit inside a root AND name
+ * the very inode that was opened, so a component swapped between check and open is refused.
  */
 export async function readBoundedRegularFile(
   filePath: string,
@@ -91,6 +145,21 @@ export async function readBoundedRegularFile(
   // Unconditionally block special OS pseudo-filesystems
   if (abs.startsWith('/dev/') || abs.startsWith('/proc/') || abs.startsWith('/sys/')) {
     throw new Error(`Security violation: refusing to read special device/proc path for ${label}.`);
+  }
+
+  const outsideRootsError = () =>
+    new Error(`Security violation: ${label} is outside configured allowed filesystem roots.`);
+  const rootReals =
+    options.allowedRoots && options.allowedRoots.length > 0
+      ? options.allowedRootsAreCanonical
+        ? options.allowedRoots.map((r) => resolve(r))
+        : await canonicalAllowedRoots(options.allowedRoots)
+      : undefined;
+  if (rootReals) {
+    const candidate = await canonicalizeForContainment(abs);
+    if (!rootReals.some((r) => isWithinCanonicalRoot(candidate, r))) {
+      throw outsideRootsError();
+    }
   }
 
   let preStat;
@@ -110,23 +179,11 @@ export async function readBoundedRegularFile(
   }
 
   const canonicalFile = await realpath(abs);
-  if (options.allowedRoots && options.allowedRoots.length > 0) {
-    let matchedRoot = false;
-    for (const root of options.allowedRoots) {
-      try {
-        const rootReal = await realpath(resolve(root));
-        if (canonicalFile === rootReal || canonicalFile.startsWith(rootReal + sep)) {
-          matchedRoot = true;
-          break;
-        }
-      } catch {
-        // Ignore non-existent configured root candidate
-      }
-    }
-    if (!matchedRoot) {
-      throw new Error(`Security violation: ${label} is outside configured allowed filesystem roots.`);
-    }
+  if (rootReals && !rootReals.some((r) => isWithinCanonicalRoot(canonicalFile, r))) {
+    throw outsideRootsError();
   }
+
+  await __testHooks.beforeOpen?.(abs);
 
   const openFlags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0);
   const fh = await open(abs, openFlags);
@@ -137,6 +194,25 @@ export async function readBoundedRegularFile(
     }
     if (preStat.ino !== 0 && fdStat.ino !== 0 && fdStat.ino !== preStat.ino) {
       throw new Error(`Security violation: ${label} changed inode during open (possible TOCTOU replacement).`);
+    }
+    if (rootReals) {
+      // Bind containment to the opened descriptor: the path must still resolve inside a root
+      // and to the same file, or an ancestor was swapped between the check and the open.
+      let postReal: string;
+      let postStat;
+      try {
+        postReal = await realpath(abs);
+        postStat = await stat(postReal);
+      } catch {
+        throw new Error(`Security violation: ${label} changed during open (possible TOCTOU replacement).`);
+      }
+      if (
+        !rootReals.some((r) => isWithinCanonicalRoot(postReal, r)) ||
+        postStat.dev !== fdStat.dev ||
+        postStat.ino !== fdStat.ino
+      ) {
+        throw new Error(`Security violation: ${label} changed during open (possible TOCTOU replacement).`);
+      }
     }
     if (options.requireOwnerOnly && process.platform !== 'win32') {
       if (typeof process.getuid === 'function' && fdStat.uid !== process.getuid()) {

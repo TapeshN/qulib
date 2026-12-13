@@ -10,6 +10,7 @@
  */
 
 import type { Gap } from '../schemas/gap-analysis.schema.js';
+import { markdownInlineCode } from './markdown-escape.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -184,7 +185,7 @@ export function renderHeatmapSection(heatmap: PageHeatmap): string {
   const tableRows = heatmap.rows
     .map((row) => {
       const cells = heatmap.dimensions.map((d) => row.cells[d].glyph).join(' | ');
-      return `| \`${row.path}\` | ${cells} |`;
+      return `| ${markdownInlineCode(row.path, { inTable: true })} | ${cells} |`;
     })
     .join('\n');
 

@@ -103,6 +103,10 @@ function assertSafeImplicitJsonConfig(config: HarnessConfig, cwd: string): void 
       canonicalOut === canonicalCwd || canonicalOut.startsWith(canonicalCwd + sep);
     if (!withinCwd || hasSymlinkComponentWithin(absOut, absCwd)) {
       violations.push(`outputDir ("${config.outputDir}" resolves outside working directory or traverses a symlink)`);
+    } else if (config.outputDir !== '' && canonicalOut === canonicalCwd) {
+      // Reports and scan state have fixed names (report.md, report.json, ...): writing them into
+      // the checkout root would silently replace the user's own files of the same name.
+      violations.push(`outputDir ("${config.outputDir}" is the working directory itself; use a subdirectory)`);
     }
   }
   if (violations.length > 0) {
