@@ -999,30 +999,30 @@ export async function installContextSecurityFirewall(
       return;
     }
 
-    const hostNoBrackets = validated.parsed.hostname.replace(/^\[|\]$/g, '');
-    const shouldPinDns =
-      validated.pinnedAddresses.length > 0 &&
-      isIP(hostNoBrackets) === 0 &&
-      (!validated.allowPrivate || options.networkPolicy?.pinResolvedDns === true);
-
-    if (shouldPinDns) {
-      try {
-        await fulfillViaPinnedAddress(route, context, validated, {
-          networkPolicy: options.networkPolicy,
-          readOnlyMode: readOnly,
-          proxyBudget,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '';
-        if (/Network policy violation|Read-only redirect violation/i.test(msg)) {
-          await route.abort('accessdenied');
-        } else {
-          await route.abort('failed');
-        }
-      }
+    // Every http(s) request is fulfilled through the pinned transport, whatever the host kind or
+    // private-target policy: IP literals are pinned to the literal itself, hostnames to the
+    // addresses validated above. The pinned transport follows redirects itself and re-validates
+    // every hop (private targets, cloud metadata, allowedTargetOrigins, read-only methods). On
+    // route.continue() Chromium followed a 3xx natively and the hop never met this policy, so an
+    // IP-literal page could redirect the browser to loopback, RFC1918 or metadata addresses.
+    if (validated.pinnedAddresses.length === 0) {
+      await route.abort('namenotresolved');
       return;
     }
 
-    await route.continue();
+    try {
+      await fulfillViaPinnedAddress(route, context, validated, {
+        networkPolicy: options.networkPolicy,
+        readOnlyMode: readOnly,
+        proxyBudget,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/Network policy violation|Read-only redirect violation/i.test(msg)) {
+        await route.abort('accessdenied');
+      } else {
+        await route.abort('failed');
+      }
+    }
   });
 }
