@@ -246,3 +246,65 @@ test('qulib validate --fail-on-violation with a 101-requirement spec exits non-z
   assert.notEqual(code, 0, `expected non-zero exit; stdout=${stdout}`);
   assert.match(stderr, /100/);
 });
+
+// ---------------------------------------------------------------------------
+// --report projection keeps the real zero-page signal and rejects malformed reports
+// ---------------------------------------------------------------------------
+
+function gapAnalysisReport(pages: number): string {
+  return JSON.stringify({
+    analyzedAt: '2026-12-01T00:00:00.000Z',
+    mode: 'url-only',
+    releaseConfidence: pages === 0 ? null : 85,
+    coveragePagesScanned: pages,
+    coverageBudgetExceeded: false,
+    ...(pages === 0 ? { coverageWarning: 'navigation-failures' } : {}),
+    gaps: [],
+    scenarios: [],
+    generatedTests: [],
+  });
+}
+
+function yesJudge() {
+  return {
+    name: 'stub-yes',
+    model: 'stub-judge',
+    async call() {
+      return {
+        text: JSON.stringify({ conforms: 'yes', confidence: 0.99, rationale: 'looks fine' }),
+        usage: { provider: 'stub', model: 'stub-judge', inputTokens: 1, outputTokens: 1, dataQuality: 'actual' as const },
+      };
+    },
+  };
+}
+
+test('summarizeAnalyzeReport: a genuine zero-page report cannot conform even if the judge says yes', async () => {
+  const { summarizeAnalyzeReport, decideSpecGate } = await import('../spec-validate-run.js');
+  const { validateSpecConformance } = await import('../../tools/scoring/spec-conformance.js');
+  const summary = summarizeAnalyzeReport(gapAnalysisReport(0));
+  assert.match(summary, /"coveragePagesScanned":0/);
+  const result = await validateSpecConformance(
+    { requirements: [{ id: 'req-1', text: 'Home page shows a header' }], observed: { summary }, enableLlmJudge: true },
+    { llm: yesJudge() }
+  );
+  assert.notEqual(result.verdict, 'conforms');
+  assert.notEqual(decideSpecGate(result, false).status, 'PASS');
+});
+
+test('summarizeAnalyzeReport: a report with successful coverage and a supported yes can pass', async () => {
+  const { summarizeAnalyzeReport, decideSpecGate } = await import('../spec-validate-run.js');
+  const { validateSpecConformance } = await import('../../tools/scoring/spec-conformance.js');
+  const summary = summarizeAnalyzeReport(gapAnalysisReport(5));
+  const result = await validateSpecConformance(
+    { requirements: [{ id: 'req-1', text: 'Home page shows a header' }], observed: { summary }, enableLlmJudge: true },
+    { llm: yesJudge() }
+  );
+  assert.equal(result.verdict, 'conforms');
+  assert.equal(decideSpecGate(result, false).status, 'PASS');
+});
+
+test('summarizeAnalyzeReport: a malformed report is rejected before scoring', async () => {
+  const { summarizeAnalyzeReport } = await import('../spec-validate-run.js');
+  assert.throws(() => summarizeAnalyzeReport(JSON.stringify({ status: 'complete', coverageScore: 90 })), /report/i);
+  assert.throws(() => summarizeAnalyzeReport('not json'), /JSON/);
+});

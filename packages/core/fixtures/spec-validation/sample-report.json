@@ -1,25 +1,27 @@
 {
-  "status": "complete",
-  "coverageScore": 72,
-  "releaseConfidence": {
-    "verdict": "caution",
-    "confidenceScore": 62
-  },
+  "analyzedAt": "2026-06-01T12:00:00.000Z",
+  "mode": "url-only",
+  "releaseConfidence": 62,
+  "coveragePagesScanned": 3,
+  "coverageBudgetExceeded": false,
   "gaps": [
     {
+      "id": "gap-1",
       "path": "/",
       "category": "a11y",
       "severity": "medium",
+      "reason": "Missing alt text on hero image",
       "description": "Missing alt text on hero image"
     },
     {
+      "id": "gap-2",
       "path": "/about",
       "category": "broken-link",
       "severity": "low",
+      "reason": "One footer link returns 404",
       "description": "One footer link returns 404"
     }
   ],
-  "honestyNotes": [
-    "Crawl covered 3 pages (homepage, about, contact)"
-  ]
+  "scenarios": [],
+  "generatedTests": []
 }

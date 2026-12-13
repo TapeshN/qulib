@@ -12,8 +12,9 @@
  *                        line becomes a requirement (strips leading "- ", "* ", "N. ").
  * --url <url>            Run analyzeApp against this URL and use its output as the
  *                        observed summary.
- * --report <file>        Read a qulib analyze report.json and use a trimmed subset as
- *                        the observed summary. Mutually exclusive with --url.
+ * --report <file>        Read a qulib analyze report.json (validated as GapAnalysis) and
+ *                        use a trimmed subset, including coverage fields, as the observed
+ *                        summary. Mutually exclusive with --url.
  * --json                 Emit the full SpecConformanceResult as JSON on stdout.
  * --enable-llm-judge     Enable the LLM judge (requires ANTHROPIC_API_KEY). Without
  *                        this flag, all requirements return 'unknown'.
@@ -26,6 +27,7 @@ import type { Command } from 'commander';
 import { readBoundedRegularFile } from '../security/bounded-read.js';
 import { assertCredentialFreeCliUrl } from '../security/url-safety.js';
 import { validateSpecConformance } from '../tools/scoring/spec-conformance.js';
+import { GapAnalysisSchema } from '../schemas/gap-analysis.schema.js';
 import { anthropicKeyPresent, noteLlmFallback } from './llm-fallback-note.js';
 import type {
   SpecRequirement,
@@ -76,38 +78,51 @@ async function readValidatedSpecFile(specPath: string): Promise<string> {
   });
 }
 
-/** Build a concise text summary from a qulib analyze report.json. */
+/**
+ * Build a concise observed summary from the text of a qulib analyze `report.json`
+ * (a serialized GapAnalysis, as written by the JSON reporter).
+ *
+ * Fail closed: the report must validate against GapAnalysisSchema, and the projection keeps
+ * the real coverage fields (`coveragePagesScanned`, `coverageWarning`) so the judge's
+ * deterministic blocked/zero-page check sees them. A zero-page report gets `status: blocked`.
+ */
+export function summarizeAnalyzeReport(raw: string, label = '--report file'): string {
+  let report: unknown;
+  try {
+    report = JSON.parse(raw);
+  } catch {
+    throw new Error(`${label} is not valid JSON.`);
+  }
+  const parsed = GapAnalysisSchema.safeParse(report);
+  if (!parsed.success) {
+    const issues = parsed.error.issues
+      .slice(0, 3)
+      .map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`)
+      .join('; ');
+    throw new Error(`${label} is not a qulib analyze report.json (GapAnalysis): ${issues}`);
+  }
+  const g = parsed.data;
+  const trimmed: Record<string, unknown> = {
+    ...(g.coveragePagesScanned === 0 ? { status: 'blocked' } : {}),
+    mode: g.mode,
+    releaseConfidence: g.releaseConfidence,
+    coveragePagesScanned: g.coveragePagesScanned,
+    coverageBudgetExceeded: g.coverageBudgetExceeded,
+    ...(g.coverageWarning ? { coverageWarning: g.coverageWarning } : {}),
+    // Include up to 20 gaps for conciseness.
+    gaps: g.gaps.slice(0, 20),
+  };
+  return JSON.stringify(trimmed);
+}
+
+/** Read a qulib analyze report.json and build a concise observed summary from it. */
 async function summarizeReportFile(reportPath: string): Promise<string> {
   const abs = resolve(reportPath.trim());
   const raw = await readBoundedRegularFile(abs, {
     maxBytes: MAX_REPORT_FILE_BYTES,
     label: '--report file',
   });
-  let report: Record<string, unknown>;
-  try {
-    report = JSON.parse(raw) as Record<string, unknown>;
-  } catch {
-    throw new Error(`--report file is not valid JSON: ${abs}`);
-  }
-
-  // Extract a meaningful trimmed subset from the analyze report.
-  const trimmed: Record<string, unknown> = {
-    status: report.status,
-    coverageScore: report.coverageScore,
-    releaseConfidence: report.releaseConfidence,
-  };
-
-  // Include up to 20 gaps for conciseness.
-  if (Array.isArray(report.gaps)) {
-    trimmed.gaps = (report.gaps as unknown[]).slice(0, 20);
-  }
-
-  // Include honesty notes if present.
-  if (Array.isArray(report.honestyNotes)) {
-    trimmed.honestyNotes = report.honestyNotes;
-  }
-
-  return JSON.stringify(trimmed);
+  return summarizeAnalyzeReport(raw, `--report file ${abs}`);
 }
 
 /** Build an observed summary by running analyzeApp against a URL. */
@@ -138,6 +153,8 @@ async function summarizeUrl(url: string): Promise<string> {
     status: result.status,
     coverageScore: result.coverageScore,
     releaseConfidence: result.releaseConfidence,
+    coveragePagesScanned: result.gapAnalysis.coveragePagesScanned,
+    ...(result.gapAnalysis.coverageWarning ? { coverageWarning: result.gapAnalysis.coverageWarning } : {}),
     gaps: (result.gaps ?? []).slice(0, 20),
   };
 
