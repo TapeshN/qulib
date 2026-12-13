@@ -3,6 +3,7 @@ import { dirname, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { HarnessConfigSchema, type HarnessConfig } from '../schemas/config.schema.js';
 import { readBoundedRegularFile } from '../security/bounded-read.js';
+import { DEFAULT_SCORING_WEIGHTS } from '../tools/scoring/gaps.js';
 
 function hasSymlinkComponentWithin(absTarget: string, absRoot: string): boolean {
   const rel = relative(absRoot, absTarget);
@@ -102,6 +103,46 @@ function assertSafeImplicitJsonConfig(config: HarnessConfig, cwd: string): void 
   }
 }
 
+/**
+ * Gate policy (scoring weights, minimum coverage floor) decides whether a CI gate passes.
+ * An implicitly discovered repository config is untrusted data, so it may only make that
+ * policy STRICTER: any weight below the default, or a coverage floor below the default, is
+ * reset to the trusted default with a warning. An explicit `--config` is not restricted.
+ */
+function restrictImplicitGatePolicy(config: HarnessConfig, warn: (msg: string) => void): HarnessConfig {
+  const loosened: string[] = [];
+  let scoringWeights = config.scoringWeights;
+  if (scoringWeights) {
+    const kept: NonNullable<HarnessConfig['scoringWeights']> = {};
+    for (const severity of ['critical', 'high', 'medium', 'low'] as const) {
+      const value = scoringWeights[severity];
+      if (value === undefined) continue;
+      if (value < DEFAULT_SCORING_WEIGHTS[severity]) {
+        loosened.push(`scoringWeights.${severity}=${value}`);
+      } else {
+        kept[severity] = value;
+      }
+    }
+    scoringWeights = Object.keys(kept).length > 0 ? kept : undefined;
+  }
+  let minPagesForConfidence = config.minPagesForConfidence;
+  if (minPagesForConfidence < DEFAULT_HARNESS_CONFIG.minPagesForConfidence) {
+    loosened.push(`minPagesForConfidence=${minPagesForConfidence}`);
+    minPagesForConfidence = DEFAULT_HARNESS_CONFIG.minPagesForConfidence;
+  }
+  if (loosened.length === 0) return config;
+  warn(
+    `[qulib] Ignoring gate-loosening field(s) in implicit qulib.config.json [${loosened.join(', ')}]; ` +
+      'using trusted defaults. Pass --config qulib.config.json explicitly to apply them.'
+  );
+  const { scoringWeights: _dropped, ...rest } = config;
+  return {
+    ...rest,
+    minPagesForConfidence,
+    ...(scoringWeights ? { scoringWeights } : {}),
+  };
+}
+
 const MAX_CONFIG_JSON_BYTES = 256 * 1024;
 const EXECUTABLE_IMPLICIT_CONFIG_CANDIDATES = ['qulib.config.ts', 'qulib.config.mts', 'qulib.config.js', 'qulib.config.mjs'] as const;
 
@@ -185,7 +226,7 @@ export async function loadConfigFile(
     if (existsSync(jsonPath)) {
       const config = await loadJsonConfigFile(jsonPath, [cwd]);
       assertSafeImplicitJsonConfig(config, cwd);
-      return config;
+      return restrictImplicitGatePolicy(config, warn);
     }
     const ignoredExec = EXECUTABLE_IMPLICIT_CONFIG_CANDIDATES.find((candidate) =>
       existsSync(resolve(cwd, candidate))
