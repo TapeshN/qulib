@@ -84,7 +84,13 @@ export function urlCarriesCredentialInQuery(parsed: URL, secretValues: string[])
     /* keep raw */
   }
   for (const val of secretValues) {
-    if (!val || val.length < 3) continue;
+    if (!val) continue;
+    if (val.length < 3) {
+      // A one- or two-character secret is matched as a whole parameter value only (substring
+      // matching would flag unrelated values), under any field name.
+      if ([...parsed.searchParams.values()].some((pv) => pv === val)) return true;
+      continue;
+    }
     if (
       rawQuery.includes(val) ||
       decodedQuery.includes(val) ||
@@ -311,7 +317,7 @@ async function createAuthenticatedContextInternal(
   // progress, so a blocked redirect (meta-refresh, JS location, step-1 hand-off, post-submit 3xx)
   // or a POST over the cap is reported as the refusal it is, immediately, instead of surfacing
   // later as a login timeout.
-  type LoginBlock = { kind: 'origin'; origin: string } | { kind: 'post-cap' };
+  type LoginBlock = { kind: 'origin'; origin: string } | { kind: 'post-cap' } | { kind: 'unsafe-get' };
   let postCapExceeded = false;
   let signalLoginBlocked: (block: LoginBlock) => void = () => {};
   const loginBlocked = new Promise<LoginBlock>((resolve) => {
@@ -325,11 +331,23 @@ async function createAuthenticatedContextInternal(
     postCapExceeded = true;
     signalLoginBlocked({ kind: 'post-cap' });
   };
+  const unsafeGetRefusal = (): Error =>
+    new Error(
+      'Security violation: refusing credential submission — login attempted a GET/HEAD request carrying credential data in the URL query.'
+    );
+  const markUnsafeGetCredential = (): void => {
+    abortedUnsafeGetCredential = true;
+    signalLoginBlocked({ kind: 'unsafe-get' });
+  };
   const raceLoginBlocked = <T>(wait: Promise<T>, prefix: string): Promise<T> =>
     Promise.race([
       wait,
       loginBlocked.then((block): never => {
-        throw block.kind === 'origin' ? unapprovedOriginRefusal(block.origin, prefix) : postCapRefusal();
+        throw block.kind === 'origin'
+          ? unapprovedOriginRefusal(block.origin, prefix)
+          : block.kind === 'unsafe-get'
+            ? unsafeGetRefusal()
+            : postCapRefusal();
       }),
     ]);
 
@@ -381,7 +399,7 @@ async function createAuthenticatedContextInternal(
       (method === 'GET' || method === 'HEAD') &&
       urlCarriesCredentialInQuery(parsed, loginSecrets)
     ) {
-      abortedUnsafeGetCredential = true;
+      markUnsafeGetCredential();
       await route.abort('accessdenied');
       return;
     }
@@ -446,7 +464,7 @@ async function createAuthenticatedContextInternal(
             (nextMethod === 'GET' || nextMethod === 'HEAD') &&
             urlCarriesCredentialInQuery(nextUrl, loginSecrets)
           ) {
-            abortedUnsafeGetCredential = true;
+            markUnsafeGetCredential();
             throw new Error(
               'Network policy violation: login redirect places credential material in query string.'
             );
