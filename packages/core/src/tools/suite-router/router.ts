@@ -236,12 +236,16 @@ function scenarioSemanticFingerprint(scenario: {
   return { titleTokens, stepTemplates, stepTokens };
 }
 
+type ScenarioFingerprint = ReturnType<typeof scenarioSemanticFingerprint>;
+
 function computeScenarioOverlap(
   a: { title: string; steps: Array<{ effectiveKeyword: string; text: string }> },
   b: { title: string; steps: Array<{ effectiveKeyword: string; text: string }> }
 ): number {
-  const fa = scenarioSemanticFingerprint(a);
-  const fb = scenarioSemanticFingerprint(b);
+  return computeFingerprintOverlap(scenarioSemanticFingerprint(a), scenarioSemanticFingerprint(b));
+}
+
+function computeFingerprintOverlap(fa: ScenarioFingerprint, fb: ScenarioFingerprint): number {
   const templateSim = computeJaccardSimilarity(fa.stepTemplates, fb.stepTemplates);
   const tokenSim = computeJaccardSimilarity(fa.stepTokens, fb.stepTokens);
   const titleSim = computeJaccardSimilarity(fa.titleTokens, fb.titleTokens);
@@ -484,6 +488,17 @@ export function measureSuiteStepMetrics(
 }
 
 /**
+ * Aggregate work budgets for `consolidateFeatureSuite`. The scenario / step ceilings are checked
+ * after parsing and before any comparison; `maxCanonicalSteps` bounds the Given/When canonical
+ * pool each step is compared against.
+ */
+export const CONSOLIDATE_SUITE_LIMITS = Object.freeze({
+  maxScenarios: 2_000,
+  maxSteps: 20_000,
+  maxCanonicalSteps: 1_000,
+});
+
+/**
  * Deterministically consolidates an entire `.feature` suite:
  * - Rewrites steps onto `canonicalStanzas` + `domainGlossary` + selector-free phrasing
  * - Collapses semantically equivalent drifted step variants (`Given`/`When`) onto a single
@@ -499,6 +514,27 @@ export function consolidateFeatureSuite(input: ConsolidateSuiteInput): Consolida
 
   const beforeParsed = input.features.map(parseFeatureDocument);
   const beforeMetrics = measureSuiteStepMetrics(beforeParsed, tagBudget);
+  // Consolidation runs synchronously (on the MCP event loop): refuse oversized aggregate work
+  // before any pairwise comparison, whatever the per-document byte limits allowed through.
+  if (
+    beforeMetrics.scenarioCount > CONSOLIDATE_SUITE_LIMITS.maxScenarios ||
+    beforeMetrics.totalSteps > CONSOLIDATE_SUITE_LIMITS.maxSteps
+  ) {
+    throw new Error(
+      `Suite consolidation budget exceeded (${beforeMetrics.scenarioCount} scenarios / ${beforeMetrics.totalSteps} steps; ` +
+        `max ${CONSOLIDATE_SUITE_LIMITS.maxScenarios} scenarios / ${CONSOLIDATE_SUITE_LIMITS.maxSteps} steps). Split the suite into smaller batches.`
+    );
+  }
+  // Fingerprints of kept scenarios, recomputed only when a merge appends steps to one.
+  const keptFingerprints = new WeakMap<ParsedGherkinScenario, ScenarioFingerprint>();
+  const fingerprintOfKept = (kept: ParsedGherkinScenario): ScenarioFingerprint => {
+    let fp = keptFingerprints.get(kept);
+    if (!fp) {
+      fp = scenarioSemanticFingerprint(kept);
+      keptFingerprints.set(kept, fp);
+    }
+    return fp;
+  };
 
   let trimmedTagsCount = 0;
   let collapsedStepVariants = 0;
@@ -539,6 +575,8 @@ export function consolidateFeatureSuite(input: ConsolidateSuiteInput): Consolida
           !norm.reusedStanza
         ) {
           const stepTokens = tokenizeSemanticText(finalText);
+          // The pool is bounded (CONSOLIDATE_SUITE_LIMITS.maxCanonicalSteps): once full, a step
+          // with no equivalent among the earlier canonical steps keeps its own wording.
           const match = canonicalPool.find(
             (entry) =>
               entry.effectiveKeyword === step.effectiveKeyword &&
@@ -554,7 +592,7 @@ export function consolidateFeatureSuite(input: ConsolidateSuiteInput): Consolida
               argIdx += 1;
               return `"${replacement}"`;
             });
-          } else {
+          } else if (canonicalPool.length < CONSOLIDATE_SUITE_LIMITS.maxCanonicalSteps) {
             canonicalPool.push({
               effectiveKeyword: step.effectiveKeyword,
               tokens: stepTokens,
@@ -583,13 +621,11 @@ export function consolidateFeatureSuite(input: ConsolidateSuiteInput): Consolida
       }
 
       // Check near-duplicate scenario merge against already-kept scenarios in same layer
+      const candidateFingerprint = scenarioSemanticFingerprint({ title: normalizedTitle, steps: newSteps });
       const duplicateOf = keptScenariosGlobal.find(
         (kept) =>
           kept.layer === scen.layer &&
-          computeScenarioOverlap(
-            { title: normalizedTitle, steps: newSteps },
-            { title: kept.title, steps: kept.steps }
-          ) >= 0.85
+          computeFingerprintOverlap(candidateFingerprint, fingerprintOfKept(kept)) >= 0.85
       );
 
       if (duplicateOf) {
@@ -601,6 +637,7 @@ export function consolidateFeatureSuite(input: ConsolidateSuiteInput): Consolida
           if (s.effectiveKeyword === 'Then' && !keptThenTemplates.has(s.template)) {
             duplicateOf.steps.push({ ...s, keyword: 'And' });
             keptThenTemplates.add(s.template);
+            keptFingerprints.delete(duplicateOf);
           }
         }
         const overlapScore = computeScenarioOverlap(
