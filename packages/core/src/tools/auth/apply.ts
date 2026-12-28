@@ -30,6 +30,7 @@ import {
   resolveApprovedAuthOrigins,
 } from '../../security/url-safety.js';
 import { launchBrowser } from '../explorers/browser.js';
+import { abortUnlessSettled } from '../../security/route-settle.js';
 
 export {
   DEFAULT_AUTH_USERNAME_SELECTOR,
@@ -491,7 +492,7 @@ async function createAuthenticatedContextInternal(
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      await route.abort(/Network policy violation/i.test(msg) ? 'accessdenied' : 'failed');
+      await abortUnlessSettled(route, /Network policy violation/i.test(msg) ? 'accessdenied' : 'failed');
     }
   };
 

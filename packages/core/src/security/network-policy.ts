@@ -4,6 +4,7 @@ import https from 'node:https';
 import { isIP } from 'node:net';
 import type { BrowserContext, Route } from '@playwright/test';
 import { assertHttpUrl } from './url-safety.js';
+import { abortUnlessSettled } from './route-settle.js';
 
 export type DnsLookupRecord = { address: string; family: number };
 export type DnsLookupFn = (
@@ -1274,9 +1275,9 @@ export async function installContextSecurityFirewall(
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       if (/Network policy violation|Read-only redirect violation/i.test(msg)) {
-        await route.abort('accessdenied');
+        await abortUnlessSettled(route, 'accessdenied');
       } else {
-        await route.abort('failed');
+        await abortUnlessSettled(route, 'failed');
       }
     }
   });

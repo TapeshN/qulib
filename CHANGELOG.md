@@ -20,6 +20,7 @@ confirmed real and fixed, each with a test that fails on 0.16.0 (#201, #202, #20
 
 - A button or link that a live page removes while Qulib is reading it no longer ends the whole scan with a 30-second
   timeout. It is skipped, and the rest of the site is checked.
+- A page that cancels a request while Qulib is answering it no longer ends the program with "Route is already handled".
 
 ### Security
 

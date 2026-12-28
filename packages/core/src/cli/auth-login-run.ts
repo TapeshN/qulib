@@ -20,6 +20,7 @@ import {
   resolveAndValidateBrowserTarget,
   type ValidatedBrowserTarget,
 } from '../security/network-policy.js';
+import { abortUnlessSettled } from '../security/route-settle.js';
 
 const builtInOAuthIds = new Set(BUILT_IN_OAUTH_PROVIDERS.map((p) => p.id));
 
@@ -186,7 +187,7 @@ export async function runAutomatedAuthLogin(params: {
       });
       return;
     } catch {
-      await route.abort('accessdenied');
+      await abortUnlessSettled(route, 'accessdenied');
       return;
     }
   });
