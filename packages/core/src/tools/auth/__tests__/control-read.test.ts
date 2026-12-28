@@ -22,3 +22,27 @@ test('a control the page removes mid-scan is skipped quickly instead of ending t
     await browser.close();
   }
 });
+
+test('a control that is present but slow is read again, never dropped', async () => {
+  const timeouts: Array<number | undefined> = [];
+  const slow = {
+    count: async () => 1,
+    textContent: async (options?: { timeout?: number }) => {
+      timeouts.push(options?.timeout);
+      if (options?.timeout) throw new Error('Timeout 500ms exceeded.');
+      return ' Sign in with SSO ';
+    },
+  };
+  assert.equal(await readControlLabel(slow), 'Sign in with SSO');
+  assert.deepEqual(timeouts, [500, undefined]);
+});
+
+test('a read that fails while the control is present still ends the scan', async () => {
+  const broken = {
+    count: async () => 1,
+    textContent: async () => {
+      throw new Error('Target page, context or browser has been closed');
+    },
+  };
+  await assert.rejects(readControlLabel(broken), /has been closed/);
+});

@@ -1,16 +1,30 @@
 import type { Locator } from '@playwright/test';
 
-/** How long one already-counted control may take to answer before it is skipped. */
+/** How long one already-counted control may take before we ask whether it still exists. */
 export const CONTROL_READ_TIMEOUT_MS = 500;
 
 /**
- * Read a control's text on a live page. The page may remove the control between `count()` and
- * this read (menus, carousels, hydration). Without its own limit the read waits 30 seconds and
- * then ends the whole scan. A control that is gone reads as an empty label, so callers skip it.
+ * Read from a control on a live page. The page may remove it between `count()` and this read
+ * (menus, carousels, hydration); without a check the read waits 30 seconds and then ends the
+ * whole scan. Only a control that is really gone is skipped (null). One that is present but slow
+ * is read again with the normal timeout, and an error there still ends the scan, so a finding is
+ * never dropped silently.
  */
-export async function readControlLabel(control: Pick<Locator, 'textContent'>): Promise<string> {
-  const text = await control.textContent({ timeout: CONTROL_READ_TIMEOUT_MS }).catch(() => null);
-  return (text ?? '').trim();
+async function readUnlessGone<T>(
+  control: Pick<Locator, 'count'>,
+  read: (options?: { timeout: number }) => Promise<T>
+): Promise<T | null> {
+  try {
+    return await read({ timeout: CONTROL_READ_TIMEOUT_MS });
+  } catch {
+    if ((await control.count()) === 0) return null;
+    return read();
+  }
+}
+
+/** Visible text of a control; empty when the control is gone. */
+export async function readControlLabel(control: Pick<Locator, 'count' | 'textContent'>): Promise<string> {
+  return ((await readUnlessGone(control, (options) => control.textContent(options))) ?? '').trim();
 }
 
 export interface ControlTraits {
@@ -21,9 +35,11 @@ export interface ControlTraits {
 }
 
 /** Accessibility traits of a control, read in one step, or null when the control is gone. */
-export async function readControlTraits(control: Pick<Locator, 'evaluate'>): Promise<ControlTraits | null> {
-  return control
-    .evaluate(
+export async function readControlTraits(
+  control: Pick<Locator, 'count' | 'evaluate'>
+): Promise<ControlTraits | null> {
+  return readUnlessGone(control, (options) =>
+    control.evaluate(
       (node: Element) => ({
         role: node.getAttribute('role'),
         tag: node.tagName.toLowerCase(),
@@ -31,7 +47,7 @@ export async function readControlTraits(control: Pick<Locator, 'evaluate'>): Pro
         aria: node.getAttribute('aria-label'),
       }),
       undefined,
-      { timeout: CONTROL_READ_TIMEOUT_MS }
+      options
     )
-    .catch(() => null);
+  );
 }
