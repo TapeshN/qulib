@@ -18,7 +18,7 @@
  *   any blocking item              → block
  *   confidenceScore === null       → block  (nothing evaluable; honesty floor)
  *   confidenceScore < failThreshold → hold
- *   unknown on a requiredSource OR
+ *   a requiredSource absent, unknown, not_applicable or null-scored OR
  *   confidenceScore < passThreshold → caution
  *   else                           → ship
  */
@@ -273,6 +273,18 @@ export function computeReleaseConfidence(input: ConfidenceInput): ReleaseConfide
     };
   });
 
+  // Required sources are satisfied only by a present, applicable, scored item. Fail closed:
+  // a required source that is absent, unknown, not_applicable or null-scored is unsatisfied.
+  const unsatisfiedRequired = policy.requiredSources.filter(
+    (source) =>
+      !input.evidence.some(
+        (item) =>
+          item.source === source &&
+          (item.applicability ?? 'applicable') === 'applicable' &&
+          item.score !== null
+      )
+  );
+
   // Determine verdict.
   let verdict: ConfidenceVerdict = 'ship';
   const blockers: string[] = [];
@@ -290,15 +302,17 @@ export function computeReleaseConfidence(input: ConfidenceInput): ReleaseConfide
   } else if (confidenceScore < policy.failThreshold) {
     verdict = 'hold';
   } else {
-    // Check if any required source is 'unknown'.
-    const unknownRequired = input.evidence.filter(
-      (item) =>
-        policy.requiredSources.includes(item.source) &&
-        (item.applicability ?? 'applicable') === 'unknown'
-    );
-    if (unknownRequired.length > 0 || confidenceScore < policy.passThreshold) {
+    // Any unsatisfied required source (absent, unknown, not_applicable, null score) → caution.
+    if (unsatisfiedRequired.length > 0 || confidenceScore < policy.passThreshold) {
       verdict = 'caution';
     }
+  }
+
+  // Fail closed on incomplete inputs: a disclosed incomplete/truncated collector input caps
+  // the verdict at caution. Never upgrades a worse verdict.
+  const incompleteInputs = input.incompleteInputs ?? [];
+  if (verdict === 'ship' && incompleteInputs.length > 0) {
+    verdict = 'caution';
   }
 
   // Level / label from shared ladder.
@@ -317,6 +331,16 @@ export function computeReleaseConfidence(input: ConfidenceInput): ReleaseConfide
   if (uncollectedSources.length > 0 || (weightSum > 0 && weightSum < modelWeightSum - 0.001)) {
     honestyNotes.push(
       buildCoverageSummaryNote(applicable.length, MODEL_SOURCES.length, weightSum, modelWeightSum)
+    );
+  }
+  for (const note of incompleteInputs) {
+    honestyNotes.push(`Incomplete input: ${note} Verdict cannot be ship.`);
+  }
+  for (const source of unsatisfiedRequired) {
+    honestyNotes.push(
+      input.evidence.some((item) => item.source === source)
+        ? `Required source '${source}' is present but produced no applicable score — verdict cannot be ship.`
+        : `Required source '${source}' is missing from the evidence bundle — verdict cannot be ship.`
     );
   }
   for (const item of excluded) {

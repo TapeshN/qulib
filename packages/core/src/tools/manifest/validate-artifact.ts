@@ -140,95 +140,176 @@ const SPEC_FILE_RE = /\.(?:spec|test)\.[jt]sx?$/i;
 const BRITTLE_SPEC_SELECTOR_RE =
   /(?:cy\.get|page\.locator)\s*\(\s*["'`](?:xpath=|\/\/|[^"'`]*(?:\s>\s|:nth-child\())/i;
 
-function escapeRegexLiteral(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
+/**
+ * One element of a compiled branch / ticket template. A template is a sequence of literal code
+ * units, single-character classes (`?`) and one-or-more runs of a class (placeholders and
+ * wildcards). It is matched by `matchTemplate`, a Thompson-style NFA simulation that runs in
+ * O(input length x template length) whatever the template looks like, so caller-supplied
+ * templates such as `{a}{b}{c}...` or `{x}:{y}:{z}...` cannot trigger regex backtracking.
+ */
+type TemplateToken =
+  | { kind: 'literal'; ch: string }
+  | { kind: 'one'; test: (ch: string) => boolean }
+  | { kind: 'plus'; test: (ch: string) => boolean };
+
+const isBranchSegmentChar = (ch: string): boolean => /[A-Za-z0-9._-]/.test(ch);
+const isBranchPathChar = (ch: string): boolean => /[A-Za-z0-9._/-]/.test(ch);
+/** Same set as the regex `.` without the `s` flag: anything but a line terminator. */
+const isNonLineTerminator = (ch: string): boolean =>
+  ch !== '\n' && ch !== '\r' && ch !== '\u2028' && ch !== '\u2029';
+const isSeverityChar = (ch: string): boolean => ch !== ']' && ch !== '\r' && ch !== '\n';
 
 /**
- * Safely converts a branch pattern such as `fix/*` or `fix/{ticket}-{slug}` into
- * a linear-time anchored regex without user-controlled regex injection or ReDoS.
+ * Returns `accepted` where accepted[k] is true when `tokens` match exactly input[0..k).
+ * One forward NFA pass over `input`; stops early once no state is alive.
  */
-function buildBranchPatternRegex(pattern: string): RegExp {
-  const tokens: string[] = [];
-  let i = 0;
-  while (i < pattern.length) {
-    if (pattern[i] === '{') {
-      const close = pattern.indexOf('}', i + 1);
-      if (close > i + 1) {
-        tokens.push('[A-Za-z0-9._-]+');
-        i = close + 1;
-        continue;
+function templatePrefixMatches(tokens: readonly TemplateToken[], input: string): boolean[] {
+  const m = tokens.length;
+  // State j (0..m): next token to match is j. State m + 1 + j: inside a `plus` token j having
+  // consumed at least one character (may loop, or move on to j + 1).
+  let active = new Uint8Array(2 * m + 2);
+  const closure = (set: Uint8Array): void => {
+    for (let j = 0; j < m; j += 1) {
+      if (set[m + 1 + j]) set[j + 1] = 1;
+    }
+  };
+  active[0] = 1;
+  closure(active);
+  const accepted: boolean[] = new Array(input.length + 1).fill(false);
+  accepted[0] = active[m] === 1;
+  for (let pos = 0; pos < input.length; pos += 1) {
+    const ch = input[pos]!;
+    const next = new Uint8Array(2 * m + 2);
+    let any = false;
+    for (let j = 0; j < m; j += 1) {
+      const tok = tokens[j]!;
+      if (active[j]) {
+        if (tok.kind === 'literal' ? tok.ch === ch : tok.test(ch)) {
+          if (tok.kind === 'plus') next[m + 1 + j] = 1;
+          else next[j + 1] = 1;
+          any = true;
+        }
+      }
+      if (active[m + 1 + j] && tok.kind === 'plus' && tok.test(ch)) {
+        next[m + 1 + j] = 1;
+        any = true;
       }
     }
-    if (pattern[i] === '<') {
-      const close = pattern.indexOf('>', i + 1);
+    if (!any) break;
+    closure(next);
+    active = next;
+    accepted[pos + 1] = active[m] === 1;
+  }
+  return accepted;
+}
+
+function matchTemplate(tokens: readonly TemplateToken[], input: string): boolean {
+  return templatePrefixMatches(tokens, input)[input.length] === true;
+}
+
+/** Converts a branch pattern such as `fix/*` or `fix/{ticket}-{slug}` into template tokens. */
+function compileBranchPattern(pattern: string): TemplateToken[] {
+  const tokens: TemplateToken[] = [];
+  let i = 0;
+  while (i < pattern.length) {
+    if (pattern[i] === '{' || pattern[i] === '<') {
+      const close = pattern.indexOf(pattern[i] === '{' ? '}' : '>', i + 1);
       if (close > i + 1) {
-        tokens.push('[A-Za-z0-9._-]+');
+        tokens.push({ kind: 'plus', test: isBranchSegmentChar });
         i = close + 1;
         continue;
       }
     }
     if (pattern.startsWith('**', i)) {
-      tokens.push('[A-Za-z0-9._/-]+');
+      tokens.push({ kind: 'plus', test: isBranchPathChar });
       i += 2;
       continue;
     }
     if (pattern[i] === '*') {
       // Trailing `*` matches remaining git branch segments (`fix/*` matches `fix/a-b` and `fix/scope/a-b`);
       // inline `*` matches a single segment without `/`
-      tokens.push(i === pattern.length - 1 ? '[A-Za-z0-9._/-]+' : '[A-Za-z0-9._-]+');
+      tokens.push({ kind: 'plus', test: i === pattern.length - 1 ? isBranchPathChar : isBranchSegmentChar });
       i += 1;
       continue;
     }
     if (pattern[i] === '?') {
-      tokens.push('[A-Za-z0-9._-]');
+      tokens.push({ kind: 'one', test: isBranchSegmentChar });
       i += 1;
       continue;
     }
-    tokens.push(escapeRegexLiteral(pattern[i]!));
+    tokens.push({ kind: 'literal', ch: pattern[i]! });
     i += 1;
   }
-  return new RegExp(`^${tokens.join('')}$`);
+  return tokens;
 }
 
 /**
- * Safely converts a ticket title template such as `[{severity}] {area}: {summary}`
- * into an anchored matcher verifying that required literal delimiters and placeholders
- * are satisfied by the ticket's title line.
+ * Compiles a ticket title template such as `[{severity}] {area}: {summary}`. When the FIRST
+ * placeholder is `{severity}` its text is captured (shortest match that lets the rest of the
+ * template match, i.e. the former lazy-regex capture) so the caller can check it against the
+ * severity mapping.
  */
-function buildTitleTemplateRegex(template: string): {
-  regex: RegExp;
+function compileTitleTemplate(template: string): {
+  tokens: TemplateToken[];
   capturesSeverityFirst: boolean;
+  firstPlaceholderIndex: number;
 } {
-  const parts: string[] = [];
+  const tokens: TemplateToken[] = [];
   let i = 0;
   let placeholderIndex = 0;
   let capturesSeverityFirst = false;
+  let firstPlaceholderIndex = -1;
 
   while (i < template.length) {
     if (template[i] === '{') {
       const close = template.indexOf('}', i + 1);
       if (close > i + 1) {
         const key = template.slice(i + 1, close).trim().toLowerCase();
-        if (placeholderIndex === 0 && key === 'severity') {
-          capturesSeverityFirst = true;
-          parts.push('([^\\]\\r\\n]+?)');
-        } else {
-          parts.push('(.+?)');
+        if (placeholderIndex === 0) {
+          firstPlaceholderIndex = tokens.length;
+          if (key === 'severity') capturesSeverityFirst = true;
         }
+        tokens.push({
+          kind: 'plus',
+          test: placeholderIndex === 0 && key === 'severity' ? isSeverityChar : isNonLineTerminator,
+        });
         placeholderIndex += 1;
         i = close + 1;
         continue;
       }
     }
-    parts.push(escapeRegexLiteral(template[i]!));
+    tokens.push({ kind: 'literal', ch: template[i]! });
     i += 1;
   }
+  return { tokens, capturesSeverityFirst, firstPlaceholderIndex };
+}
 
-  return {
-    regex: new RegExp(`^${parts.join('')}$`),
-    capturesSeverityFirst,
-  };
+/**
+ * Matches a compiled title template against `title` in linear time. Returns null on mismatch,
+ * else the text of the first placeholder (empty string when the template has none).
+ */
+function matchTitleTemplate(
+  compiled: ReturnType<typeof compileTitleTemplate>,
+  title: string
+): { firstPlaceholder: string } | null {
+  const { tokens, firstPlaceholderIndex } = compiled;
+  if (!matchTemplate(tokens, title)) return null;
+  if (firstPlaceholderIndex < 0) return { firstPlaceholder: '' };
+  // Everything before the first placeholder is literal, so its span is fixed.
+  const prefixLen = firstPlaceholderIndex;
+  const placeholder = tokens[firstPlaceholderIndex] as Extract<TemplateToken, { kind: 'plus' }>;
+  // suffixOk[k]: the tokens after the first placeholder match title[k..]. Computed with one pass
+  // of the reversed tokens over the reversed title.
+  const rest = tokens.slice(firstPlaceholderIndex + 1).reverse();
+  // Reverse by UTF-16 code unit, the unit the matcher (and the former regex) works in.
+  const reversedAccepts = templatePrefixMatches(rest, title.split('').reverse().join(''));
+  for (let end = prefixLen + 1; end <= title.length; end += 1) {
+    if (!placeholder.test(title[end - 1]!)) break;
+    if (reversedAccepts[title.length - end] === true) {
+      return { firstPlaceholder: title.slice(prefixLen, end) };
+    }
+  }
+  return null;
 }
 
 function scanSecretsByLine(lines: readonly string[], violations: StandardsViolation[]): void {
@@ -544,8 +625,7 @@ function validateBranchName(
   }
 
   const pattern = manifest.standards.codeAndPr.fixBranchPattern;
-  const matcher = buildBranchPatternRegex(pattern);
-  if (!matcher.test(raw)) {
+  if (!matchTemplate(compileBranchPattern(pattern), raw)) {
     violations.push({
       code: 'BRANCH_PATTERN_MISMATCH',
       message: `Branch name "${raw}" does not match configured fixBranchPattern "${pattern}".`,
@@ -579,8 +659,10 @@ function validateBugTicket(
 
   const rawTitle = lines[titleIdx]!.trim().replace(/^#+\s+/, '').trim();
   const boundedTitle = rawTitle.slice(0, 500);
-  const { regex: titleRe, capturesSeverityFirst } = buildTitleTemplateRegex(tickets.titleTemplate);
-  const titleMatch = titleRe.exec(boundedTitle);
+  const compiledTitle = compileTitleTemplate(tickets.titleTemplate);
+  const { capturesSeverityFirst } = compiledTitle;
+  const titleMatchResult = matchTitleTemplate(compiledTitle, boundedTitle);
+  const titleMatch = titleMatchResult ? [boundedTitle, titleMatchResult.firstPlaceholder] : null;
 
   if (!titleMatch) {
     violations.push({

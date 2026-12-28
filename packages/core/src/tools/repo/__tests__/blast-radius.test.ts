@@ -109,3 +109,49 @@ describe('git diff reverse-import blast-radius mapper', () => {
     assert.equal(validateGitDiffRef('origin/main...HEAD'), 'origin/main...HEAD');
   });
 });
+
+describe('blast-radius completeness (fail closed on skipped sources)', () => {
+  function makeRepo(): string {
+    const repo = mkdtempSync(join(tmpdir(), 'qulib-blast-trunc-'));
+    mkdirSync(join(repo, 'src/lib'), { recursive: true });
+    mkdirSync(join(repo, 'src/app/billing'), { recursive: true });
+    writeFileSync(join(repo, 'src/lib/money.ts'), 'export const cents = (n: number) => n * 100;\n');
+    return repo;
+  }
+
+  it('reports incomplete status when an oversized page importing the changed module is skipped', async () => {
+    const repo = makeRepo();
+    try {
+      // Page imports the changed module but is padded past the per-file read limit.
+      writeFileSync(
+        join(repo, 'src/app/billing/page.tsx'),
+        "import { cents } from '../../lib/money';\nexport default function Billing() { return cents(1); }\n" +
+          `// ${'x'.repeat(4096)}\n`
+      );
+      const res = await computeBlastRadius(repo, {
+        changedFiles: ['src/lib/money.ts'],
+        budgets: { maxFileBytes: 1024 },
+      });
+      assert.equal(res.truncated, true, 'skipped source must mark the result incomplete');
+      assert.ok((res.omittedCount ?? 0) >= 1);
+      assert.ok((res.scanWarnings ?? []).some((w) => /oversized/i.test(w)));
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('a complete scan reports truncated=false and finds the affected route', async () => {
+    const repo = makeRepo();
+    try {
+      writeFileSync(
+        join(repo, 'src/app/billing/page.tsx'),
+        "import { cents } from '../../lib/money';\nexport default function Billing() { return cents(1); }\n"
+      );
+      const res = await computeBlastRadius(repo, { changedFiles: ['src/lib/money.ts'] });
+      assert.equal(res.truncated, false);
+      assert.deepEqual(res.affectedRoutes, ['/billing']);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});

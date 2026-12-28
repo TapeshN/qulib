@@ -200,6 +200,116 @@ const SEARCH_FILTER_SORT_RE = /\b(?:search|filter|sort|debounce|empty-state)\b/i
 const API_OR_RBAC_RE =
   /\b(?:api\s+client|responds?\s+with\s+status|403\s+forbidden|401\s+unauthorized|status\s+\d{3}|rbac|protected\s+endpoint|schema-valid)\b/i;
 
+// ---------------------------------------------------------------------------
+// Request / persona binding for generated API, RBAC and role-scoped UI tests.
+// Fail closed: a scenario is bound to the endpoint, method and persona it names; when an
+// API/RBAC scenario names no endpoint, the emitted test fails instead of probing a generic
+// health URL (a passing generic probe is no evidence the named operation works).
+// ---------------------------------------------------------------------------
+
+const SAFE_PATH_CHARS = '[A-Za-z0-9_\\-./:{}~%]';
+const EXPLICIT_METHOD_PATH_RE = new RegExp(
+  `\\b(GET|POST|PUT|PATCH|DELETE)\\s+["']?(\\/${SAFE_PATH_CHARS}*)`,
+  'i'
+);
+const QUOTED_PATH_RE = new RegExp(`(["'])(\\/${SAFE_PATH_CHARS}*)\\1`);
+
+interface ResolvedApiRequest {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  path: string;
+  /** Index of the Cucumber `{string}` parameter holding the path (double-quoted path only). */
+  pathParamIndex?: number;
+}
+
+function inferMethodFromVerbs(text: string): ResolvedApiRequest['method'] | undefined {
+  if (/\b(?:delete|deletes|remove|removes|destroy|destroys)\b/i.test(text)) return 'DELETE';
+  if (/\b(?:create|creates|post|posts|submit|submits|add|adds)\b/i.test(text)) return 'POST';
+  if (/\b(?:update|updates|edit|edits|modify|modifies|change|changes|rename|renames)\b/i.test(text)) return 'PATCH';
+  if (/\b(?:request|requests|fetch|fetches|get|gets|view|views|read|reads|open|opens|list|lists|load|loads|visit|visits|call|calls)\b/i.test(text)) return 'GET';
+  return undefined;
+}
+
+/** Resolve the HTTP request a single step names: `GET /api/x`, or a quoted path plus an action verb. */
+function resolveApiRequestFromText(text: string): ResolvedApiRequest | undefined {
+  const explicit = text.match(EXPLICIT_METHOD_PATH_RE);
+  if (explicit?.[1] && explicit[2]) {
+    const method = explicit[1].toUpperCase() as ResolvedApiRequest['method'];
+    explicit[2] = explicit[2].replace(/[.,;:]+$/, '') || '/';
+    // A double-quoted path becomes a Cucumber {string} parameter.
+    const quotedIdx = doubleQuotedParamIndex(text, explicit[2]);
+    return { method, path: explicit[2], ...(quotedIdx !== undefined ? { pathParamIndex: quotedIdx } : {}) };
+  }
+  const quoted = text.match(QUOTED_PATH_RE);
+  if (quoted?.[2]) {
+    const method = inferMethodFromVerbs(text.replace(QUOTED_PATH_RE, ' '));
+    if (!method) return undefined;
+    const quotedIdx = quoted[1] === '"' ? doubleQuotedParamIndex(text, quoted[2]) : undefined;
+    return { method, path: quoted[2], ...(quotedIdx !== undefined ? { pathParamIndex: quotedIdx } : {}) };
+  }
+  return undefined;
+}
+
+function doubleQuotedParamIndex(text: string, value: string): number | undefined {
+  const all = [...text.matchAll(/"([^"]*)"/g)].map((m) => m[1] ?? '');
+  const idx = all.indexOf(value);
+  return idx >= 0 ? idx : undefined;
+}
+
+/** Expected HTTP status asserted by a scenario's Then steps (explicit code wins). */
+function resolveExpectedStatus(thenText: string): number {
+  const explicit = thenText.match(/\b(?:status(?:\s+code)?|responds?(?:\s+with)?|returns?|receives?|HTTP)\D{0,20}?\b([1-5]\d\d)\b/i);
+  if (explicit?.[1]) return Number(explicit[1]);
+  const bare = thenText.match(/\b([1-5]\d\d)\b/);
+  if (bare?.[1]) return Number(bare[1]);
+  if (/forbidden|unauthorized\s+cross-role|denied/i.test(thenText)) return 403;
+  if (/unauthorized|unauthenticated/i.test(thenText)) return 401;
+  return 200;
+}
+
+/** A Then step that asserts an HTTP status code (e.g. "the response status is 403"). */
+const HTTP_STATUS_ASSERTION_RE =
+  /\b(?:status(?:\s+code)?|responds?|returns?|receives?|HTTP)\b\D{0,20}?\b[1-5]\d\d\b/i;
+
+const ANONYMOUS_ACTOR_RE =
+  /\b(?:unauthenticated|anonymous|signed[- ]out|logged[- ]out|without\s+a\s+session|no\s+session|public\s+visitor)\b/i;
+
+/**
+ * Resolve the persona a scenario runs as: a quoted manifest persona id / role label in a
+ * Given or When step, or a data-table `user_id`/`role` row. Returns `'anonymous'` for an
+ * explicitly unauthenticated actor and `undefined` when the scenario names no persona.
+ */
+function resolveScenarioPersonaId(
+  steps: readonly ParsedGherkinStep[],
+  manifest: QulibProductManifest
+): string | undefined {
+  const personas = new Map<string, string>();
+  for (const env of manifest.environments) {
+    for (const p of env.personas ?? []) {
+      personas.set(p.id.toLowerCase(), p.id);
+      personas.set(p.role.toLowerCase(), p.id);
+    }
+  }
+  for (const role of manifest.roles ?? []) {
+    if (!personas.has(role.id.toLowerCase())) personas.set(role.id.toLowerCase(), role.id);
+    if (!personas.has(role.name.toLowerCase())) personas.set(role.name.toLowerCase(), role.id);
+  }
+  const setupSteps = steps.filter((st) => st.effectiveKeyword !== 'Then');
+  for (const st of setupSteps) {
+    for (const m of st.text.matchAll(/"([^"]+)"|'([^']+)'/g)) {
+      const hit = personas.get((m[1] ?? m[2] ?? '').trim().toLowerCase());
+      if (hit) return slugifyIdentifier(hit, 'default-persona');
+    }
+    for (const row of (st.dataTable ?? []).slice(1)) {
+      for (const cell of row) {
+        const hit = personas.get(cell.trim().toLowerCase());
+        if (hit) return slugifyIdentifier(hit, 'default-persona');
+      }
+    }
+  }
+  if (setupSteps.some((st) => ANONYMOUS_ACTOR_RE.test(st.text))) return 'anonymous';
+  return undefined;
+}
+
 function stepToCucumberExpression(rawStepText: string): {
   expression: string;
   paramNames: string[];
@@ -358,8 +468,15 @@ function buildCypressAuthSupport(
     '  const loginActor = String(Cypress.env(`QULIB_USER_${personaKey}`) || Cypress.env(\'QULIB_DEFAULT_USER\') || \'\');',
     '  const loginPassphrase = String(Cypress.env(`QULIB_PASS_${personaKey}`) || Cypress.env(\'QULIB_DEFAULT_PASS\') || \'\');',
     '',
+    "  // Protected identity endpoint: a cached session is valid ONLY if it returns exactly 200",
+    "  // (401/403 are an expired or failed login, never a valid session) for the requested role.",
+    "  const identityPath = String(Cypress.env('QULIB_IDENTITY_PATH') || '/api/me');",
+    '  const assertNotOnLoginPage = (): void => {',
+    "    cy.location('pathname').should('not.match', /\\/(?:login|sign-?in)(?:\\/|$)/i);",
+    '  };',
+    '',
     '  cy.session(',
-    '    [options.personaId, baseUrl],',
+    "    [options.personaId, options.role ?? '', baseUrl],",
     '    () => {',
     '      if (!loginActor || !loginPassphrase) {',
     "        throw new Error(`Missing vaulted runtime credentials for persona ${options.personaId}`);",
@@ -367,16 +484,23 @@ function buildCypressAuthSupport(
     "      cy.visit('/login');",
     idpBlock,
     "      cy.url().should('include', new URL(baseUrl).origin);",
+    '      assertNotOnLoginPage();',
     '    },',
     '    {',
     '      validate: () => {',
-    "        cy.request({ url: '/api/health', failOnStatusCode: false }).its('status').should('be.lessThan', 500);",
+    '        cy.request({ url: identityPath, failOnStatusCode: false }).then((res) => {',
+    '          expect(res.status).to.equal(200);',
+    '          if (options.role) {',
+    "            expect(JSON.stringify(res.body ?? '').toLowerCase()).to.contain(options.role.toLowerCase());",
+    '          }',
+    '        });',
     '      },',
     '      cacheAcrossSpecs: true,',
     '    }',
     '  );',
     '',
     "  cy.visit(options.landingPath || '/');",
+    '  assertNotOnLoginPage();',
     `  cy.get('[data-testid="${appShellTestId}"], main, [role="main"]').first().should('be.visible');`,
     '}',
     '',
@@ -595,8 +719,13 @@ function buildCypressStepBody(
     return {
       emitsViewportOracle: false,
       bodyLines: [
-        '  const targetFixture = typeof param0 === \'string\' && param0 ? `cypress/fixtures/${param0}` : \'cypress/fixtures/sample-brief.pdf\';',
-        `  ${pageVarName}.uploadFixture(targetFixture);`,
+        "  const fixtureName = typeof param0 === 'string' && param0 ? param0 : 'sample-brief.pdf';",
+        '  // Feature text picks the fixture: one plain file name inside cypress/fixtures. Spaces and',
+        '  // Unicode letters are fine; separators, drive colons, a leading dot and control characters are not.',
+        "  if (fixtureName.startsWith('.') || /[\\\\/:\\u0000-\\u001f\\u007f]/.test(fixtureName)) {",
+        "    throw new Error(`Refusing upload fixture outside cypress/fixtures: ${JSON.stringify(fixtureName)}`);",
+        '  }',
+        `  ${pageVarName}.uploadFixture(\`cypress/fixtures/\${fixtureName}\`);`,
       ],
     };
   }
@@ -615,20 +744,44 @@ function buildCypressStepBody(
     };
   }
 
-  if (API_OR_RBAC_RE.test(txt)) {
-    const expects403 = /\b403\b|forbidden|unauthorized\s+cross-role/i.test(txt);
-    const expects401 = /\b401\b|unauthenticated/i.test(txt);
-    const expectedCode = expects403 ? 403 : expects401 ? 401 : 200;
-    return {
-      emitsViewportOracle: false,
-      bodyLines: [
-        "  const apiPath = String(Cypress.env('QULIB_API_PROBE_PATH') || '/api/health');",
-        '  cy.request({ method: \'GET\', url: apiPath, failOnStatusCode: false }).then((res) => {',
-        `    expect(res.status).to.equal(${expectedCode});`,
-        `    expect(res.duration).to.be.at.most(${p95Budget});`,
-        '  });',
-      ],
-    };
+  const stepRequest = resolveApiRequestFromText(txt);
+  const assertsHttpStatus = step.effectiveKeyword === 'Then' && HTTP_STATUS_ASSERTION_RE.test(txt);
+  if (stepRequest || assertsHttpStatus || API_OR_RBAC_RE.test(txt)) {
+    // Bind to the request this step names; a Then step asserts on the response captured by
+    // the scenario's own request (alias), never on a generic health probe.
+    const requestLines = stepRequest
+      ? [
+          `  cy.request({ method: '${stepRequest.method}', url: ${
+            stepRequest.pathParamIndex !== undefined
+              ? `param${stepRequest.pathParamIndex}`
+              : `'${escapeSingleQuotedTs(stepRequest.path)}'`
+          }, failOnStatusCode: false }).as('qulibApiResponse');`,
+        ]
+      : [];
+    if (step.effectiveKeyword === 'Then') {
+      const expectedCode = resolveExpectedStatus(txt);
+      return {
+        emitsViewportOracle: false,
+        bodyLines: [
+          ...requestLines,
+          `  cy.get('@qulibApiResponse').its('status').should('equal', ${expectedCode});`,
+          `  cy.get('@qulibApiResponse').its('duration').should('be.at.most', ${p95Budget});`,
+        ],
+      };
+    }
+    if (requestLines.length > 0) {
+      return { emitsViewportOracle: false, bodyLines: requestLines };
+    }
+    if (step.effectiveKeyword === 'When') {
+      return {
+        emitsViewportOracle: false,
+        bodyLines: [
+          "  throw new Error('qulib: no resolvable endpoint for this API/RBAC step — name the request as \"METHOD /path\"; a generic health probe is not evidence.');",
+        ],
+      };
+    }
+    // Given without an endpoint is setup only (e.g. "an api client"); the request comes later.
+    return { emitsViewportOracle: false, bodyLines: ["  cy.log('qulib: API client context');"] };
   }
 
   if (SEARCH_FILTER_SORT_RE.test(txt) && step.effectiveKeyword === 'When') {
@@ -641,7 +794,7 @@ function buildCypressStepBody(
     };
   }
 
-  if (step.effectiveKeyword === 'Given' && /authenticated|logged\s+in|workspace\s+member/i.test(txt)) {
+  if (step.effectiveKeyword === 'Given' && /authenticated|logged\s+in|signed\s+in|workspace\s+member|persona/i.test(txt)) {
     return {
       emitsViewportOracle: false,
       bodyLines: [
@@ -673,12 +826,18 @@ function buildPlaywrightAuthSupport(manifest: QulibProductManifest): string {
     ` * Generated by @qulib/core — Playwright Vaulted Persona Session Resolver (${toBlockCommentText(manifest.product.name)}).`,
     ' * Reads owner-only (0600) storageState files from local private `.qulib/sessions/` storage.',
     ' */',
+    "import { existsSync } from 'node:fs';",
     "import { resolve } from 'node:path';",
     '',
+    '/** Resolve a persona storageState file; fails closed when no saved session exists for it. */',
     'export function resolvePersonaStorageStatePath(personaId: string): string {',
     '  const cleanId = personaId.toLowerCase().replace(/[^a-z0-9._-]+/g, \'-\');',
     "  const rootDir = process.env.QULIB_SESSION_DIR || resolve(process.cwd(), '.qulib', 'sessions');",
-    '  return resolve(rootDir, `${cleanId}.json`);',
+    '  const statePath = resolve(rootDir, `${cleanId}.json`);',
+    '  if (!existsSync(statePath)) {',
+    '    throw new Error(`qulib: no saved session for persona "${cleanId}" (expected ${statePath}); create it before running role-scoped tests.`);',
+    '  }',
+    '  return statePath;',
     '}',
     '',
   ].join('\n');
@@ -1073,30 +1232,71 @@ export function compileExecutableSpecBundle(
         const tagPrefix = scen.tags.length > 0 ? `${scen.tags.join(' ')} ` : '';
         const testTitle = escapeSingleQuotedTs(`${tagPrefix}${scen.title}`.trim());
 
+        const personaId = resolveScenarioPersonaId(scen.steps, manifest);
+        const authenticatedPersona = personaId && personaId !== 'anonymous' ? personaId : undefined;
+        const storageStateLine = authenticatedPersona
+          ? `      storageState: resolvePersonaStorageStatePath('${escapeSingleQuotedTs(authenticatedPersona)}'),`
+          : undefined;
+        if (authenticatedPersona) needsAuthImport = true;
+
         if (isApiLayer && !hasViewportStep) {
-          const expects403 = /\b403\b|forbidden|unauthorized\s+cross-role/i.test(allStepText);
-          const expects401 = /\b401\b|unauthenticated/i.test(allStepText);
-          const expectedStatus = expects403 ? 403 : expects401 ? 401 : 200;
-          testBlocks.push(
-            [
-              `  test('${testTitle}', async ({ request }) => {`,
-              '    const startedAt = Date.now();',
-              "    const response = await request.get(process.env.QULIB_API_PROBE_PATH || '/api/health');",
-              '    const elapsedMs = Date.now() - startedAt;',
-              `    expect(response.status()).toBe(${expectedStatus});`,
-              `    expect(elapsedMs).toBeLessThanOrEqual(${p95Budget});`,
-              '  });',
-            ].join('\n')
-          );
+          const setupFirst = [
+            ...scen.steps.filter((st) => st.effectiveKeyword !== 'Then'),
+            ...scen.steps.filter((st) => st.effectiveKeyword === 'Then'),
+          ];
+          const apiRequest = setupFirst
+            .map((st) => resolveApiRequestFromText(st.text))
+            .find((r): r is ResolvedApiRequest => r !== undefined);
+          const thenText = scen.steps
+            .filter((st) => st.effectiveKeyword === 'Then')
+            .map((st) => st.text)
+            .join(' ');
+          const expectedStatus = resolveExpectedStatus(thenText || allStepText);
+          if (!apiRequest) {
+            testBlocks.push(
+              [
+                `  test('${testTitle}', async () => {`,
+                "    throw new Error('qulib: no resolvable endpoint for this API/RBAC scenario — name the request as \"METHOD /path\" in a step; a generic health probe is not evidence.');",
+                '  });',
+              ].join('\n')
+            );
+          } else {
+            testBlocks.push(
+              [
+                `  test('${testTitle}', async ({ playwright }) => {`,
+                '    const api = await playwright.request.newContext({',
+                '      baseURL: test.info().project.use.baseURL,',
+                ...(storageStateLine ? [storageStateLine] : []),
+                '    });',
+                '    try {',
+                '      const startedAt = Date.now();',
+                `      const response = await api.fetch('${escapeSingleQuotedTs(apiRequest.path)}', { method: '${apiRequest.method}' });`,
+                '      const elapsedMs = Date.now() - startedAt;',
+                `      expect(response.status()).toBe(${expectedStatus});`,
+                `      expect(elapsedMs).toBeLessThanOrEqual(${p95Budget});`,
+                '    } finally {',
+                '      await api.dispose();',
+                '    }',
+                '  });',
+              ].join('\n')
+            );
+          }
         } else {
-          needsAuthImport = true;
           const lines: string[] = [
-            `  test('${testTitle}', async ({ page }) => {`,
-            "    const personaPath = resolvePersonaStorageStatePath('default-persona');",
-            '    void personaPath;',
+            `  test('${testTitle}', async ({ browser }) => {`,
+            '    const context = await browser.newContext({',
+            '      baseURL: test.info().project.use.baseURL,',
+            ...(storageStateLine ? [storageStateLine] : []),
+            '    });',
+            '    const page = await context.newPage();',
+            '    try {',
             `    const domainPage = new ${po.className}(page);`,
             '    await domainPage.goto();',
           ];
+          if (authenticatedPersona) {
+            // The persona session must actually be authenticated: never accept a login page.
+            lines.push('    await expect(page).not.toHaveURL(/\\/(?:login|sign-?in)(?:\\/|$)/i);');
+          }
           if (hasUploadStep) {
             lines.push("    await domainPage.uploadFixture('tests/fixtures/sample-brief.pdf');");
           }
@@ -1112,7 +1312,7 @@ export function compileExecutableSpecBundle(
           } else {
             lines.push('    await expect(domainPage.rootContainer.first()).toBeVisible();');
           }
-          lines.push('  });');
+          lines.push('    } finally {', '      await context.close();', '    }', '  });');
           testBlocks.push(lines.join('\n'));
         }
         stepDefinitionCount += 1;

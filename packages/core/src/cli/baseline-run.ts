@@ -39,6 +39,7 @@ import { analyzeApp } from '../analyze.js';
 import type { HarnessConfig } from '../schemas/config.schema.js';
 import { readBoundedRegularFile } from '../security/bounded-read.js';
 import { assertCredentialFreeCliUrl } from '../security/url-safety.js';
+import { applyCliNetworkPolicyDefault } from './config-loader.js';
 
 const UrlSchema = z.string().transform((val) => {
   assertCredentialFreeCliUrl(val, '--url');
@@ -141,7 +142,7 @@ export async function runBaselineSave(
     const result = await analyzeApp({
       url,
       writeArtifacts: false,
-      config: liveCrawlConfig(),
+      config: applyCliNetworkPolicyDefault(liveCrawlConfig(), url),
     });
     analysis = result.gapAnalysis;
   }

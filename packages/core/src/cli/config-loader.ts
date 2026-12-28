@@ -3,6 +3,8 @@ import { dirname, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { HarnessConfigSchema, type HarnessConfig } from '../schemas/config.schema.js';
 import { readBoundedRegularFile } from '../security/bounded-read.js';
+import { buildCliBrowserNetworkPolicy, type CliNetworkPolicyOptions } from '../security/network-policy.js';
+import { DEFAULT_SCORING_WEIGHTS } from '../tools/scoring/gaps.js';
 
 function hasSymlinkComponentWithin(absTarget: string, absRoot: string): boolean {
   const rel = relative(absRoot, absTarget);
@@ -45,6 +47,18 @@ function resolvePathForContainment(targetPath: string): string {
   }
 }
 
+const ROUTE_CHECK_ORIGIN = 'https://route-check.invalid';
+
+/** True when a priority path stays on the target origin (`//host/x` and `/\\host/x` do not). */
+function isSameOriginRoutePath(rawPath: string): boolean {
+  try {
+    const resolved = new URL(rawPath.startsWith('/') ? rawPath : `/${rawPath}`, ROUTE_CHECK_ORIGIN);
+    return resolved.origin === ROUTE_CHECK_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Enforces a safe-subset policy on implicitly auto-discovered `cwd/qulib.config.json`
  * so an untrusted repository checkout cannot silently weaken security posture
@@ -78,6 +92,10 @@ function assertSafeImplicitJsonConfig(config: HarnessConfig, cwd: string): void 
   if (config.llmBaseUrl !== undefined) {
     violations.push('llmBaseUrl');
   }
+  const offOriginPriorityPaths = (config.priorityPaths ?? []).filter((p) => !isSameOriginRoutePath(p));
+  if (offOriginPriorityPaths.length > 0) {
+    violations.push('priorityPaths (an entry resolves to a different origin than the target)');
+  }
   if (config.outputDir !== undefined) {
     const absCwd = resolve(cwd);
     const absOut = resolve(absCwd, config.outputDir);
@@ -87,6 +105,10 @@ function assertSafeImplicitJsonConfig(config: HarnessConfig, cwd: string): void 
       canonicalOut === canonicalCwd || canonicalOut.startsWith(canonicalCwd + sep);
     if (!withinCwd || hasSymlinkComponentWithin(absOut, absCwd)) {
       violations.push(`outputDir ("${config.outputDir}" resolves outside working directory or traverses a symlink)`);
+    } else if (config.outputDir !== '' && canonicalOut === canonicalCwd) {
+      // Reports and scan state have fixed names (report.md, report.json, ...): writing them into
+      // the checkout root would silently replace the user's own files of the same name.
+      violations.push(`outputDir ("${config.outputDir}" is the working directory itself; use a subdirectory)`);
     }
   }
   if (violations.length > 0) {
@@ -98,8 +120,65 @@ function assertSafeImplicitJsonConfig(config: HarnessConfig, cwd: string): void 
   }
 }
 
+/**
+ * Gate policy (scoring weights, minimum coverage floor) decides whether a CI gate passes.
+ * An implicitly discovered repository config is untrusted data, so it may only make that
+ * policy STRICTER: any weight below the default, or a coverage floor below the default, is
+ * reset to the trusted default with a warning. An explicit `--config` is not restricted.
+ */
+function restrictImplicitGatePolicy(config: HarnessConfig, warn: (msg: string) => void): HarnessConfig {
+  const loosened: string[] = [];
+  let scoringWeights = config.scoringWeights;
+  if (scoringWeights) {
+    const kept: NonNullable<HarnessConfig['scoringWeights']> = {};
+    for (const severity of ['critical', 'high', 'medium', 'low'] as const) {
+      const value = scoringWeights[severity];
+      if (value === undefined) continue;
+      if (value < DEFAULT_SCORING_WEIGHTS[severity]) {
+        loosened.push(`scoringWeights.${severity}=${value}`);
+      } else {
+        kept[severity] = value;
+      }
+    }
+    scoringWeights = Object.keys(kept).length > 0 ? kept : undefined;
+  }
+  let minPagesForConfidence = config.minPagesForConfidence;
+  if (minPagesForConfidence < DEFAULT_HARNESS_CONFIG.minPagesForConfidence) {
+    loosened.push(`minPagesForConfidence=${minPagesForConfidence}`);
+    minPagesForConfidence = DEFAULT_HARNESS_CONFIG.minPagesForConfidence;
+  }
+  if (loosened.length === 0) return config;
+  warn(
+    `[qulib] Ignoring gate-loosening field(s) in implicit qulib.config.json [${loosened.join(', ')}]; ` +
+      'using trusted defaults. Pass --config qulib.config.json explicitly to apply them.'
+  );
+  const { scoringWeights: _dropped, ...rest } = config;
+  return {
+    ...rest,
+    minPagesForConfidence,
+    ...(scoringWeights ? { scoringWeights } : {}),
+  };
+}
+
 const MAX_CONFIG_JSON_BYTES = 256 * 1024;
 const EXECUTABLE_IMPLICIT_CONFIG_CANDIDATES = ['qulib.config.ts', 'qulib.config.mts', 'qulib.config.js', 'qulib.config.mjs'] as const;
+
+/**
+ * Gives a CLI scan config the default private-target policy for `baseUrl` (see
+ * `buildCliBrowserNetworkPolicy`) unless the config already states `allowPrivateTargets`.
+ */
+export function applyCliNetworkPolicyDefault(
+  config: HarnessConfig,
+  baseUrl: string,
+  options: CliNetworkPolicyOptions = {}
+): HarnessConfig {
+  if (config.networkPolicy?.allowPrivateTargets !== undefined) return config;
+  const cliDefault = buildCliBrowserNetworkPolicy(baseUrl, options);
+  return {
+    ...config,
+    networkPolicy: { ...(config.networkPolicy ?? {}), allowPrivateTargets: cliDefault.allowPrivateTargets },
+  };
+}
 
 /**
  * Built-in fallback used when no --config is passed AND no non-executable
@@ -181,7 +260,7 @@ export async function loadConfigFile(
     if (existsSync(jsonPath)) {
       const config = await loadJsonConfigFile(jsonPath, [cwd]);
       assertSafeImplicitJsonConfig(config, cwd);
-      return config;
+      return restrictImplicitGatePolicy(config, warn);
     }
     const ignoredExec = EXECUTABLE_IMPLICIT_CONFIG_CANDIDATES.find((candidate) =>
       existsSync(resolve(cwd, candidate))

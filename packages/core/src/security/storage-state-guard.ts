@@ -36,6 +36,13 @@ export interface ValidateStorageStateFileOptions {
    * if ANY cookie domain or localStorage origin is outside the approved target set.
    */
   strictAllEntriesApproved?: boolean;
+  /**
+   * When true, a cookie is only accepted when its domain is exactly an approved host. A
+   * parent-domain cookie (`.example.com`) carries no proof of which sibling it was captured for,
+   * so a caller-selected sibling host could otherwise receive it. Defaults to true for handle
+   * loads (`allowedRootDir` set), which is how MCP callers name a session.
+   */
+  requireExactCookieHosts?: boolean;
 }
 
 export function defaultMcpStorageStateRoot(env: NodeJS.ProcessEnv = process.env): string {
@@ -69,8 +76,12 @@ function normalizeSameSite(raw: unknown): 'Strict' | 'Lax' | 'None' {
   return 'Lax';
 }
 
+function normalizeCookieHost(raw: string): string {
+  return raw.trim().toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '');
+}
+
 function cookieDomainMatchesHost(cookieDomain: string, host: string): boolean {
-  const cleanCookie = cookieDomain.trim().toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '');
+  const cleanCookie = normalizeCookieHost(cookieDomain);
   const cleanHost = host.trim().toLowerCase().replace(/\.+$/, '');
   if (!cleanCookie || !cleanHost) return false;
   if (cleanHost === cleanCookie) return true;
@@ -105,15 +116,20 @@ function buildApprovedTargetSets(
 export function inspectAndFilterStorageState(
   parsed: { cookies?: unknown[]; origins?: Array<{ origin?: string; localStorage?: unknown[] }> },
   targetUrl: string,
-  allowedOrigins?: string[]
+  allowedOrigins?: string[],
+  options: { requireExactCookieHosts?: boolean } = {}
 ): {
   hasTargetEntry: boolean;
   allEntriesApproved: boolean;
   unapprovedCookieDomains: string[];
+  /** Parent-domain cookies refused because `requireExactCookieHosts` is set (domains only, never values). */
+  unboundParentDomainCookies: string[];
   unapprovedOrigins: string[];
   filtered: RawPlaywrightStorageState;
 } {
   const { approvedHosts, approvedOrigins } = buildApprovedTargetSets(targetUrl, allowedOrigins);
+  const requireExact = options.requireExactCookieHosts === true;
+  const unboundParentDomainCookies: string[] = [];
 
   const rawCookies = Array.isArray(parsed.cookies) ? parsed.cookies : [];
   const filteredCookies: StorageStateCookie[] = [];
@@ -152,29 +168,38 @@ export function inspectAndFilterStorageState(
       }
     }
 
-    let matched = false;
+    const matchedHosts: string[] = [];
     if (resolvedDomain && urlOriginApproved) {
       for (const h of approvedHosts) {
         if (cookieDomainMatchesHost(resolvedDomain, h)) {
-          matched = true;
-          break;
+          matchedHosts.push(normalizeCookieHost(h));
         }
       }
     }
+    const cookieHost = normalizeCookieHost(resolvedDomain);
+    const exactHosts = matchedHosts.filter((h) => h === cookieHost);
+    // Scope every kept cookie to the exact approved host(s) it matched, host-only (no leading dot),
+    // so the browser never sends a parent-domain session cookie to a sibling host.
+    const emitHosts = requireExact ? exactHosts : [...new Set(matchedHosts)];
+    if (requireExact && matchedHosts.length > 0 && exactHosts.length === 0) {
+      unboundParentDomainCookies.push(resolvedDomain);
+    }
 
-    if (matched && typeof obj?.name === 'string' && typeof obj?.value === 'string') {
-      // Pick ONLY explicit StorageStateCookie fields so unvalidated properties (url, partitionKey, etc.)
-      // never pass through or conflict with domain+path in Playwright's addCookies.
-      filteredCookies.push({
-        name: obj.name,
-        value: obj.value,
-        domain: resolvedDomain,
-        path: resolvedPath,
-        expires: typeof obj.expires === 'number' && Number.isFinite(obj.expires) ? obj.expires : -1,
-        httpOnly: typeof obj.httpOnly === 'boolean' ? obj.httpOnly : false,
-        secure: typeof obj.secure === 'boolean' ? obj.secure : defaultSecure,
-        sameSite: normalizeSameSite(obj.sameSite),
-      });
+    if (emitHosts.length > 0 && typeof obj?.name === 'string' && typeof obj?.value === 'string') {
+      for (const host of emitHosts) {
+        // Pick ONLY explicit StorageStateCookie fields so unvalidated properties (url, partitionKey, etc.)
+        // never pass through or conflict with domain+path in Playwright's addCookies.
+        filteredCookies.push({
+          name: obj.name,
+          value: obj.value,
+          domain: host,
+          path: resolvedPath,
+          expires: typeof obj.expires === 'number' && Number.isFinite(obj.expires) ? obj.expires : -1,
+          httpOnly: typeof obj.httpOnly === 'boolean' ? obj.httpOnly : false,
+          secure: typeof obj.secure === 'boolean' ? obj.secure : defaultSecure,
+          sameSite: normalizeSameSite(obj.sameSite),
+        });
+      }
     } else {
       unapprovedCookieDomains.push(
         resolvedDomain || (typeof obj?.url === 'string' ? obj.url : '<missing-domain>')
@@ -212,6 +237,7 @@ export function inspectAndFilterStorageState(
       filteredOrigins.reduce((n, o) => n + o.localStorage.length, 0) > 0,
     allEntriesApproved,
     unapprovedCookieDomains,
+    unboundParentDomainCookies,
     unapprovedOrigins,
     filtered: {
       cookies: filteredCookies,
@@ -346,13 +372,23 @@ export async function loadAuthorizedStorageState(
     };
   }
 
-  const inspected = inspectAndFilterStorageState(parsed, options.targetUrl, options.allowedOrigins);
+  const requireExactCookieHosts = options.requireExactCookieHosts ?? Boolean(options.allowedRootDir);
+  const inspected = inspectAndFilterStorageState(parsed, options.targetUrl, options.allowedOrigins, {
+    requireExactCookieHosts,
+  });
+  const strictAll = options.strictAllEntriesApproved !== false;
+  const unboundHint =
+    inspected.unboundParentDomainCookies.length > 0
+      ? ` A parent-domain cookie (${inspected.unboundParentDomainCookies.slice(0, 3).join(', ')}) is not bound to this exact origin; re-capture the session with \`qulib auth init\` against the exact target origin.`
+      : '';
+  if (strictAll && inspected.unboundParentDomainCookies.length > 0) {
+    throw new Error(`Security violation: storage-state rejected for this target.${unboundHint}`);
+  }
   if (!inspected.hasTargetEntry) {
     throw new Error(
-      'Security violation: storage-state file contains no cookies or localStorage matching the target origin.'
+      `Security violation: storage-state file contains no cookies or localStorage matching the target origin.${unboundHint}`
     );
   }
-  const strictAll = options.strictAllEntriesApproved !== false;
   if (strictAll && !inspected.allEntriesApproved) {
     const details = [
       ...(inspected.unapprovedCookieDomains.length > 0

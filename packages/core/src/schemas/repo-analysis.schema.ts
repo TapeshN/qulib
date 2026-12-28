@@ -40,10 +40,22 @@ export const RepoRouteSchema = z.object({
   method: z.enum(['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'unknown']),
 });
 
+export const TestMethodEvidenceSchema = z.object({
+  method: z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']),
+  path: z.string(),
+});
+
 export const TestFileSchema = z.object({
   file: z.string(),
   type: z.enum(['playwright', 'cypress-e2e', 'cypress-component', 'jest', 'vitest', 'other']),
   coveredPaths: z.array(z.string()),
+  /**
+   * Optional (additive): HTTP requests this test source visibly makes, as method + path pairs
+   * (e.g. `request(app).post('/api/orders')`, `fetch(url, { method: 'DELETE' })`). API coverage
+   * fails closed on it: a write endpoint (POST/PUT/PATCH/DELETE) counts as covered only with
+   * matching method evidence; path-only evidence covers GET/HEAD. Omitted when none was found.
+   */
+  methodEvidence: z.array(TestMethodEvidenceSchema).optional(),
 });
 
 export const CypressStructureSchema = z.object({

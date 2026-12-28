@@ -69,6 +69,15 @@ const LEAKY_HEADER_NAMES_RE =
   /^(?:x-system-prompt|x-agent-instructions?|x-llm-prompt|x-ai-context|x-openai-system|x-anthropic-system|x-bot-instructions?)$/i;
 
 /**
+ * True when a response header NAME is a known agent-instruction / system-prompt carrier.
+ * Used by the header retention filter to keep a name-only (value-redacted) signal so a
+ * header-only leak is still detected after raw headers are dropped.
+ */
+export function isPromptLeakageHeaderName(name: string): boolean {
+  return LEAKY_HEADER_NAMES_RE.test(name);
+}
+
+/**
  * Markers that suggest a debug-mode echo of the model's instructions
  * inside an error or JSON response body.
  */

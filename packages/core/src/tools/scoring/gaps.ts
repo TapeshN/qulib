@@ -9,7 +9,7 @@ import { redactSecretsInText, sanitizeUrlPathname } from '../../security/url-saf
 // Requires a 2D weight matrix: { [severity]: { [category]: number } }.
 // Deferred until there is empirical data from real scan runs to calibrate.
 
-const DEFAULT_SCORING_WEIGHTS = { critical: 25, high: 20, medium: 8, low: 3 } as const;
+export const DEFAULT_SCORING_WEIGHTS = { critical: 25, high: 20, medium: 8, low: 3 } as const;
 const GLOBAL_REPEAT_DECAY = 0.25;
 const MAX_DECAYED_REPEATS_PER_RULE = 4;
 

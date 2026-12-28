@@ -88,8 +88,14 @@ function isPlaywrightPage(candidate: ViewportRenderMetrics | Page): candidate is
   );
 }
 
+/** Widest canvas row read in one `getImageData` call; wider rows are read pixel by pixel. */
+const MAX_CANVAS_ROW_READ_PIXELS = 4096;
+/** Wall-clock budget for sampling every canvas on the page (partial samples are kept). */
+const CANVAS_INSPECTION_BUDGET_MS = 3_000;
+
 async function collectViewportMetricsFromPage(page: Page): Promise<ViewportRenderMetrics> {
-  const collected = await page.evaluate(() => {
+  const collected = await page.evaluate(({ maxRowReadPixels, budgetMs }) => {
+    const deadline = performance.now() + budgetMs;
     const canvases: Array<{
       selector: string;
       role: 'base_document' | 'annotation_overlay' | 'thumbnail' | 'generic';
@@ -123,18 +129,29 @@ async function collectViewportMetricsFromPage(page: Page): Promise<ViewportRende
           if (ctx) {
             const stepX = Math.max(1, Math.floor(w / 48));
             const stepY = Math.max(1, Math.floor(h / 48));
-            const imgData = ctx.getImageData(0, 0, w, h).data;
+            // Read only the sparse sample points, never the full bitmap: a page can declare a
+            // canvas far larger than anything rendered. Narrow rows are read as one strip, wide
+            // rows one sample pixel at a time.
+            const readRowStrip = w <= maxRowReadPixels;
             let count = 0;
             let whiteCount = 0;
             let sum = 0;
             let sumSq = 0;
-            for (let y = 0; y < h; y += stepY) {
+            let outOfTime = false;
+            for (let y = 0; y < h && !outOfTime; y += stepY) {
+              if (performance.now() > deadline) {
+                outOfTime = true;
+                break;
+              }
+              const row = readRowStrip ? ctx.getImageData(0, y, w, 1).data : null;
               for (let x = 0; x < w; x += stepX) {
-                const idx = (y * w + x) * 4;
-                const r = imgData[idx]!;
-                const g = imgData[idx + 1]!;
-                const b = imgData[idx + 2]!;
-                const a = imgData[idx + 3]!;
+                const px = row ? null : ctx.getImageData(x, y, 1, 1).data;
+                const idx = row ? x * 4 : 0;
+                const src = row ?? px!;
+                const r = src[idx]!;
+                const g = src[idx + 1]!;
+                const b = src[idx + 2]!;
+                const a = src[idx + 3]!;
                 count += 1;
                 const effR = a === 0 ? 255 : r;
                 const effG = a === 0 ? 255 : g;
@@ -151,6 +168,10 @@ async function collectViewportMetricsFromPage(page: Page): Promise<ViewportRende
               whitePixelRatio = whiteCount / count;
               const mean = sum / count;
               luminanceVariance = Math.max(0, sumSq / count - mean * mean);
+            } else if (outOfTime) {
+              // Not inspected within the budget: never report it as blank.
+              whitePixelRatio = 0;
+              luminanceVariance = 0.05;
             }
           }
         } catch {
@@ -193,7 +214,7 @@ async function collectViewportMetricsFromPage(page: Page): Promise<ViewportRende
       canvases,
       images,
     };
-  });
+  }, { maxRowReadPixels: MAX_CANVAS_ROW_READ_PIXELS, budgetMs: CANVAS_INSPECTION_BUDGET_MS });
 
   return collected;
 }

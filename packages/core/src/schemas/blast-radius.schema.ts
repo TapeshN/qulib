@@ -17,6 +17,16 @@ export const BlastRadiusResultSchema = z.object({
   affectedApis: z.array(BlastRadiusApiItemSchema),
   globalImpact: z.boolean(),
   globalImpactReasons: z.array(z.string()),
+  /**
+   * True when any source needed for the analysis (repo inventory, API surface, or the
+   * reverse-import graph) was skipped by scan budgets. An incomplete result may MISS
+   * affected routes/APIs: an empty or short `affectedRoutes` list is not proof of no impact.
+   */
+  truncated: z.boolean().optional(),
+  /** Number of files/items omitted across the scans that fed this result. */
+  omittedCount: z.number().int().min(0).optional(),
+  /** Human-readable budget/skip warnings from those scans. */
+  scanWarnings: z.array(z.string()).optional(),
 });
 
 export type BlastRadiusApiItem = z.infer<typeof BlastRadiusApiItemSchema>;

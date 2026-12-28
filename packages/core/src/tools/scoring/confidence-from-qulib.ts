@@ -12,6 +12,7 @@
  * - auth-required scan → applicability='unknown' (never silent pass)
  * - blocked scan       → blocking=true (hard blocker)
  * - low-coverage       → crawl-coverage applicability='unknown'
+ * - analyze present    → crawl-coverage is added to policy.requiredSources (thin crawl ≠ ship)
  * - 0-endpoint API     → api-coverage carries its own not_applicable (passed through verbatim)
  *
  * Pure function: no I/O.
@@ -27,7 +28,9 @@ import type {
   EvidenceItem,
   ConfidenceInput,
   ConfidenceSubject,
+  EvidenceSourceKind,
 } from '../../schemas/confidence.schema.js';
+import { ConfidencePolicySchema } from '../../schemas/confidence.schema.js';
 
 // Default weights for the qulib-native sources (match confidence.ts DEFAULT_WEIGHTS).
 const W_LIVE_APP = 0.30;
@@ -35,6 +38,15 @@ const W_TEST_AUTOMATION = 0.22;
 const W_API_COVERAGE = 0.15;
 const W_ACCESSIBILITY = 0.13;
 const W_CRAWL_COVERAGE = 0.10;
+
+/** Disclosure line for an incomplete blast radius (scan budgets skipped sources). */
+function incompleteBlastRadiusNote(br: BlastRadiusResult | undefined): string | undefined {
+  if (!br?.truncated) return undefined;
+  return (
+    `PR blast radius (${br.diffRef}) INCOMPLETE — ${br.omittedCount ?? 0} source file(s) skipped; ` +
+    'affected routes may be missing from targeted coverage (treat the affected-route list as a lower bound).'
+  );
+}
 
 /**
  * Build a ConfidenceInput from qulib's own collector outputs.
@@ -48,6 +60,13 @@ export function buildConfidenceInputFromQulib(args: {
   postRunJudge?: PostRunJudgeResult;
   redGreenProof?: RedToGreenProofResult;
   subject: ConfidenceSubject;
+  /**
+   * Server-derived identity of the target the collectors actually observed (e.g. the
+   * scanned URL or repo path). When set, execution receipts are bound to THIS identity
+   * instead of `subject`, so a caller-supplied release/tenant label is never signed as
+   * witnessed. Defaults to `subject` for in-process library callers.
+   */
+  receiptSubject?: ConfidenceSubject;
   policy?: ConfidenceInput['policy'];
 }): ConfidenceInput {
   const items: EvidenceItem[] = [];
@@ -178,6 +197,11 @@ export function buildConfidenceInputFromQulib(args: {
     const crawlRecs: string[] = degradedCoverage
       ? ['Increase crawl budget, fix navigation errors, or supply deeper entry URLs to raise coverage above the floor.']
       : [];
+    const crawlBlastNote = incompleteBlastRadiusNote(args.blastRadius);
+    if (crawlBlastNote) {
+      crawlEvidence.push(crawlBlastNote);
+      crawlRecs.push('Raise repo scan budgets or narrow the scan so the PR blast radius is complete before relying on it.');
+    }
 
     if (args.blastRadius && args.blastRadius.affectedRoutes.length > 0) {
       const crawledPaths = new Set(r.routeInventory.routes.map((rt) => rt.path));
@@ -233,6 +257,11 @@ export function buildConfidenceInputFromQulib(args: {
       ...(m.scanWarnings ?? []),
     ];
     const matRecs = [...m.topRecommendations.slice(0, 3)];
+    const matBlastNote = incompleteBlastRadiusNote(args.blastRadius);
+    if (matBlastNote) {
+      matEvidence.push(matBlastNote);
+      matRecs.unshift('Raise repo scan budgets or narrow the scan so the PR blast radius is complete before relying on it.');
+    }
     if (args.blastRadius && args.blastRadius.untestedAffectedRoutes.length > 0) {
       matEvidence.push(
         `PR blast radius: ${args.blastRadius.untestedAffectedRoutes.length} changed route(s) lack automated test coverage (${args.blastRadius.untestedAffectedRoutes.slice(0, 3).join(', ')})`
@@ -348,9 +377,23 @@ export function buildConfidenceInputFromQulib(args: {
     items.push(rgItem);
   }
 
+  // Fail closed: when an app URL was analyzed, a usable crawl-coverage signal is required
+  // for `ship`. A thin, degraded, blocked or auth-limited crawl marks crawl-coverage unknown;
+  // making it a required source keeps the fused verdict at caution or worse instead of
+  // renormalizing over the remaining positive evidence.
+  let policy = args.policy;
+  if (args.analyze) {
+    const required = new Set<EvidenceSourceKind>(args.policy?.requiredSources ?? []);
+    required.add('crawl-coverage');
+    policy = ConfidencePolicySchema.parse({ ...(args.policy ?? {}), requiredSources: [...required] });
+  }
+
+  const blastNote = incompleteBlastRadiusNote(args.blastRadius);
   return {
     subject: args.subject,
-    evidence: items.map((item) => attachEvidenceReceipt(item, args.subject)),
-    policy: args.policy,
+    evidence: items.map((item) => attachEvidenceReceipt(item, args.receiptSubject ?? args.subject)),
+    policy,
+    // An incomplete/truncated blast radius forces at least 'caution' (never 'ship').
+    ...(blastNote ? { incompleteInputs: [blastNote] } : {}),
   };
 }

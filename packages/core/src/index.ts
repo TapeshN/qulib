@@ -165,6 +165,9 @@ export {
   DEFAULT_OLLAMA_MODEL,
   isLoopbackUrl,
   assertLoopbackBaseUrl,
+  normalizeOllamaBaseUrl,
+  resolveHostOllamaBaseUrl,
+  isHostConfiguredOllamaBaseUrl,
 } from './llm/providers/ollama.js';
 export type { OllamaProviderOptions } from './llm/providers/ollama.js';
 export { resolveMaxOutputTokensPerLlmCall } from './schemas/config.schema.js';
@@ -234,6 +237,7 @@ export {
 export { computeReleaseConfidence } from './tools/scoring/confidence.js';
 export {
   computeProvenanceScore,
+  restrictCallerProvenancePolicy,
   gradeEvidenceItem,
   GRADE_WEIGHTS,
   WITNESS_TAXONOMY,

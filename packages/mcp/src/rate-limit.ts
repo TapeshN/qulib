@@ -144,13 +144,25 @@ export class RateLimiter {
   /**
    * Record `cost` projected LLM cost units against `key` and the process-wide
    * cumulative budget. All-or-nothing: when a batch exceeds either budget,
-   * zero units are deducted.
+   * zero units are deducted. `options.cumulativeUnits` charges the cumulative budget
+   * separately from the window (0 = request throttling only).
    */
-  tryConsume(key: string, cost = 1): RateLimitDecision {
+  tryConsume(key: string, cost = 1, options?: { cumulativeUnits?: number }): RateLimitDecision {
     const units = Math.max(1, Math.floor(Number.isFinite(cost) ? cost : 1));
+    // Units charged to the process-wide cumulative LLM budget. Defaults to the window cost; a
+    // caller that only throttles requests (no LLM call confirmed yet) passes 0.
+    const rawCumulative = options?.cumulativeUnits;
+    const cumulativeUnits =
+      rawCumulative === undefined
+        ? units
+        : Math.max(0, Math.floor(Number.isFinite(rawCumulative) ? rawCumulative : units));
 
     // Check process-wide cumulative budget FIRST (never resets across 60s windows)
-    if (this.maxCumulative > 0 && this.cumulativeUsed + units > this.maxCumulative) {
+    if (
+      cumulativeUnits > 0 &&
+      this.maxCumulative > 0 &&
+      this.cumulativeUsed + cumulativeUnits > this.maxCumulative
+    ) {
       return {
         allowed: false,
         limit: this.maxCalls,
@@ -163,7 +175,7 @@ export class RateLimiter {
 
     // <= 0 disables the per-minute window limiter (still tracks cumulative if enabled).
     if (this.maxCalls <= 0) {
-      this.cumulativeUsed += units;
+      this.cumulativeUsed += cumulativeUnits;
       return {
         allowed: true,
         limit: this.maxCalls,
@@ -195,7 +207,7 @@ export class RateLimiter {
       // Fresh window (first call for this key, or the prior window has elapsed).
       if (!state && this.windows.size >= SWEEP_THRESHOLD) this.sweepExpired(t);
       this.windows.set(key, { windowStart: t, count: units });
-      this.cumulativeUsed += units;
+      this.cumulativeUsed += cumulativeUnits;
       return {
         allowed: true,
         limit: this.maxCalls,
@@ -208,7 +220,7 @@ export class RateLimiter {
 
     if (state.count + units <= this.maxCalls) {
       state.count += units;
-      this.cumulativeUsed += units;
+      this.cumulativeUsed += cumulativeUnits;
       return {
         allowed: true,
         limit: this.maxCalls,

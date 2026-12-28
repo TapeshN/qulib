@@ -28,9 +28,12 @@
  *
  * Scoring rules:
  *   - If 0 API endpoints discovered → applicability = 'not_applicable' (excluded from denominator)
- *   - A test file "covers" an endpoint if:
+ *   - POST/PUT/PATCH/DELETE endpoints are covered ONLY by explicit method evidence
+ *     (testFiles[].methodEvidence) for that method on a matching path (fail closed).
+ *   - A test file "covers" a GET/HEAD endpoint if:
  *       (a) the endpoint path appears verbatim in the file's coveredPaths, OR
- *       (b) the file name contains a token from the endpoint path (heuristic fallback)
+ *       (b) the file name contains an endpoint-specific token from the endpoint path
+ *           (heuristic fallback; generic segments like `api`, `v1`, `rest` never count)
  *   - Each endpoint that is covered raises the score proportionally.
  *   - POST/PUT/DELETE endpoints are HIGH severity gaps when untested;
  *     GET endpoints are MEDIUM severity gaps when untested.
@@ -126,6 +129,44 @@ function buildTestCoverageIndex(testFiles: RepoAnalysis['testFiles']): TestCover
   return { exactPathToTest, segmentToTest, nonSlashPrefixes };
 }
 
+/**
+ * Path segments shared by many unrelated endpoints (or by test-file naming conventions).
+ * They are not endpoint-specific evidence: a test named `tests/api/ping.test.ts` or one that
+ * only references `/api` must never mark every `/api/*` endpoint covered.
+ */
+const GENERIC_SEGMENTS = new Set([
+  'api',
+  'apis',
+  'rest',
+  'graphql',
+  'internal',
+  'public',
+  'private',
+  'app',
+  'src',
+  'pages',
+  'route',
+  'routes',
+  'index',
+  'test',
+  'tests',
+  'spec',
+  'specs',
+  'e2e',
+  'integration',
+  'unit',
+]);
+
+function isGenericSegment(segment: string): boolean {
+  return GENERIC_SEGMENTS.has(segment) || /^v\d+$/.test(segment);
+}
+
+/** True when every non-empty segment of `prefix` is generic (e.g. `/api`, `/api/v1`). */
+function isGenericPrefix(prefix: string): boolean {
+  const segs = prefix.split('/').filter(Boolean);
+  return segs.length === 0 || segs.every(isGenericSegment);
+}
+
 function findCoveringTestFile(
   endpoint: DiscoveredEndpoint,
   index: TestCoverageIndex,
@@ -138,13 +179,17 @@ function findCoveringTestFile(
   if (exact) return exact;
   if (ep !== '/') {
     for (let idx = ep.indexOf('/', 1); idx !== -1; idx = ep.indexOf('/', idx + 1)) {
-      const prefixHit = index.exactPathToTest.get(ep.slice(0, idx));
+      const prefix = ep.slice(0, idx);
+      if (isGenericPrefix(prefix)) continue;
+      const prefixHit = index.exactPathToTest.get(prefix);
       if (prefixHit) return prefixHit;
     }
   }
 
   // (b) O(segments) test filename token match (falls back to substring match only for small test suites)
-  const segments = ep.split('/').filter((s) => s.length > 2 && !/^\[/.test(s));
+  const segments = ep
+    .split('/')
+    .filter((s) => s.length > 2 && !/^\[/.test(s) && !isGenericSegment(s));
   for (const seg of segments) {
     const tokenHit = index.segmentToTest.get(seg);
     if (tokenHit) return tokenHit;
@@ -153,6 +198,54 @@ function findCoveringTestFile(
     for (const tf of testFiles) {
       const lower = tf.file.toLowerCase();
       if (segments.some((seg) => lower.includes(seg))) {
+        return tf.file;
+      }
+    }
+  }
+  return undefined;
+}
+
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function splitPathSegments(path: string): string[] {
+  return path
+    .toLowerCase()
+    .split(/[?#]/)[0]!
+    .split('/')
+    .filter(Boolean);
+}
+
+function isDynamicSegment(seg: string): boolean {
+  return /^\[.*\]$/.test(seg) || seg.startsWith(':') || /^\{.*\}$/.test(seg) || /^\$\{.*\}$/.test(seg);
+}
+
+/** True when a concrete (or templated) request path from a test addresses the endpoint route. */
+function requestPathMatchesEndpoint(requestPath: string, endpointPath: string): boolean {
+  const req = splitPathSegments(requestPath);
+  const ep = splitPathSegments(endpointPath);
+  for (let i = 0; i < ep.length; i += 1) {
+    const e = ep[i]!;
+    if (/^\[\.\.\..*\]$/.test(e) || /^\[\[\.\.\..*\]\]$/.test(e)) return req.length >= i; // catch-all
+    const r = req[i];
+    if (r === undefined) return false;
+    if (isDynamicSegment(e) || isDynamicSegment(r)) continue;
+    if (r !== e) return false;
+  }
+  return req.length === ep.length;
+}
+
+/**
+ * Fail closed for write methods: POST/PUT/PATCH/DELETE count as covered only when a test file
+ * carries explicit method evidence for that method on a path matching the route. Path-only and
+ * filename evidence covers GET/HEAD (and unknown-method) endpoints only.
+ */
+function findWriteMethodEvidence(
+  endpoint: DiscoveredEndpoint,
+  testFiles: RepoAnalysis['testFiles']
+): string | undefined {
+  for (const tf of testFiles) {
+    for (const ev of tf.methodEvidence ?? []) {
+      if (ev.method === endpoint.method && requestPathMatchesEndpoint(ev.path, endpoint.path)) {
         return tf.file;
       }
     }
@@ -220,7 +313,9 @@ export function computeApiCoverage(
 
   for (const ep of endpoints) {
     const severity = classifySeverity(ep.method);
-    const coveringTestFile = findCoveringTestFile(ep, coverageIndex, repo.testFiles);
+    const coveringTestFile = WRITE_METHODS.has(ep.method)
+      ? findWriteMethodEvidence(ep, repo.testFiles)
+      : findCoveringTestFile(ep, coverageIndex, repo.testFiles);
 
     const covered = coveringTestFile !== undefined;
     if (covered) {

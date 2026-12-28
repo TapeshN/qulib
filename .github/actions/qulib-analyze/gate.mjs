@@ -29,6 +29,30 @@ import { readFileSync, appendFileSync } from 'node:fs';
 const GATE_RANK = { pass: 0, warn: 1, fail: 2 };
 const FAIL_ON_RANK = { never: 3, fail: 2, warn: 1 };
 
+// Agent-summary text derives from the scanned target, so the job summary renders it as data.
+// Same rules as packages/core/src/reporters/markdown-escape.ts (this script stays dependency-free).
+function toSingleLine(value) {
+  return String(value ?? '').replace(/[\r\n\u2028\u2029]+/g, ' ');
+}
+
+/** Inline-safe text: one line, Markdown punctuation escaped, `<`/`>` as entities. */
+function escapeMarkdownText(value) {
+  return toSingleLine(value)
+    .replace(/[\\`*_[\]#|~]/g, (ch) => `\\${ch}`)
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+/** Code span for a table cell: fence longer than any backtick run, pipes escaped. */
+function markdownTableCode(value) {
+  const text = toSingleLine(value).replace(/\|/g, '\\|');
+  let longestRun = 0;
+  for (const run of text.match(/`+/g) ?? []) longestRun = Math.max(longestRun, run.length);
+  const fence = '`'.repeat(longestRun + 1);
+  const pad = text.startsWith('`') || text.endsWith('`') || text === '' ? ' ' : '';
+  return `${fence}${pad}${text}${pad}${fence}`;
+}
+
 function fail(msg, code = 2) {
   process.stderr.write(`[qulib-gate] ${msg}\n`);
   process.exit(code);
@@ -91,24 +115,24 @@ lines.push('');
 lines.push(`| Field | Value |`);
 lines.push(`| --- | --- |`);
 lines.push(`| Gate | ${icon} \`${gate}\` |`);
-lines.push(`| Release confidence | \`${confidence}\` |`);
-lines.push(`| Coverage | \`${coverage}\` |`);
+lines.push(`| Release confidence | ${markdownTableCode(confidence)} |`);
+lines.push(`| Coverage | ${markdownTableCode(coverage)} |`);
 lines.push(`| Policy (\`fail-on\`) | \`${failOn}\` |`);
 lines.push(`| CI result | ${verdict} |`);
 lines.push('');
 if (risks.length) {
   lines.push('### Top risks');
-  for (const r of risks) lines.push(`- ${r}`);
+  for (const r of risks) lines.push(`- ${escapeMarkdownText(r)}`);
   lines.push('');
 }
 if (nextChecks.length) {
   lines.push('### Recommended next checks');
-  for (const c of nextChecks) lines.push(`- ${c}`);
+  for (const c of nextChecks) lines.push(`- ${escapeMarkdownText(c)}`);
   lines.push('');
 }
 if (notes.length) {
   lines.push('### Honesty notes');
-  for (const n of notes) lines.push(`- ${n}`);
+  for (const n of notes) lines.push(`- ${escapeMarkdownText(n)}`);
   lines.push('');
 }
 

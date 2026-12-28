@@ -48,6 +48,8 @@ export const StorageStateAuthSchema = z.object({
   requireOwnerOnly: z.boolean().optional(),
   allowedOrigins: z.array(HttpUrlSchema).max(20).optional(),
   strictAllEntriesApproved: z.boolean().optional(),
+  /** Accept only cookies whose domain is exactly an approved host (defaults on for handle roots). */
+  requireExactCookieHosts: z.boolean().optional(),
 });
 
 export const AuthConfigSchema = z.discriminatedUnion('type', [FormLoginAuthSchema, StorageStateAuthSchema]);

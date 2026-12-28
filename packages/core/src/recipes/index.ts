@@ -54,7 +54,7 @@ export function buildApiHealthScenarios(config: RecipeConfig = {}): NeutralScena
 /**
  * Expand a list of RecipeIds into their NeutralScenario arrays, applying
  * optional per-recipe config. Returns an empty array when ids is empty or
- * undefined — safe to call unconditionally.
+ * undefined — safe to call unconditionally. Repeated ids are expanded once.
  */
 export function expandRecipes(
   ids: RecipeId[] | undefined,
@@ -62,8 +62,11 @@ export function expandRecipes(
 ): NeutralScenario[] {
   if (!ids || ids.length === 0) return [];
 
+  // A repeated id only duplicates scenarios; de-duplicate (first-seen order) BEFORE building so
+  // the work done here is bounded by the recipe catalog size, not by the length of the request.
+  const uniqueIds = [...new Set(ids)];
   const scenarios: NeutralScenario[] = [];
-  for (const id of ids) {
+  for (const id of uniqueIds) {
     switch (id) {
       case 'auth':
         scenarios.push(...buildAuthScenarios(config));

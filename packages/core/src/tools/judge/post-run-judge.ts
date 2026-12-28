@@ -32,6 +32,12 @@ export interface PostRunJudgeInput {
   failureMessage?: string;
   selectorDriftDetected?: boolean;
   apiErrorCount?: number;
+  /**
+   * HTTP statuses this scenario intends to observe (e.g. `[403]` for a negative
+   * authorization test). A passed run that saw a 401/403/404 not listed here is not a
+   * clean pass — the judge fails closed to `no_ship`.
+   */
+  expectedHttpStatuses?: readonly number[];
 }
 
 export type PostRunDiagnosticCode = 'SPA_OR_ROUTE_404_MISMATCH';
@@ -68,6 +74,18 @@ const PRODUCT_RUNTIME_ERROR_PATTERNS: readonly RegExp[] = [
   /chunkloaderror|out\s+of\s+memory/i,
 ];
 
+const STATIC_ASSET_EXT = /\.(?:ico|png|jpe?g|gif|svg|webp|avif|css|js|mjs|map|woff2?|ttf|otf|eot)$/i;
+
+function isStaticAssetUrl(url: string): boolean {
+  let pathname = url;
+  try {
+    pathname = new URL(url).pathname;
+  } catch {
+    pathname = url.split(/[?#]/)[0] ?? url;
+  }
+  return STATIC_ASSET_EXT.test(pathname);
+}
+
 /**
  * Deterministic Post-Run Judge that separates true passes, silent blank-viewport
  * false positives, suite/selector drift false failures, and verified product defects.
@@ -87,6 +105,12 @@ export function evaluatePostRunVerdict(input: PostRunJudgeInput): PostRunJudgeRe
   const server5xx = (input.httpResponses ?? []).filter((r) => r.status >= 500);
   const client4xxCritical = (input.httpResponses ?? []).filter(
     (r) => r.status === 401 || r.status === 403 || r.status === 404
+  );
+  const expectedStatuses = new Set(input.expectedHttpStatuses ?? []);
+  // Unexpected auth/not-found responses: anything critical the scenario did not declare,
+  // ignoring 404s for static assets (favicon, images, fonts, source maps…).
+  const unexpectedCritical = client4xxCritical.filter(
+    (r) => !expectedStatuses.has(r.status) && !(r.status === 404 && isStaticAssetUrl(r.url))
   );
   const consoleErrors = input.consoleErrors ?? [];
   const hasUncaughtRuntimeError = consoleErrors.some((msg) =>
@@ -155,6 +179,31 @@ export function evaluatePostRunVerdict(input: PostRunJudgeInput): PostRunJudgeRe
         verdict: 'verified_product_defect',
         shipGate: 'no_ship',
         confidence: 0.92,
+        overridesFalseGreen: true,
+        ...(viewportIntegrity ? { viewportIntegrity } : {}),
+        evidence,
+        recommendedActions,
+      };
+    }
+
+    if (unexpectedCritical.length > 0) {
+      evidence.push(
+        `Runner reported PASSED, but observed ${unexpectedCritical.length} unexpected 401/403/404 response(s): ` +
+          unexpectedCritical
+            .slice(0, 3)
+            .map((r) => `${r.status} ${r.method ? r.method + ' ' : ''}${r.url}`)
+            .join(', ')
+      );
+      recommendedActions.push(
+        'Block release (no_ship): a protected or required resource was denied or missing during a passing flow. ' +
+          'If the scenario is a negative authorization test, declare expectedHttpStatuses (e.g. [403]).'
+      );
+      return {
+        scenarioId: input.scenarioId,
+        ...(input.scenarioTitle ? { scenarioTitle: input.scenarioTitle } : {}),
+        verdict: 'verified_product_defect',
+        shipGate: 'no_ship',
+        confidence: 0.8,
         overridesFalseGreen: true,
         ...(viewportIntegrity ? { viewportIntegrity } : {}),
         evidence,

@@ -114,10 +114,11 @@ test('heuristic: test filename token match covers endpoint', () => {
   const repo = baseRepo({
     testFiles: [{ file: 'tests/orders.test.ts', type: 'vitest', coveredPaths: [] }],
   });
-  const surface = baseSurface([ep('POST', '/api/orders')]);
+  // GET: filename heuristics apply to read endpoints only (write methods need method evidence).
+  const surface = baseSurface([ep('GET', '/api/orders')]);
   const result = computeApiCoverage(repo, surface);
   assert.equal(result.endpointCoverage[0]?.covered, true,
-    'filename token "orders" should match /api/orders');
+    'filename token "orders" should match GET /api/orders');
 });
 
 test('endpoint is NOT covered when no coveredPaths or filename match', () => {
@@ -223,4 +224,106 @@ test('dimension result carries the required schema fields', () => {
   assert.equal(result.dimension.weight, 0.15);
   assert.ok(Array.isArray(result.dimension.evidence));
   assert.ok(Array.isArray(result.dimension.recommendations));
+});
+
+// ---------------------------------------------------------------------------
+// Fail closed — generic path segments are not endpoint-specific evidence
+// ---------------------------------------------------------------------------
+
+test('generic tests/api/ping.test.ts does not cover unrelated /api/orders GET or POST', () => {
+  const repo = baseRepo({
+    testFiles: [{ file: 'tests/api/ping.test.ts', type: 'vitest', coveredPaths: [] }],
+  });
+  const surface = baseSurface([ep('GET', '/api/orders'), ep('POST', '/api/orders')]);
+  const result = computeApiCoverage(repo, surface);
+  assert.equal(result.endpointCoverage.filter((e) => e.covered).length, 0);
+  assert.equal(result.dimension.score, 0);
+  assert.equal(result.untestedHighSeverityCount, 1);
+  assert.equal(result.untestedMediumSeverityCount, 1);
+});
+
+test('versioned generic segments (/api/v1) in a test filename do not cover every /api/v1 endpoint', () => {
+  const repo = baseRepo({
+    testFiles: [{ file: 'tests/api/v1/health.test.ts', type: 'vitest', coveredPaths: [] }],
+  });
+  const surface = baseSurface([ep('DELETE', '/api/v1/accounts')]);
+  const result = computeApiCoverage(repo, surface);
+  assert.equal(result.endpointCoverage[0]?.covered, false);
+});
+
+test('a test that only references the generic /api prefix does not cover /api/orders', () => {
+  const repo = baseRepo({
+    testFiles: [{ file: 'tests/smoke.test.ts', type: 'vitest', coveredPaths: ['/api'] }],
+  });
+  const surface = baseSurface([ep('POST', '/api/orders')]);
+  const result = computeApiCoverage(repo, surface);
+  assert.equal(result.endpointCoverage[0]?.covered, false);
+});
+
+test('an endpoint-specific filename still covers its endpoint under /api', () => {
+  const repo = baseRepo({
+    testFiles: [{ file: 'tests/api/orders.test.ts', type: 'vitest', coveredPaths: [] }],
+  });
+  const surface = baseSurface([ep('GET', '/api/orders')]);
+  const result = computeApiCoverage(repo, surface);
+  assert.equal(result.endpointCoverage[0]?.covered, true);
+});
+
+// ---------------------------------------------------------------------------
+// Method evidence — write methods need explicit matching method evidence
+// ---------------------------------------------------------------------------
+
+test('a test with path evidence but no method evidence covers GET only, never POST', () => {
+  const repo = baseRepo({
+    testFiles: [{ file: 'tests/orders.test.ts', type: 'vitest', coveredPaths: ['/api/orders'] }],
+  });
+  const surface = baseSurface([ep('GET', '/api/orders'), ep('POST', '/api/orders')]);
+  const result = computeApiCoverage(repo, surface);
+  const byMethod = new Map(result.endpointCoverage.map((e) => [e.method, e.covered]));
+  assert.equal(byMethod.get('GET'), true);
+  assert.equal(byMethod.get('POST'), false, 'POST needs explicit POST evidence');
+  assert.equal(result.untestedHighSeverityCount, 1);
+});
+
+test('a filename heuristic match never covers a write method', () => {
+  const repo = baseRepo({
+    testFiles: [{ file: 'tests/orders.test.ts', type: 'vitest', coveredPaths: [] }],
+  });
+  const result = computeApiCoverage(repo, baseSurface([ep('DELETE', '/api/orders')]));
+  assert.equal(result.endpointCoverage[0]?.covered, false);
+});
+
+test('explicit POST evidence covers POST but not DELETE on the same route', () => {
+  const repo = baseRepo({
+    testFiles: [
+      {
+        file: 'tests/orders.test.ts',
+        type: 'vitest',
+        coveredPaths: ['/api/orders'],
+        methodEvidence: [{ method: 'POST', path: '/api/orders' }],
+      },
+    ],
+  });
+  const surface = baseSurface([ep('POST', '/api/orders'), ep('DELETE', '/api/orders')]);
+  const result = computeApiCoverage(repo, surface);
+  const byMethod = new Map(result.endpointCoverage.map((e) => [e.method, e.covered]));
+  assert.equal(byMethod.get('POST'), true);
+  assert.equal(byMethod.get('DELETE'), false);
+});
+
+test('method evidence on a concrete path covers the matching dynamic route', () => {
+  const repo = baseRepo({
+    testFiles: [
+      {
+        file: 'tests/orders.test.ts',
+        type: 'vitest',
+        coveredPaths: ['/api/orders/42'],
+        methodEvidence: [{ method: 'PATCH', path: '/api/orders/42' }],
+      },
+    ],
+  });
+  const surface = baseSurface([ep('PATCH', '/api/orders/[id]'), ep('PATCH', '/api/users/[id]')]);
+  const result = computeApiCoverage(repo, surface);
+  assert.equal(result.endpointCoverage.find((e) => e.path === '/api/orders/[id]')?.covered, true);
+  assert.equal(result.endpointCoverage.find((e) => e.path === '/api/users/[id]')?.covered, false);
 });

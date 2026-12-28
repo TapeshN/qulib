@@ -12,8 +12,9 @@
  *                        line becomes a requirement (strips leading "- ", "* ", "N. ").
  * --url <url>            Run analyzeApp against this URL and use its output as the
  *                        observed summary.
- * --report <file>        Read a qulib analyze report.json and use a trimmed subset as
- *                        the observed summary. Mutually exclusive with --url.
+ * --report <file>        Read a qulib analyze report.json (validated as GapAnalysis) and
+ *                        use a trimmed subset, including coverage fields, as the observed
+ *                        summary. Mutually exclusive with --url.
  * --json                 Emit the full SpecConformanceResult as JSON on stdout.
  * --enable-llm-judge     Enable the LLM judge (requires ANTHROPIC_API_KEY). Without
  *                        this flag, all requirements return 'unknown'.
@@ -25,7 +26,9 @@ import { resolve } from 'node:path';
 import type { Command } from 'commander';
 import { readBoundedRegularFile } from '../security/bounded-read.js';
 import { assertCredentialFreeCliUrl } from '../security/url-safety.js';
+import { applyCliNetworkPolicyDefault } from './config-loader.js';
 import { validateSpecConformance } from '../tools/scoring/spec-conformance.js';
+import { GapAnalysisSchema } from '../schemas/gap-analysis.schema.js';
 import { anthropicKeyPresent, noteLlmFallback } from './llm-fallback-note.js';
 import type {
   SpecRequirement,
@@ -36,8 +39,13 @@ const MAX_SPEC_FILE_BYTES = 512 * 1024; // 512 KB
 const MAX_REPORT_FILE_BYTES = 4 * 1024 * 1024; // 4 MB — generous for any real analyze report
 const MAX_REQUIREMENTS = 100;
 
-/** Parse a spec file (text or markdown) into a list of requirements. */
-function parseSpecFileContent(content: string): SpecRequirement[] {
+/**
+ * Parse a spec file (text or markdown) into a list of requirements.
+ *
+ * Fail closed: a spec with more than MAX_REQUIREMENTS requirements is rejected. Silently
+ * keeping only the first 100 would let the gate pass without checking the tail.
+ */
+export function parseSpecFileContent(content: string): SpecRequirement[] {
   const lines = content
     .split(/\n/)
     .map((l) => {
@@ -48,8 +56,15 @@ function parseSpecFileContent(content: string): SpecRequirement[] {
     })
     .filter((l) => l.length > 0);
 
+  if (lines.length > MAX_REQUIREMENTS) {
+    throw new Error(
+      `--spec file has ${lines.length} requirements; at most ${MAX_REQUIREMENTS} are supported per run. ` +
+        'Split the spec into smaller files so every requirement is checked.'
+    );
+  }
+
   const requirements: SpecRequirement[] = [];
-  for (let i = 0; i < Math.min(lines.length, MAX_REQUIREMENTS); i++) {
+  for (let i = 0; i < lines.length; i++) {
     requirements.push({ id: `req-${i + 1}`, text: lines[i] });
   }
   return requirements;
@@ -64,38 +79,51 @@ async function readValidatedSpecFile(specPath: string): Promise<string> {
   });
 }
 
-/** Build a concise text summary from a qulib analyze report.json. */
+/**
+ * Build a concise observed summary from the text of a qulib analyze `report.json`
+ * (a serialized GapAnalysis, as written by the JSON reporter).
+ *
+ * Fail closed: the report must validate against GapAnalysisSchema, and the projection keeps
+ * the real coverage fields (`coveragePagesScanned`, `coverageWarning`) so the judge's
+ * deterministic blocked/zero-page check sees them. A zero-page report gets `status: blocked`.
+ */
+export function summarizeAnalyzeReport(raw: string, label = '--report file'): string {
+  let report: unknown;
+  try {
+    report = JSON.parse(raw);
+  } catch {
+    throw new Error(`${label} is not valid JSON.`);
+  }
+  const parsed = GapAnalysisSchema.safeParse(report);
+  if (!parsed.success) {
+    const issues = parsed.error.issues
+      .slice(0, 3)
+      .map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`)
+      .join('; ');
+    throw new Error(`${label} is not a qulib analyze report.json (GapAnalysis): ${issues}`);
+  }
+  const g = parsed.data;
+  const trimmed: Record<string, unknown> = {
+    ...(g.coveragePagesScanned === 0 ? { status: 'blocked' } : {}),
+    mode: g.mode,
+    releaseConfidence: g.releaseConfidence,
+    coveragePagesScanned: g.coveragePagesScanned,
+    coverageBudgetExceeded: g.coverageBudgetExceeded,
+    ...(g.coverageWarning ? { coverageWarning: g.coverageWarning } : {}),
+    // Include up to 20 gaps for conciseness.
+    gaps: g.gaps.slice(0, 20),
+  };
+  return JSON.stringify(trimmed);
+}
+
+/** Read a qulib analyze report.json and build a concise observed summary from it. */
 async function summarizeReportFile(reportPath: string): Promise<string> {
   const abs = resolve(reportPath.trim());
   const raw = await readBoundedRegularFile(abs, {
     maxBytes: MAX_REPORT_FILE_BYTES,
     label: '--report file',
   });
-  let report: Record<string, unknown>;
-  try {
-    report = JSON.parse(raw) as Record<string, unknown>;
-  } catch {
-    throw new Error(`--report file is not valid JSON: ${abs}`);
-  }
-
-  // Extract a meaningful trimmed subset from the analyze report.
-  const trimmed: Record<string, unknown> = {
-    status: report.status,
-    coverageScore: report.coverageScore,
-    releaseConfidence: report.releaseConfidence,
-  };
-
-  // Include up to 20 gaps for conciseness.
-  if (Array.isArray(report.gaps)) {
-    trimmed.gaps = (report.gaps as unknown[]).slice(0, 20);
-  }
-
-  // Include honesty notes if present.
-  if (Array.isArray(report.honestyNotes)) {
-    trimmed.honestyNotes = report.honestyNotes;
-  }
-
-  return JSON.stringify(trimmed);
+  return summarizeAnalyzeReport(raw, `--report file ${abs}`);
 }
 
 /** Build an observed summary by running analyzeApp against a URL. */
@@ -120,16 +148,65 @@ async function summarizeUrl(url: string): Promise<string> {
     adapters: ['playwright'],
   });
 
-  const result = await analyzeApp({ url, writeArtifacts: false, config: harnessConfig });
+  const result = await analyzeApp({
+    url,
+    writeArtifacts: false,
+    config: applyCliNetworkPolicyDefault(harnessConfig, url),
+  });
 
   const trimmed: Record<string, unknown> = {
     status: result.status,
     coverageScore: result.coverageScore,
     releaseConfidence: result.releaseConfidence,
+    coveragePagesScanned: result.gapAnalysis.coveragePagesScanned,
+    ...(result.gapAnalysis.coverageWarning ? { coverageWarning: result.gapAnalysis.coverageWarning } : {}),
     gaps: (result.gaps ?? []).slice(0, 20),
   };
 
   return JSON.stringify(trimmed);
+}
+
+export interface SpecGateDecision {
+  status: 'PASS' | 'FAIL' | 'UNKNOWN' | 'ADVISORY-SKIP';
+  line: string;
+  exitCode: 0 | 1 | 2;
+}
+
+/**
+ * Decide the `--fail-on-violation` gate. Fail closed: PASS requires verdict 'conforms' AND
+ * every requirement graded 'yes' with nothing unmet — the gate re-checks the invariant
+ * instead of trusting the aggregate label alone.
+ */
+export function decideSpecGate(
+  result: SpecConformanceResult,
+  allowInsufficientEvidence: boolean
+): SpecGateDecision {
+  if (result.verdict === 'violates' || result.verdict === 'partial') {
+    const reason = `verdict '${result.verdict}' — ${result.unmet.length} unmet requirement(s): ${result.unmet.join(', ')}`;
+    return { status: 'FAIL', line: `GATE: FAIL — ${reason}`, exitCode: 1 };
+  }
+  const allYes =
+    result.requirements.length > 0 && result.requirements.every((r) => r.conforms === 'yes');
+  if (result.verdict === 'conforms' && allYes && result.unmet.length === 0) {
+    return { status: 'PASS', line: `GATE: PASS — verdict '${result.verdict}'`, exitCode: 0 };
+  }
+  if (result.verdict === 'conforms') {
+    // Label says conforms but the per-requirement invariant does not hold.
+    const reason = `verdict 'conforms' but ${result.unmet.length} requirement(s) are unverified or unmet: ${result.unmet.join(', ')}`;
+    return { status: 'FAIL', line: `GATE: FAIL — ${reason}`, exitCode: 1 };
+  }
+  if (allowInsufficientEvidence) {
+    return {
+      status: 'ADVISORY-SKIP',
+      line: `GATE: ADVISORY-SKIP — verdict 'insufficient-evidence' (explicitly allowed via --allow-insufficient-evidence)`,
+      exitCode: 0,
+    };
+  }
+  return {
+    status: 'UNKNOWN',
+    line: `GATE: UNKNOWN — verdict 'insufficient-evidence' (cannot pass gate without corroborated conformance evidence)`,
+    exitCode: 2,
+  };
 }
 
 /** Render a human-readable report from a SpecConformanceResult. */
@@ -269,24 +346,9 @@ export function registerSpecValidateCommand(program: Command): void {
             }
           };
 
-          if (result.verdict === 'violates' || result.verdict === 'partial') {
-            const reason = `verdict '${result.verdict}' — ${result.unmet.length} unmet requirement(s): ${result.unmet.join(', ')}`;
-            emitGateLine(`GATE: FAIL — ${reason}`);
-            process.exitCode = 1;
-          } else if (result.verdict === 'insufficient-evidence') {
-            if (options.allowInsufficientEvidence) {
-              emitGateLine(
-                `GATE: ADVISORY-SKIP — verdict 'insufficient-evidence' (explicitly allowed via --allow-insufficient-evidence)`
-              );
-            } else {
-              emitGateLine(
-                `GATE: UNKNOWN — verdict 'insufficient-evidence' (cannot pass gate without corroborated conformance evidence)`
-              );
-              process.exitCode = 2;
-            }
-          } else {
-            emitGateLine(`GATE: PASS — verdict '${result.verdict}'`);
-          }
+          const decision = decideSpecGate(result, options.allowInsufficientEvidence);
+          emitGateLine(decision.line);
+          if (decision.exitCode !== 0) process.exitCode = decision.exitCode;
         }
       }
     );

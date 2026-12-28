@@ -245,3 +245,44 @@ test('CLI gate end-to-end: invalid --fail-on exits non-zero', () => {
   assert.equal(status, 1);
   assert.match(stderr, /fail-on must be one of/);
 });
+
+// ---------------------------------------------------------------------------
+// Fail closed — invalid gate thresholds are errors, never a silent pass
+// ---------------------------------------------------------------------------
+
+test('gate: prototype keys as --fail-on (constructor, __proto__, toString) throw', () => {
+  for (const bad of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+    assert.throws(
+      () => evaluateConfidenceGate(rcWith('block', 10), bad),
+      /fail-on must be one of/,
+      `--fail-on ${bad} must be rejected`
+    );
+  }
+});
+
+test('gate: non-numeric, non-finite or negative --min-score throws instead of disabling the gate', () => {
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+    assert.throws(
+      () => evaluateConfidenceGate(rcWith('block', 10), undefined, bad),
+      /min-score/,
+      `--min-score ${bad} must be rejected`
+    );
+  }
+});
+
+test('gate: valid thresholds keep their documented behavior', () => {
+  assert.equal(evaluateConfidenceGate(rcWith('ship', 90), 'block', 0).passed, true);
+  assert.equal(evaluateConfidenceGate(rcWith('ship', 90), undefined, 100).passed, false);
+});
+
+test('CLI gate end-to-end: --fail-on constructor exits non-zero before scoring', () => {
+  const { status, stderr } = runCli(['confidence', '--repo', MATURITY_REPO, '--fail-on', 'constructor']);
+  assert.equal(status, 1, `expected exit 1; stderr: ${stderr}`);
+  assert.match(stderr, /fail-on must be one of/);
+});
+
+test('CLI gate end-to-end: non-numeric --min-score exits non-zero', () => {
+  const { status, stdout, stderr } = runCli(['confidence', '--repo', MATURITY_REPO, '--min-score', 'abc']);
+  assert.equal(status, 1, `expected exit 1; stdout: ${stdout}`);
+  assert.match(stderr, /min-score/);
+});

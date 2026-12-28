@@ -138,10 +138,20 @@ export async function validateForksPath(
   return real;
 }
 
+/**
+ * Test-only seam (not re-exported from the package entry point): runs between path validation
+ * and the bounded read so a test can swap an ancestor at exactly that boundary.
+ */
+export const __testHooks: { afterValidate?: (realPath: string) => Promise<void> | void } = {};
+
 export async function loadDecisionForks(forksPath: string, allowedRoot?: string): Promise<DecisionFork[]> {
   const real = await validateForksPath(forksPath, allowedRoot);
+  await __testHooks.afterValidate?.(real);
+  // Re-enforce the fork root on the read itself: validation above is a pathname check, so an
+  // ancestor swapped after it must not let the read leave the root.
   const raw = await readBoundedRegularFile(real, {
     maxBytes: MAX_FORKS_FILE_BYTES,
+    allowedRoots: [resolve(allowedRoot ?? resolveAllowedForksRoot())],
     label: 'forksPath',
   });
   const lines = raw.split(/\n/).filter((l) => l.trim().length > 0);

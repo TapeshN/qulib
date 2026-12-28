@@ -34,6 +34,11 @@ export interface RedToGreenProofResult {
   afterVerdict: PostRunJudgeResult;
   siblingCountChecked: number;
   siblingRegressions: SiblingRegressionItem[];
+  /**
+   * Baseline sibling IDs that were absent from the remediated run. Any entry here means the
+   * comparison is incomplete and the proof fails closed.
+   */
+  missingSiblings?: string[];
   shipGate: 'ship' | 'no_ship';
   reasons: string[];
 }
@@ -47,6 +52,7 @@ export interface RedToGreenProofResult {
  *   2. `targetScenarioId` achieved `clean_pass` + `ship` (including healthy viewport render
  *      integrity when viewport metrics are supplied) in `remediatedRun` (Green).
  *   3. Zero sibling scenarios regressed between `failingRun` and `remediatedRun`.
+ *   4. Every baseline sibling was re-run (no omissions) and sibling IDs are unique.
  */
 export function verifyRedToGreenRemediation(
   input: VerifyRedToGreenInput
@@ -113,6 +119,38 @@ export function verifyRedToGreenRemediation(
     }
   }
 
+  // Fail closed on incomplete or ambiguous comparison coverage: every baseline sibling must be
+  // re-run after remediation, and sibling IDs must be unique in both runs.
+  const afterSiblingIds = new Set(afterSiblingsList.map((sib) => sib.scenarioId));
+  const missingSiblings = [...beforeSiblings.keys()].filter((id) => !afterSiblingIds.has(id));
+  if (missingSiblings.length > 0) {
+    reasons.push(
+      `${missingSiblings.length} baseline sibling scenario(s) missing from remediatedRun (comparison incomplete): ${missingSiblings.slice(0, 10).join(', ')}.`
+    );
+  }
+  const duplicateIds = (list: readonly PostRunJudgeInput[]): string[] => {
+    const seen = new Set<string>();
+    const dups = new Set<string>();
+    for (const sib of list) {
+      if (seen.has(sib.scenarioId)) dups.add(sib.scenarioId);
+      seen.add(sib.scenarioId);
+    }
+    return [...dups];
+  };
+  const duplicateSiblings = [
+    ...new Set([...duplicateIds(input.failingRun.siblings ?? []), ...duplicateIds(afterSiblingsList)]),
+  ];
+  if (duplicateSiblings.length > 0) {
+    reasons.push(
+      `Duplicate sibling scenario ID(s) make the comparison ambiguous: ${duplicateSiblings.slice(0, 10).join(', ')}.`
+    );
+  }
+  const siblingTargetCollision =
+    beforeSiblings.has(input.targetScenarioId) || afterSiblingIds.has(input.targetScenarioId);
+  if (siblingTargetCollision) {
+    reasons.push(`Target scenario "${input.targetScenarioId}" also appears as a sibling; comparison is ambiguous.`);
+  }
+
   if (siblingRegressions.length > 0) {
     reasons.push(
       `${siblingRegressions.length} sibling scenario(s) failed or regressed in remediatedRun: ${siblingRegressions.map((r) => `${r.scenarioId} (${r.afterVerdict})`).join(', ')}.`
@@ -125,7 +163,12 @@ export function verifyRedToGreenRemediation(
     targetWasRedBefore &&
     targetIsGreenAfter;
 
-  const proven = targetFlippedRedToGreen && siblingRegressions.length === 0;
+  const proven =
+    targetFlippedRedToGreen &&
+    siblingRegressions.length === 0 &&
+    missingSiblings.length === 0 &&
+    duplicateSiblings.length === 0 &&
+    !siblingTargetCollision;
   if (proven) {
     reasons.push(
       `Proven Red->Green remediation for "${input.targetScenarioId}" (${beforeVerdict.verdict} -> clean_pass) with 0/${afterSiblingsList.length} sibling regressions.`
@@ -142,6 +185,7 @@ export function verifyRedToGreenRemediation(
     afterVerdict,
     siblingCountChecked: afterSiblingsList.length,
     siblingRegressions,
+    ...(missingSiblings.length > 0 ? { missingSiblings } : {}),
     shipGate: proven ? 'ship' : 'no_ship',
     reasons,
   };

@@ -112,9 +112,12 @@ export function ciResultsToEvidence(run: CiRunInput, collectedAt?: string): Evid
       score: 0,
       weight,
       applicability: 'applicable',
-      blocking: false, // the aggregator decides blocking; we report honestly
+      // Fail closed: a failed build is a hard stop. Averaging a zero score with other
+      // positive evidence could otherwise leave the fused verdict at `ship`.
+      blocking: true,
       evidence,
       recommendations: ['Fix the build failure before shipping.'],
+      reason: 'CI build failed.',
       collectedAt: now,
       collector: { tool: 'qulib.ci-results-adapter', inputRef: run.runUrl },
     };

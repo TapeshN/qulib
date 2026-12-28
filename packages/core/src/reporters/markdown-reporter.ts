@@ -1,6 +1,7 @@
 import type { GapAnalysis } from '../schemas/gap-analysis.schema.js';
 import { buildPageHeatmap, renderHeatmapSection } from './heatmap.js';
 import { safeWriteFileWithinRoot } from '../security/safe-write.js';
+import { escapeMarkdownText as esc } from './markdown-escape.js';
 
 export async function writeMarkdownReport(analysis: GapAnalysis, outputDir: string): Promise<void> {
 
@@ -14,12 +15,14 @@ export async function writeMarkdownReport(analysis: GapAnalysis, outputDir: stri
           ? 'CONDITIONAL'
           : 'NOT READY';
 
+  // Gap paths/reasons and scenario text derive from the scanned target (selectors, labels,
+  // LLM output): escape every one so it renders as data inside its cell or line.
   const gapRows = analysis.gaps
-    .map((g) => `| ${g.path} | ${g.category} | ${g.severity} | ${g.reason} |`)
+    .map((g) => `| ${esc(g.path)} | ${esc(g.category)} | ${esc(g.severity)} | ${esc(g.reason)} |`)
     .join('\n');
 
   const scenarioBlocks = analysis.scenarios
-    .map((s) => `### ${s.title}\n${s.description}\n\nSteps:\n${s.steps.map((step) => `- ${step.description}`).join('\n')}\n\nRecommended adapters: ${s.recommendations.map((r) => r.adapter).join(', ')}`)
+    .map((s) => `### ${esc(s.title)}\n${esc(s.description)}\n\nSteps:\n${s.steps.map((step) => `- ${esc(step.description)}`).join('\n')}\n\nRecommended adapters: ${s.recommendations.map((r) => esc(r.adapter)).join(', ')}`)
     .join('\n\n---\n\n');
 
   const heatmap = buildPageHeatmap(analysis.gaps);

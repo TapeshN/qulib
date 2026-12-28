@@ -132,6 +132,7 @@ import { RecorderFlowSchema, type RecorderFlow, type RecorderStep } from '../../
 import { isCypressTypeableKey, isSingleTypeableCharacter } from '../../adapters/cypress-special-keys.js';
 import {
   SCENARIO_REDACTED_CREDENTIAL_PLACEHOLDER,
+  isVerifiedBenignInputTarget,
   sanitizeScenarioCredentials,
 } from '../../security/scenario-sanitizer.js';
 import { sanitizeUrlPathname } from '../../security/url-safety.js';
@@ -229,6 +230,14 @@ const SENSITIVE_SELECTOR_RE =
 const SECRET_LIKE_VALUE_RE =
   /^(?:Bearer\s+\S+|Basic\s+[A-Za-z0-9+/=]{8,}|-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|sk-[A-Za-z0-9_-]{16,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|whsec_[A-Za-z0-9_-]{16,}|sq0[a-z]{3}-[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|sbp_[A-Za-z0-9]{20,}|dop_v1_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9._-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})$/i;
 
+/**
+ * Query parameters a recorded navigation may keep in generated source. A reusable token can sit
+ * under any name (`apiToken`, `k`, `x`), so a name list of credentials can never be complete:
+ * only parameters on this explicit non-secret list survive, everything else is stripped.
+ */
+const NON_SECRET_QUERY_PARAM_RE =
+  /^(?:page|per[-_]?page|page[-_]?size|limit|offset|sort|sort[-_]?by|order|order[-_]?by|dir|direction|view|tab|section|step|q|query|search|term|keywords?|filter|filters|category|type|status|lang|language|locale|hl|theme|mode|ref|source|utm_[a-z]+|from|to|start|end|date|year|month|id|product|item|sku|color|size)$/i;
+
 export const RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER = SCENARIO_REDACTED_CREDENTIAL_PLACEHOLDER;
 
 function sanitizeQueryParams(searchParams: URLSearchParams): { search: string; redactedAny: boolean } {
@@ -237,7 +246,7 @@ function sanitizeQueryParams(searchParams: URLSearchParams): { search: string; r
   const next = new URLSearchParams();
   let redactedAny = false;
   for (const [k, v] of entries) {
-    if (SENSITIVE_QUERY_PARAM_RE.test(k) || SECRET_LIKE_VALUE_RE.test(v)) {
+    if (SENSITIVE_QUERY_PARAM_RE.test(k) || !NON_SECRET_QUERY_PARAM_RE.test(k) || SECRET_LIKE_VALUE_RE.test(v)) {
       redactedAny = true;
       continue;
     }
@@ -445,10 +454,18 @@ export function importRecorderFlow(raw: unknown): RecorderImportResult {
         lastTarget = pick.selector;
         const rawValue = step.value ?? '';
         const sensitiveField = isSensitiveRecorderField(step.selectors, pick.selector, rawValue);
-        const value = sensitiveField ? RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER : rawValue;
+        // A recorded value is kept only when the field is verifiably non-secret; an opaque field
+        // (`#f2`) may hold a password that no selector or value pattern would ever flag.
+        const unverifiedField =
+          !sensitiveField && !isVerifiedBenignInputTarget([pick.selector, ...(step.selectors ?? []).flat()], rawValue);
+        const value = sensitiveField || unverifiedField ? RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER : rawValue;
         if (sensitiveField && rawValue.length > 0) {
           warnings.push(
             `change step at index ${index}: redacted sensitive input value for ${describeSelector(pick)} — replace ${RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER} with an environment-variable fixture`
+          );
+        } else if (unverifiedField) {
+          warnings.push(
+            `change step at index ${index}: redacted input value for ${describeSelector(pick)} because the field is not recognised as non-secret — replace ${RECORDER_REDACTED_CREDENTIAL_PLACEHOLDER} with a fixture value`
           );
         }
         steps.push({

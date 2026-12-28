@@ -97,6 +97,7 @@ async function readContainedFileOrNull(
     return await readBoundedRegularFile(absPath, {
       maxBytes,
       allowedRoots: [canonicalRepoRoot],
+      allowedRootsAreCanonical: true,
       label: relPath,
     });
   } catch {
@@ -436,6 +437,7 @@ async function discoverRolesEntitiesAndAuthHints(
   detectedAuthMech?: RoleAuthMechanism;
 }> {
   const tracker = new RepoScanBudgetTracker(canonicalRepoRoot, {
+    requireCanonicalRoot: true,
     maxFilesPerGlob: 48,
     maxTotalFilesRead: 48,
     maxFileBytes: 256 * 1024,
@@ -619,9 +621,11 @@ export async function inferProductManifestFromRepo(
     ? ManifestHttpUrlSchema.parse(options.productionUrl)
     : undefined;
 
-  const repoAnalysis = await scanRepo(canonicalRepoRoot);
+  // canonicalRepoRoot is canonical by construction: pin every scan to it.
+  const repoAnalysis = await scanRepo(canonicalRepoRoot, { requireCanonicalRoot: true });
   const apiSurface = await discoverApiSurfaceWithRepo(canonicalRepoRoot, repoAnalysis, {
     enableTier3: false,
+    budgets: { requireCanonicalRoot: true },
   });
 
   const pkgs = await collectWorkspacePackageJsons(canonicalRepoRoot);
@@ -658,6 +662,7 @@ export async function inferProductManifestFromRepo(
 
   // Bounded check for Gherkin `.feature` files and Page Object Model files
   const tracker = new RepoScanBudgetTracker(canonicalRepoRoot, {
+    requireCanonicalRoot: true,
     maxFilesPerGlob: 64,
     maxTotalFilesRead: 32,
   });

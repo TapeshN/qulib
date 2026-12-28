@@ -177,6 +177,7 @@ function aggregateVerdicts(requirements: RequirementVerdict[]): {
   const judged = requirements.filter((r) => r.conforms !== 'unknown');
   const yesCount = judged.filter((r) => r.conforms === 'yes').length;
   const noCount = judged.filter((r) => r.conforms === 'no').length;
+  const unknownCount = requirements.length - judged.length;
   const unmet = requirements.filter((r) => r.conforms === 'no' || r.conforms === 'unknown').map((r) => r.id);
 
   let conformanceRate: number;
@@ -187,7 +188,11 @@ function aggregateVerdicts(requirements: RequirementVerdict[]): {
     verdict = 'insufficient-evidence';
   } else {
     conformanceRate = Math.round((yesCount / judged.length) * 1000) / 1000;
-    if (yesCount === judged.length) {
+    if (yesCount === judged.length && unknownCount > 0) {
+      // Fail closed: every judged requirement passed but at least one was never verified
+      // (judge uncertainty, downgrade, or failed call). That is not conformance.
+      verdict = 'insufficient-evidence';
+    } else if (yesCount === judged.length) {
       verdict = 'conforms';
     } else if (noCount === judged.length) {
       verdict = 'violates';

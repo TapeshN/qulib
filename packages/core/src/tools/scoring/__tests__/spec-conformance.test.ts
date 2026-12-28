@@ -319,3 +319,57 @@ test('forged close-delimiter in the observed summary is neutralized in the built
     else process.env.ANTHROPIC_API_KEY = savedKey;
   }
 });
+
+// ---------------------------------------------------------------------------
+// Fail closed — any unknown requirement keeps the aggregate non-passing
+// ---------------------------------------------------------------------------
+
+test('one yes + one unknown → not conforms (unknown is unverified, never a pass)', async () => {
+  const savedKey = process.env.ANTHROPIC_API_KEY;
+  process.env.ANTHROPIC_API_KEY = 'sk-test-key';
+  try {
+    const llm = stubLlmSequence([{ conforms: 'yes' }, { conforms: 'unknown' }]);
+    const result = await validateSpecConformance(
+      {
+        requirements: SAMPLE_REQUIREMENTS.slice(0, 2),
+        observed: { summary: SAMPLE_OBSERVED_SUMMARY },
+        enableLlmJudge: true,
+      },
+      { llm }
+    );
+    assert.notEqual(result.verdict, 'conforms');
+    assert.equal(result.verdict, 'insufficient-evidence');
+    assert.deepEqual(result.unmet, ['req-2']);
+  } finally {
+    if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = savedKey;
+  }
+});
+
+test('a judge call that throws for one requirement keeps the aggregate non-passing', async () => {
+  const savedKey = process.env.ANTHROPIC_API_KEY;
+  process.env.ANTHROPIC_API_KEY = 'sk-test-key';
+  try {
+    let n = 0;
+    const llm: LlmProvider = {
+      name: 'stub-flaky',
+      model: 'stub-judge',
+      async call() {
+        n++;
+        if (n === 2) throw new Error('rate limited');
+        return {
+          text: JSON.stringify({ conforms: 'yes', confidence: 0.95, rationale: 'nav header observed' }),
+          usage: { provider: 'stub', model: 'stub-judge', inputTokens: 1, outputTokens: 1, dataQuality: 'actual' as const },
+        };
+      },
+    };
+    const result = await validateSpecConformance(
+      { requirements: SAMPLE_REQUIREMENTS, observed: { summary: SAMPLE_OBSERVED_SUMMARY }, enableLlmJudge: true },
+      { llm }
+    );
+    assert.notEqual(result.verdict, 'conforms');
+  } finally {
+    if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = savedKey;
+  }
+});

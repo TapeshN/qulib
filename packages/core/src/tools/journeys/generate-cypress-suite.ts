@@ -27,6 +27,19 @@ import { safeWriteFileWithinRoot } from '../../security/safe-write.js';
 
 const MAX_JOURNEY_JSON_BYTES = 2 * 1024 * 1024;
 
+/** Batch budgets for `generateCypressSuiteFromDir` (a journey directory may be lower-trust input). */
+export interface JourneyBatchLimits {
+  /** Maximum `*.json` journey files in one directory (checked before any file is read). */
+  maxJourneys: number;
+  /** Maximum total bytes read across all journey files (checked before each file is parsed). */
+  maxAggregateBytes: number;
+}
+
+export const DEFAULT_JOURNEY_BATCH_LIMITS: Readonly<JourneyBatchLimits> = Object.freeze({
+  maxJourneys: 500,
+  maxAggregateBytes: 32 * 1024 * 1024,
+});
+
 /** Tags that become `@name` annotations on the Cypress `describe` title. */
 const REGRESSION_ANNOTATION_TAGS = new Set(['smoke', 'regression']);
 
@@ -164,6 +177,10 @@ export function generateCypressSuite(
   const specs: GeneratedCypressSpec[] = [];
   const skipped: GenerateCypressSuiteResult['skipped'] = [];
   const usedFilenames = new Set<string>();
+  // Next suffix to try per colliding base name. Every suffix below it was already taken when it
+  // was recorded and the used set only grows, so this yields the same names as restarting the
+  // search at 2 for each collision, in amortized linear time.
+  const nextSuffixByBase = new Map<string, number>();
 
   for (const entry of sorted) {
     const { scenario, warnings, rejected } = importRecorderFlow(entry.raw);
@@ -181,8 +198,9 @@ export function generateCypressSuite(
     let filename = generated.filename;
     if (usedFilenames.has(filename)) {
       const base = filename.replace(/\.cy\.ts$/, '');
-      let n = 2;
+      let n = nextSuffixByBase.get(base) ?? 2;
       while (usedFilenames.has(`${base}-${n}.cy.ts`)) n += 1;
+      nextSuffixByBase.set(base, n + 1);
       filename = `${base}-${n}.cy.ts`;
     }
     usedFilenames.add(filename);
@@ -209,16 +227,25 @@ function isJourneyJsonName(name: string): boolean {
  */
 export async function generateCypressSuiteFromDir(
   inputDir: string,
-  outputDir: string
+  outputDir: string,
+  limits: Partial<JourneyBatchLimits> = {}
 ): Promise<GenerateCypressSuiteResult> {
+  const maxJourneys = limits.maxJourneys ?? DEFAULT_JOURNEY_BATCH_LIMITS.maxJourneys;
+  const maxAggregateBytes = limits.maxAggregateBytes ?? DEFAULT_JOURNEY_BATCH_LIMITS.maxAggregateBytes;
   const absIn = resolve(inputDir);
   const absOut = resolve(outputDir);
   const names = (await readdir(absIn)).filter(isJourneyJsonName).sort((a, b) => a.localeCompare(b));
   if (names.length === 0) {
     throw new Error(`No journey JSON files (*.json) found in ${absIn}`);
   }
+  if (names.length > maxJourneys) {
+    throw new Error(
+      `Journey count budget exceeded: ${names.length} journey files in ${absIn} (max ${maxJourneys}). Split the directory into smaller batches.`
+    );
+  }
 
   const entries: Array<{ source: string; raw: unknown }> = [];
+  let aggregateBytes = 0;
   for (const name of names) {
     const path = join(absIn, name);
     let text: string;
@@ -231,6 +258,12 @@ export async function generateCypressSuiteFromDir(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`Failed to read journey file ${path}: ${msg}`);
+    }
+    aggregateBytes += Buffer.byteLength(text, 'utf8');
+    if (aggregateBytes > maxAggregateBytes) {
+      throw new Error(
+        `Journey aggregate byte budget exceeded (> ${maxAggregateBytes} bytes across journey files in ${absIn}). Split the directory into smaller batches.`
+      );
     }
     let raw: unknown;
     try {

@@ -19,7 +19,7 @@ import {
   routeAndNormalizeScenario,
   type SuiteStepMetrics,
 } from './router.js';
-import { architectProductSuiteTopology } from './topology.js';
+import { architectProductSuiteTopology, extractDistinctNonAnonymousRoles } from './topology.js';
 import {
   detectUiArchetypesAndPitfalls,
   type CrawledUiSnapshot,
@@ -378,6 +378,35 @@ export function benchmarkAndRefineSuite(
     }
   }
 
+  // Fail closed: the cross-role RBAC matrix counts as present ONLY when a parsed scenario
+  // names at least two distinct non-anonymous roles, and a Then step asserts both a denial
+  // (401/403/forbidden/denied) and unchanged state. A filename or a stray "403 Forbidden"
+  // phrase in an unrelated feature is not evidence of cross-role authorization coverage.
+  const roleNeedles = extractDistinctNonAnonymousRoles(manifest).map((r) => ({
+    label: r.label.toLowerCase(),
+    id: r.id.toLowerCase(),
+  }));
+  const hasParsedCrossRoleDenialScenario = (features: readonly FeatureDocument[]): boolean =>
+    features.some((doc) =>
+      parseFeatureDocument(doc).scenarios.some((scenario) => {
+        const scenarioText = `${scenario.title} ${scenario.steps.map((st) => st.text).join(' ')}`.toLowerCase();
+        const rolesNamed = roleNeedles.filter(
+          (r) => scenarioText.includes(r.label) || scenarioText.includes(r.id)
+        ).length;
+        if (rolesNamed < 2) return false;
+        const thenText = scenario.steps
+          .filter((st) => st.effectiveKeyword === 'Then')
+          .map((st) => st.text)
+          .join(' ');
+        const assertsDenial = /\b(?:401|403)\b|forbidden|denied|unauthori[sz]ed|rejects?/i.test(thenText);
+        const assertsUnchanged =
+          /unchanged|not\s+(?:be\s+)?(?:modified|changed|updated|persisted|created|deleted)|remains?\s+(?:the\s+same|intact)/i.test(
+            thenText
+          );
+        return assertsDenial && assertsUnchanged;
+      })
+    );
+
   // 3b. Generate missing unbuilt topology layers (BE/, MIDDLEWARE/, ETL/, WEBHOOKS/, etc.)
   const coveredNowLayers = new Set(
     workingFeatures
@@ -389,9 +418,7 @@ export function benchmarkAndRefineSuite(
   for (const planned of topology.featurePlan) {
     const normLayer: SpecLayer = planned.layer === 'api' ? 'be' : planned.layer;
     const isCrossRoleMatrix = planned.path.endsWith('cross-role-rbac-matrix.feature');
-    const alreadyHasCrossRoleMatrix = workingFeatures.some((f) =>
-      f.path.endsWith('cross-role-rbac-matrix.feature') || /cross-role|403\s+forbidden/i.test(f.content)
-    );
+    const alreadyHasCrossRoleMatrix = isCrossRoleMatrix && hasParsedCrossRoleDenialScenario(workingFeatures);
     if (coveredNowLayers.has(normLayer) && !(isCrossRoleMatrix && !alreadyHasCrossRoleMatrix)) {
       continue;
     }

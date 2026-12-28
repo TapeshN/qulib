@@ -6,7 +6,7 @@
  * test can fail on incorrect behavior (not trivial pass-throughs).
  *
  * Coverage:
- *   A. Build failure → applicable, score=0, evidence contains "FAILED"
+ *   A. Build failure → applicable, score=0, blocking, evidence contains "FAILED"
  *   B. Zero tests → unknown, reason mentions zero tests
  *   C. All tests passing → applicable, score in expected range, evidence has pass-rate
  *   D. Partial failure → score reflects pass-rate (not 0, not 100)
@@ -215,4 +215,42 @@ test('J: weight is non-zero (aggregator needs it to include CI in the score)', (
 test('J: source is ci-results (correct kind)', () => {
   const item = ciResultsToEvidence(recentRun(), NOW_ISO);
   assert.equal(item.source, 'ci-results');
+});
+
+// ---------------------------------------------------------------------------
+// K. Fail closed — a failed build is a hard blocker, never shippable
+// ---------------------------------------------------------------------------
+
+test('K: failed build is a hard blocker — beside perfect evidence the fused verdict is block', async () => {
+  const { computeReleaseConfidence } = await import('../../tools/scoring/confidence.js');
+  const failed = ciResultsToEvidence(recentRun({ buildPassed: false }), NOW_ISO);
+  assert.equal(failed.blocking, true, 'a failed build must be marked blocking');
+  assert.ok(failed.reason && /build/i.test(failed.reason), 'blocking item must carry a reason');
+  const perfect = {
+    source: 'live-app-quality' as const,
+    score: 100,
+    weight: 0.3,
+    applicability: 'applicable' as const,
+    blocking: false,
+    evidence: ['releaseConfidence=100'],
+    recommendations: [],
+    collectedAt: NOW_ISO,
+    collector: { tool: 'test' },
+  };
+  const rc = computeReleaseConfidence({
+    subject: { kind: 'release', ref: 'r1', tenantId: 't' },
+    evidence: [perfect, { ...perfect, source: 'test-automation' }, failed],
+  });
+  assert.equal(rc.verdict, 'block');
+});
+
+test('K: passing build with passing tests stays non-blocking and eligible for ship', async () => {
+  const { computeReleaseConfidence } = await import('../../tools/scoring/confidence.js');
+  const ok = ciResultsToEvidence(recentRun(), NOW_ISO);
+  assert.equal(ok.blocking, false);
+  const rc = computeReleaseConfidence({
+    subject: { kind: 'release', ref: 'r1', tenantId: 't' },
+    evidence: [ok],
+  });
+  assert.equal(rc.verdict, 'ship');
 });
