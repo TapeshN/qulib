@@ -9,6 +9,7 @@ import { BUILT_IN_OAUTH_PROVIDERS } from './providers.js';
 import { sanitizeFieldIdentifier, sanitizeUntrustedAuthLabel } from './explore.js';
 import { readBoundedRegularFile } from '../../security/bounded-read.js';
 import { assertHttpUrl, sanitizeUrlForOutput } from '../../security/url-safety.js';
+import { readControlLabel } from './control-read.js';
 import {
   assertAllowedBrowserTargetUrl,
   installContextSecurityFirewall,
@@ -283,7 +284,7 @@ async function probeClickToRevealForms(
   let candidateAttempts = 0;
   for (let i = 0; i < n && candidateAttempts < 4; i++) {
     if (Date.now() + attemptReserveMs > deadline) break;
-    const label = ((await buttons.nth(i).textContent()) ?? '').trim();
+    const label = await readControlLabel(buttons.nth(i));
     if (!label || label.length > 80) continue;
     if (alreadyMatchedTexts.has(label)) continue;
     if (SUBMIT_RE.test(label)) continue;

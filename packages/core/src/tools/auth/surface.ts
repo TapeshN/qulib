@@ -5,6 +5,7 @@ import type { Gap } from '../../schemas/gap-analysis.schema.js';
 import { launchBrowser } from '../explorers/browser.js';
 import { sanitizeUntrustedAuthLabel } from './explore.js';
 import { redactSecretsInText, sanitizeUrlPathname } from '../../security/url-safety.js';
+import { readControlLabel, readControlTraits } from './control-read.js';
 import {
   assertAllowedBrowserTargetUrl,
   installContextSecurityFirewall,
@@ -101,16 +102,15 @@ export async function analyzeAuthSurfaceGaps(
     const n = await oauthButtons.count();
     for (let i = 0; i < Math.min(n, 25); i++) {
       const el = oauthButtons.nth(i);
-      const text = ((await el.textContent()) ?? '').trim();
+      const text = await readControlLabel(el);
       if (!text || text.length > 120) continue;
       const isOAuthish =
         /google|microsoft|github|apple|sso|sign in with|log in with|continue with|oauth/i.test(text);
       if (!isOAuthish) continue;
 
-      const role = await el.getAttribute('role');
-      const tag = await el.evaluate((node) => node.tagName.toLowerCase());
-      const tabIndex = await el.getAttribute('tabindex');
-      const aria = await el.getAttribute('aria-label');
+      const traits = await readControlTraits(el);
+      if (!traits) continue;
+      const { role, tag, tabIndex, aria } = traits;
       const keyboardable = tag === 'button' || tag === 'a' || role === 'button';
       const labeled = Boolean(aria && aria.trim().length > 0) || text.length > 0;
       const safeLabel = sanitizeUntrustedAuthLabel(text, 'oauth-control', 60);
