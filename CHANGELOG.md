@@ -11,13 +11,19 @@ Entries for **0.3.1 and earlier** were reconstructed from git tags (`v0.1.1` …
 
 ---
 
-## [0.16.1] — 2026-12-13
+## [0.16.1] — 2026-12-28
 
 Security release. A Deep Codex Daybreak scan of 0.16.0 reported 66 findings (4 High, 56 Medium, 6 Low). All 66 were
 confirmed real and fixed, each with a test that fails on 0.16.0 (#201, #202, #203, #204).
 
+### Fixed
+
+- A button or link that a live page removes while Qulib is reading it no longer ends the whole scan with a 30-second
+  timeout. It is skipped, and the rest of the site is checked.
+
 ### Security
 
+- **Publishing:** the publish workflow installs dependencies without running their install scripts.
 - **Credentials (all 4 Highs):**
   - Saved session cookies are bound to the exact approved host, and an MCP session handle refuses a parent-domain
     cookie before any navigation.
